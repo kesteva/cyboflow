@@ -9,7 +9,11 @@
  * - Every post names the history generation and the account epoch this machine holds (expectHistoryGeneration,
  *   expectEpoch). A 409 stale_generation is answered by refreshing the generation (from the error's details,
  *   else GET /state) and sending once more; a 409 stale_epoch means a server restore this machine has not taken
- *   in yet: the post waits for the feed's new snapshot.
+ *   in yet: the post waits for the feed's new snapshot. A history generation only moves on "Delete history in my
+ *   account", so a post queued before such a delete on a machine that had not heard of it is uploaded after it,
+ *   under the new generation (and is not erased by it). The generation check keeps a record from landing under a
+ *   generation the delete already erased; it does not stop the post. Whether such a post should stop as failed
+ *   with Resend instead is an open owner decision.
  * - A post records the epoch of its first attempt (store.claimThreadPost). After an epoch change an attempted
  *   post is never re-sent on its own: the claim turns it into outcome_unknown, frozen where it was, and only
  *   resend() makes it pending again.

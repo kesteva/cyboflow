@@ -180,13 +180,20 @@ describe('Delete history in my account', () => {
     expect(bodies(a, AGENT_A)).toEqual(['from before threads']);
     expect(a.store.getThreadRow(AGENT_A)?.deleted_at).toBeNull();
 
+    // B comes back and sends before its feed has seen the delete. Its post was queued BEFORE "Delete history in my
+    // account" and names the old history generation: cyboflow cloud refuses that request (409 stale_generation),
+    // and the outbox sends the post once more under the new generation, so it is uploaded after the delete and is
+    // not erased by it. (Whether such a post should instead stop as failed with Resend is an open owner decision;
+    // this pins today's behaviour.)
     b.device.signedIn = true;
-    await b.feed.runNow();
-    expect(b.history.current()).toMatchObject({ historyGeneration: 2, keptBytes: 0 });
-    expect(bodies(b, AGENT_A)).toEqual(['waiting on b']);
-    // B's post was written after the delete: it is sent (its stale generation is refreshed), not erased.
+    const from = relay.requests.length;
     await b.outbox.runNow();
+    expect(relay.requests.slice(from).filter((r) => r.route === ROUTE.postMessage).map((r) => r.outcome))
+      .toEqual([CODE.stale_generation, 'ok']);
     expect(relay.records(AGENT_A).map((r) => r.body)).toEqual(['waiting on b']);
+    await b.feed.runNow();
+    expect(b.history.current()).toMatchObject({ historyGeneration: 2 });
+    expect(bodies(b, AGENT_A)).toEqual(['waiting on b']);
   });
 
   it('a history delete cyboflow cloud refuses is reported as refused, never as finished, and can be issued again', async () => {
