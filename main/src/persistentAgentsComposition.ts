@@ -35,12 +35,14 @@ import type {
   ConnectorWiringContext,
 } from './services/persistentAgents/connectorContract';
 import { ConnectorRegistry } from './services/persistentAgents/connectorRegistry';
-import { ConnectionService, type ConnectionInboundHooks } from './services/persistentAgents/connectionService';
+import { ConnectionService } from './services/persistentAgents/connectionService';
+import { LegacyInboundMirror } from './services/persistentAgents/legacyInboundMirror';
 import { CredentialService } from './services/persistentAgents/credentialService';
 import { isBridgeKilled, isPersistentAgentsKilled, isThreadsKilled } from './services/persistentAgents/flags';
 import { PersistentAgentsService, type PersistentAgentsThreadsDeps } from './services/persistentAgents/persistentAgentsService';
 import { TokenBuckets } from './services/persistentAgents/tokenBucket';
 import { AgentLifecycle } from './services/persistentAgents/threads/agentLifecycle';
+import { ConnectionBinder } from './services/persistentAgents/threads/connectionBinder';
 import { DirectorySync } from './services/persistentAgents/threads/directorySync';
 import { HistoryPager } from './services/persistentAgents/threads/historyPager';
 import { PostOutbox } from './services/persistentAgents/threads/postOutbox';
@@ -77,6 +79,7 @@ export interface PersistentAgentsThreadWorkers extends PersistentAgentsThreadsDe
   pager: HistoryPager;
   directory: DirectorySync;
   lifecycle: AgentLifecycle;
+  binder: ConnectionBinder;
 }
 
 export interface PersistentAgentsComposition {
@@ -85,6 +88,8 @@ export interface PersistentAgentsComposition {
   registry: ConnectorRegistry;
   /** The thread workers (null without a thread transport). Exposed for tests. */
   threads: PersistentAgentsThreadWorkers | null;
+  /** The read-only protocol-1 pull of connections not bound yet. Exposed for tests. */
+  mirror: LegacyInboundMirror;
   /** Idempotent. */
   start(): void;
   /** Synchronous and idempotent (quit drain): no timers, no listeners left. */
@@ -128,17 +133,10 @@ export function composePersistentAgents(deps: PersistentAgentsCompositionDeps): 
     store,
     encrypt: deps.encrypt ?? encryptSecret,
     decrypt: deps.decrypt ?? decryptSecret,
-    onCredentialReopened: () => undefined,
+    onCredentialReopened: (ids) => { for (const id of ids) mirror.kick(id); },
     logger,
   });
   registry.configure({ fetch: globalThis.fetch, now, log: logger, secret: (id) => credentials.secret(id) });
-
-  /** A connection's own mailbox is not read by this build (its content reaches the account's threads). */
-  const inbound: ConnectionInboundHooks = {
-    kick: () => threads?.feed.kick(),
-    noteActive: () => threads?.feed.noteActivity(),
-    drainNow: () => Promise.resolve({ pages: 0, complete: true }),
-  };
 
   /** A connection showed round-trip evidence: the directory's replace for an agent it knows, else the local swap. */
   const onConnectionVerified = (connectionId: string): void => {
@@ -151,13 +149,39 @@ export function composePersistentAgents(deps: PersistentAgentsCompositionDeps): 
     }
   };
 
+  const runBind = (): void => {
+    if (!threads || !running()) return;
+    void threads.binder.run().catch((err: unknown) => {
+      logger.warn('[persistent-agents] bind run failed', { error: errorName(err) });
+    });
+  };
+
   const signInChanged = (): void => {
     if (!threads || !running()) return;
-    void threads.directory.registerPending().catch((err: unknown) => {
-      logger.warn('[persistent-agents] directory registration failed', { error: errorName(err) });
-    });
-    threads.feed.kick();
+    const t = threads;
+    void t.directory.registerPending()
+      .catch((err: unknown) => {
+        logger.warn('[persistent-agents] directory registration failed', { error: errorName(err) });
+      })
+      .then(() => runBind());
+    t.feed.kick();
   };
+
+  // The read-only pull of connections not bound yet (constructed before the connection service it reports to).
+  const mirror = new LegacyInboundMirror({
+    store, registry, buildHandle, budget, isRunning: running, now, logger, captureSeamError: capture,
+    setInterval: (fn, ms) => setInterval(fn, ms),
+    clearInterval: (t) => clearInterval(t),
+    connections: {
+      onConnectionVerified: (id) => onConnectionVerified(id),
+      onAuthFailure: (id, e) => conn().onAuthFailure(id, e),
+      onConnectionGone: (id, e) => conn().onConnectionGone(id, e),
+    },
+    onBound: () => {
+      runBind();
+      threads?.feed.kick();
+    },
+  });
 
   const ctx: ConnectorWiringContext = {
     register: (reg, opts) => registry.register(reg, opts),
@@ -173,8 +197,11 @@ export function composePersistentAgents(deps: PersistentAgentsCompositionDeps): 
       return () => { persistentAgentEvents.off(PERSISTENT_AGENTS_CHANNEL, h); };
     },
     findConnectionIdByRemoteId: (connectorId, remoteId) => store.findConnectionIdByRemoteId(connectorId, remoteId),
-    kick: (id) => inbound.kick(id),
-    kickAll: () => threads?.feed.kick(),
+    kick: (id) => mirror.kick(id),
+    kickAll: () => {
+      mirror.kickAll();
+      threads?.feed.kick();
+    },
     reportRemotePatch: (id, patch) => store.patchRemote(id, patch),
     reportConnectionGone: (id, reason) => conn().onConnectionGone(id, reason),
     notifyAvailabilityChanged: () => {
@@ -212,23 +239,41 @@ export function composePersistentAgents(deps: PersistentAgentsCompositionDeps): 
       clearInterval: (t) => clearInterval(t),
       doorbellOpen: () => wiring?.threadsDoorbell?.isOpen() === true,
       hasPendingPosts: (identity) => store.hasPendingThreadPosts(identity),
-      onApplied: () => outbox.kick(),
+      onApplied: () => {
+        outbox.kick();
+        // Threads may just have become enabled for this account: bind what is not bound yet.
+        runBind();
+      },
       history: pager,
       onConnectionVerified,
     });
     feedRef = feed;
     const directory = new DirectorySync({ ...common, onRegistered: () => feed.kick() });
+    const binder = new ConnectionBinder({
+      ...common, now,
+      reconcile: (connectionId, items) => {
+        const h = buildHandle(connectionId);
+        const connector = h ? registry.get(h.connectorId) : undefined;
+        if (!h || !connector || h.state === 'revoked') return null;
+        return connector.reconcile(h, items, items[0]?.createdAt ?? now().toISOString(), { signal: AbortSignal.timeout(30_000) });
+      },
+      onBound: () => {
+        feedRef?.kick();
+        outbox.kick();
+        wiring?.threadsDoorbell?.changed();
+      },
+    });
     const lifecycle = new AgentLifecycle({
       ...common, now,
       // The losing candidate's revoke is queued on its row (failSwap with revokeNew); run the protocol-1 retries.
       revokeUnregistered: () => conn().runRevokeRetries(),
     });
-    threads = { transport, feed, outbox, pager, directory, lifecycle };
+    threads = { transport, feed, outbox, pager, directory, lifecycle, binder };
   }
 
   connections = new ConnectionService({
     store, registry, credentials, buildHandle, budget, now, sleep, logger, captureSeamError: capture,
-    pump: inbound,
+    pump: mirror,
     outbox: { kick: () => threads?.outbox.kick() },
     directoryManaged: (agentId) => {
       const agent = threads ? store.getAgentRow(agentId) : null;
@@ -289,6 +334,7 @@ export function composePersistentAgents(deps: PersistentAgentsCompositionDeps): 
   };
 
   const startWorkers = (): void => {
+    mirror.start();
     threads?.feed.start();
     threads?.outbox.start();
     wiring?.start();
@@ -299,6 +345,7 @@ export function composePersistentAgents(deps: PersistentAgentsCompositionDeps): 
   };
 
   const stopWorkers = (): void => {
+    mirror.stop();
     threads?.feed.stop();
     threads?.outbox.stop();
     if (maintenance !== null) clearInterval(maintenance);
@@ -353,6 +400,7 @@ export function composePersistentAgents(deps: PersistentAgentsCompositionDeps): 
     service,
     registry,
     threads,
+    mirror,
     start(): void {
       if (started) return;
       started = true;

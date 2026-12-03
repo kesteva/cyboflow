@@ -26,6 +26,7 @@ import { createFakeConnector, makeLogger, type FakeConnector } from '../services
 import { makeThreadsTestDb } from '../services/persistentAgents/__tests__/threadsFixtures';
 import { FakeThreadsRelay, type FakeThreadsDevice } from '../services/persistentAgents/connectors/bridge/__tests__/fakeThreadsRelay';
 import { AGENT_A, registerAgents } from '../services/persistentAgents/threads/__tests__/threadsHarness';
+import { THREADS_ERROR_CODES } from '../services/persistentAgents/threadsContract';
 
 const NOW = '2026-10-07T12:00:00.000Z';
 
@@ -216,6 +217,29 @@ describe('composePersistentAgents', () => {
     await c.service.send({ agentId: AGENT_A, text: 'after on' });
     await vi.waitFor(() => expect(relay.records(AGENT_A).map((r) => r.body)).toContain('after on'));
     expect(fake.calls.filter((x) => x.method === 'send')).toHaveLength(0);
+  });
+
+  it('a new local agent is registered and its connection bound; its post waits for the bind, then goes', async () => {
+    const relayConnectionId = relay.createConnection();
+    fake.script.pushConnect({
+      remoteId: relayConnectionId,
+      remote: { v: 1, origin: relay.origin, accountId: relay.accountId, relayConnectionId, transport: 'relay-mcp' },
+      transport: 'relay-mcp', inboundCursor: null, relayEpoch: 1, pairing: null, facts: [],
+    });
+    relay.inject({ route: 'bindAgent', times: 1 }, { kind: 'error', code: THREADS_ERROR_CODES.unavailable });
+    const c = compose();
+    c.start();
+    const { agentId, connectionId } = await c.service.connect({ agent: { displayName: 'Dot', vendor: 'openai-dots' }, connection: { kind: 'bridge', connectorId: 'bridge', transport: 'relay-mcp' } });
+    await vi.waitFor(() => expect(raw.prepare('SELECT directory_state FROM persistent_agents WHERE id = ?').get(agentId)).toEqual({ directory_state: 'registered' }));
+    await c.service.send({ agentId, text: 'after the bind' });
+    // The first bind failed: the post is held while the connection is not bound.
+    await vi.waitFor(() => expect(relay.requests.some((r) => r.route === 'bindAgent')).toBe(true));
+    expect(relay.records(agentId).map((r) => r.body)).not.toContain('after the bind');
+    // A sign-in change (the Bridge's availability) runs the bind again once its backoff has passed.
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 6_000 });
+    ctxSeen?.notifyAvailabilityChanged('bridge');
+    await vi.waitFor(() => expect(raw.prepare('SELECT bind_state FROM persistent_agent_connections WHERE id = ?').get(connectionId)).toEqual({ bind_state: 'bound' }), { timeout: 5_000 });
+    await vi.waitFor(() => expect(relay.records(agentId).map((r) => r.body)).toContain('after the bind'), { timeout: 10_000 });
   });
 
   it('the doorbell wants the account thread socket while running and signed in', () => {

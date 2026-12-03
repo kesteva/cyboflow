@@ -35,6 +35,7 @@ import type {
 import type {
   DirectoryAgentView,
   MarkReadResponse,
+  ThreadsBindState,
   ThreadHistoryPage,
   ThreadsDeleteAccepted,
   ThreadsDeleteKind,
@@ -67,6 +68,7 @@ import type {
   FeedStateRow,
   ThreadMemberRow,
   ThreadRangeRow,
+  ThreadMessageRow,
   ThreadRow,
   ThreadsIdentity,
   UsageRow,
@@ -87,6 +89,7 @@ import * as postWrites from './store/postWrites';
 import * as deleteLedgerWrites from './store/deleteLedgerWrites';
 import * as directoryWrites from './store/directoryWrites';
 import * as lifecycleWrites from './store/lifecycleWrites';
+import * as cutoverWrites from './store/cutoverWrites';
 import type { AgentListData, CredentialReferenceRow } from './store/reads';
 import type { DisconnectAgentResult, RemoteRevokeRecord } from './store/connectionWrites';
 
@@ -110,6 +113,8 @@ export type { ClaimedPost, NewPostInput, SettlePostOutcome, SettlePostResult } f
 export type { AgentToRegister } from './store/directoryWrites';
 export { HANDLE_CONFLICT_COPY } from './store/directoryWrites';
 export { REPLACE_LOST_COPY, THREADS_REPLACE_FROM } from './store/lifecycleWrites';
+export type { BindCandidate, LegacyAmbiguousOutcome, LegacyAmbiguousSettle } from './store/cutoverWrites';
+export { CUTOVER_UNCONFIRMED_COPY } from './store/cutoverWrites';
 
 export type PersistentAgentStoreOptions = StoreCoreOptions;
 
@@ -601,6 +606,38 @@ export class PersistentAgentStore {
   /** Due disconnects whose revoke goes through the directory. */
   listRelayRevokesDue(nowIso: string): ConnectionRow[] {
     return lifecycleWrites.listRelayRevokesDue(this.core, nowIso);
+  }
+
+  // ---- Cut-over of connections to agent threads (store/cutoverWrites.ts) -----------------------------
+
+  /** Connections whose mailbox is read, read-only, until they are bound. */
+  listLegacyPullTargets(): PumpTargetRow[] {
+    return cutoverWrites.listLegacyPullTargets(this.core);
+  }
+
+  /** One read-only pull mirrored into the agent's home thread, with the connection's facts (one transaction). */
+  applyLegacyPull(connectionId: string, batch: InboundBatch, opts: { expectedRelayEpoch?: number | null } = {}): Promise<ApplyInboundResult> {
+    return cutoverWrites.applyLegacyPull(this.core, connectionId, batch, opts);
+  }
+
+  /** A connection's bind state as this machine learned it (never lowered). */
+  recordConnectionBindState(connectionId: string, state: ThreadsBindState): Promise<boolean> {
+    return cutoverWrites.recordConnectionBindState(this.core, connectionId, state);
+  }
+
+  /** Agents of this account whose own current connection is not bound yet. */
+  listBindCandidates(identity: ThreadsIdentity): cutoverWrites.BindCandidate[] {
+    return cutoverWrites.listBindCandidates(this.core, identity);
+  }
+
+  /** The agent's pre-thread sends whose outcome is unknown. */
+  listLegacyAmbiguous(agentId: string): ThreadMessageRow[] {
+    return cutoverWrites.listLegacyAmbiguous(this.core, agentId);
+  }
+
+  /** Settle an ambiguous pre-thread send before the bind: awaiting import, re-posted, or failed with Resend. */
+  settleLegacyAmbiguous(messageId: string, outcome: cutoverWrites.LegacyAmbiguousOutcome): Promise<cutoverWrites.LegacyAmbiguousSettle> {
+    return cutoverWrites.settleLegacyAmbiguous(this.core, messageId, outcome);
   }
 
   // ---- Delete ledger (store/deleteLedgerWrites.ts) ---------------------------------------------------

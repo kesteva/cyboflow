@@ -1,0 +1,323 @@
+/**
+ * The per-connection cut-over to agent threads (design 8), as this machine records it:
+ *
+ * - A connection's bind state (unbound → importing → bound, never lowered). The relay's directory reports it in
+ *   the connection summary (directoryWrites mirrors it); this machine also records what its own bind call
+ *   answered, and an importing state when a protocol-1 call on the connection answered 426 connection_bound
+ *   (another computer bound it).
+ * - Until a connection is bound, a read-only protocol-1 pull of its mailbox: the inbound it returns is mirrored
+ *   into the agent's home thread as pre-cut-over rows (band 0), keyed by the envelope id, so the user still sees
+ *   replies and nothing is acknowledged or destroyed. A row that a cut-over import already brought (its record
+ *   names the same envelope in importedFrom) is not mirrored again; an import that arrives later is matched to
+ *   the mirrored row (threadApply). Receipts land on the pre-cut-over outbound row they name.
+ * - Before the bind, every ambiguous pre-thread send is settled: found by the protocol-1 reconcile (it is on
+ *   the mailbox, awaiting import), or else re-posted under its old id when younger than the mailbox's 7-day
+ *   retention, or shown failed with Resend.
+ *
+ * Part of the persistent-agents store (storeCore.ts has the write discipline).
+ */
+import {
+  LIVE_RETENTION_MS,
+  THREADS_BIND_STATES,
+  type ThreadsBindState,
+} from '../../../../../shared/types/relayProtocol';
+import {
+  MESSAGE_KINDS,
+  REMOTE_STATUSES,
+  THREAD_BAND_LEGACY,
+  THREAD_BAND_PENDING,
+  VERIFIED_FLAGS,
+  isOneOf,
+  type MessageKind,
+  type VerifiedFlag,
+} from '../../../../../shared/types/persistentAgents';
+import type { InboundBatch } from '../../../services/persistentAgents/connectorContract';
+import {
+  parseCapabilities,
+  parseRemote,
+  type AgentRow,
+  type ApplyInboundResult,
+  type ConnectionRow,
+  type PumpTargetRow,
+  type ThreadMessageRow,
+  type ThreadsIdentity,
+} from '../rows';
+import { MAX_ERROR_CHARS, THREADS_QUEUE, a, mergeRemoteJson, threadEmit, type Emit, type StoreCore } from './storeCore';
+import { cut, intOrNull, isValidLink, normalizeIso, sanitizeInboundBody, sanitizeLinks } from './sanitize';
+import { getAgentRow, getConnectionRow, queueKeyForConnection, requireConnection } from './reads';
+import { getThreadMessageRow, getThreadRow } from './threadReads';
+import { ensureHomeThreadInTxn, nextLegacyOrderKey } from './threadWrites';
+
+/** Kept on a pre-thread send that could not be confirmed before the switch to threads and is too old to re-post. */
+export const CUTOVER_UNCONFIRMED_COPY = 'Not confirmed before the switch to agent threads. Resend it if it is missing.';
+
+const BIND_RANK: Record<ThreadsBindState, number> = { unbound: 0, importing: 1, bound: 2 };
+
+/** True when the row holds no secret and no mailbox of this machine (a directory mirror). */
+const NOT_MIRROR = `COALESCE(CASE WHEN json_valid(c.remote_json) THEN json_extract(c.remote_json, '$.directoryMirror') END, 0) != 1`;
+
+/**
+ * Connections whose mailbox this machine reads, read-only, until they are bound: local Bridge connections
+ * (current, or a swap target waiting for evidence) that are live and whose bind has not begun.
+ */
+export function listLegacyPullTargets(core: StoreCore): PumpTargetRow[] {
+  return core.stmt(
+    `SELECT c.id, c.agent_id, c.connector_id, c.kind, c.state, c.is_current, c.swap_state, c.remote_revoke_state,
+            c.created_at, c.last_seen_at, c.remote_status_json, c.rate_limited_until, c.auth_retry_at
+       FROM persistent_agent_connections c
+       JOIN persistent_agents a ON a.id = c.agent_id
+      WHERE c.connect_state IS NULL AND a.archived_at IS NULL AND c.kind = 'bridge' AND ${NOT_MIRROR}
+        AND COALESCE(c.bind_state, 'unbound') = 'unbound'
+        AND (c.is_current = 1 OR c.swap_state = 'awaiting_verify')
+        AND c.state IN ('pending', 'verified', 'stale')
+      ORDER BY c.created_at ASC`,
+  ).all() as PumpTargetRow[];
+}
+
+/** The account a connection's remote_json names, when it is the agent's own; else null (unassigned). */
+function rowStamp(agent: AgentRow, conn: ConnectionRow): ThreadsIdentity | null {
+  const remote = parseRemote(conn.remote_json);
+  if (typeof agent.account_id !== 'string' || typeof agent.origin !== 'string') return null;
+  return remote.accountId === agent.account_id && remote.origin === agent.origin
+    ? { accountId: agent.account_id, origin: agent.origin }
+    : null;
+}
+
+function recordKindOf(kind: MessageKind): string {
+  return kind === 'delivery_report' ? 'delivery_report' : kind === 'system' ? 'system' : 'message';
+}
+
+/**
+ * One read-only pull of a connection's mailbox, in ONE transaction: inbound mirrored into the agent's home thread
+ * (deduped on the envelope id, against mirrored rows and imported records alike), receipts onto the outbound
+ * rows they name, and the connection's facts (cursor, evidence, observed flags, remote patch). With
+ * `expectedRelayEpoch` set and different from the row's, a repair committed while the pull was in flight: the
+ * content is stored but the connection row is left untouched.
+ */
+export function applyLegacyPull(
+  core: StoreCore, connectionId: string, batch: InboundBatch, opts: { expectedRelayEpoch?: number | null } = {},
+): Promise<ApplyInboundResult> {
+  return core.write(queueKeyForConnection(core, connectionId), () => {
+    const now = core.iso();
+    const conn = requireConnection(core, connectionId);
+    const agent = getAgentRow(core, conn.agent_id);
+    const fenced = opts.expectedRelayEpoch !== undefined && (conn.relay_epoch ?? null) !== (opts.expectedRelayEpoch ?? null);
+    const base: ApplyInboundResult = {
+      insertedMessageIds: [], receiptsApplied: 0, activityInserted: 0, usageReplaced: 0, evidence: false,
+      becameVerified: false, observedAdded: [], fenced,
+    };
+    if (!agent) return { result: base, emits: [] };
+    ensureHomeThreadInTxn(core, agent.id, null, now);
+    const thread = getThreadRow(core, agent.id);
+    if (!thread) return { result: base, emits: [] };
+    const stamp = rowStamp(agent, conn);
+
+    const inserted: string[] = [];
+    let unread = false;
+    let evidence = false;
+    const held = core.stmt(
+      `SELECT 1 FROM persistent_agent_thread_messages
+        WHERE thread_id = ? AND (legacy_remote_event_id = ? OR imported_from = ?) LIMIT 1`,
+    );
+    for (const m of batch.messages ?? []) {
+      if (typeof m.remoteEventId !== 'string' || m.remoteEventId === '') continue;
+      if (held.get(thread.id, m.remoteEventId, m.remoteEventId) !== undefined) continue;
+      const author: 'agent' | 'relay' | 'local' = m.author === 'relay' || m.author === 'local' ? m.author : 'agent';
+      const kind: MessageKind = isOneOf(MESSAGE_KINDS, m.kind) ? m.kind : 'system';
+      const delivery = m.delivery && isValidLink(m.delivery.prUrl)
+        ? JSON.stringify({
+          prUrl: m.delivery.prUrl,
+          ...(typeof m.delivery.summary === 'string' ? { summary: sanitizeInboundBody(m.delivery.summary).slice(0, 2_000) } : {}),
+          ...(typeof m.delivery.briefId === 'string' ? { briefId: m.delivery.briefId.slice(0, 200) } : {}),
+        })
+        : null;
+      const id = core.newId();
+      core.stmt(
+        `INSERT INTO persistent_agent_thread_messages
+           (id, thread_id, account_id, origin, band, order_key, record_kind, sender_kind, sender_agent_id, addressed_all,
+            addressed_json, body, links_json, delivery_json, at, legacy_direction, legacy_author, legacy_kind,
+            legacy_connection_id, legacy_remote_event_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ${THREAD_BAND_LEGACY}, ?, ?, ?, ?, 0, '[]', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        id, thread.id, stamp?.accountId ?? null, stamp?.origin ?? null, nextLegacyOrderKey(core, thread.id), recordKindOf(kind),
+        author === 'agent' ? 'agent' : 'system', author === 'agent' ? agent.id : null, sanitizeInboundBody(m.body),
+        JSON.stringify(sanitizeLinks(m.links)), delivery, m.remoteCreatedAt ? normalizeIso(m.remoteCreatedAt, now) : now,
+        author === 'local' ? 'local' : 'in', author, kind, connectionId, m.remoteEventId, now, now,
+      );
+      inserted.push(id);
+      if (author !== 'local') evidence = true;
+      if (author === 'agent' && (kind === 'text' || kind === 'delivery_report')) unread = true;
+    }
+
+    const receiptIds: string[] = [];
+    for (const rc of batch.receipts ?? []) {
+      if (typeof rc.localMessageId !== 'string' || rc.localMessageId === '') continue;
+      if (rc.event !== 'picked_up' && rc.event !== 'acked' && rc.event !== 'declined') continue;
+      const at = normalizeIso(rc.at, now);
+      const ack = rc.event === 'picked_up' ? null : rc.event;
+      const r = core.stmt(
+        `UPDATE persistent_agent_thread_messages
+            SET legacy_picked_up_at = COALESCE(legacy_picked_up_at, ?),
+                legacy_remote_ack = CASE WHEN ? IS NOT NULL THEN ? ELSE legacy_remote_ack END,
+                legacy_remote_ack_at = CASE WHEN ? IS NOT NULL THEN COALESCE(legacy_remote_ack_at, ?) ELSE legacy_remote_ack_at END,
+                legacy_send_state = CASE WHEN legacy_send_state IN ('queued', 'ambiguous', 'in_flight', 'creating')
+                                         THEN 'on_bridge' ELSE legacy_send_state END,
+                legacy_sent_at = COALESCE(legacy_sent_at, ?), updated_at = ?
+          WHERE id = ? AND thread_id = ? AND band = ${THREAD_BAND_LEGACY} AND legacy_direction = 'out'`,
+      ).run(at, ack, ack, ack, at, at, now, rc.localMessageId, thread.id);
+      if (r.changes === 1) receiptIds.push(rc.localMessageId);
+    }
+    if (receiptIds.length > 0) evidence = true;
+
+    const emits: Emit[] = [];
+    const touched = [...inserted, ...receiptIds];
+    if (touched.length > 0) emits.push(threadEmit(thread, 'messages', touched));
+    if (unread) emits.push(a('unread', agent.id));
+    const result: ApplyInboundResult = { ...base, insertedMessageIds: inserted, receiptsApplied: receiptIds.length, evidence };
+    if (fenced) return { result, emits };
+
+    // The connection's facts (a Bridge connection is verified only by what the connector observed).
+    const observedNow = new Set<VerifiedFlag>((batch.observed ?? []).filter((f) => isOneOf(VERIFIED_FLAGS, f)));
+    const caps = parseCapabilities(conn.capabilities_json);
+    const observedAdded: VerifiedFlag[] = [];
+    for (const f of observedNow) {
+      if (caps.observed[f] === undefined) {
+        caps.observed[f] = now;
+        observedAdded.push(f);
+      }
+    }
+    let state = conn.state;
+    let verifiedAt = conn.verified_at;
+    if (state === 'pending' && observedNow.has('round-trip')) {
+      state = 'verified';
+      verifiedAt = verifiedAt ?? now;
+    } else if (state === 'stale' && evidence) {
+      state = 'verified';
+    }
+    const remoteJson = mergeRemoteJson(conn.remote_json, batch.remotePatch);
+    let lastSeenAt = conn.last_seen_at;
+    if (evidence) {
+      const seen = batch.lastSeenAt !== undefined ? normalizeIso(batch.lastSeenAt, now) : now;
+      lastSeenAt = (conn.last_seen_at ?? '') > seen ? conn.last_seen_at : seen;
+    }
+    const remoteStatusJson = batch.remoteStatus !== undefined && isOneOf(REMOTE_STATUSES, batch.remoteStatus)
+      ? JSON.stringify({ status: batch.remoteStatus, at: now })
+      : conn.remote_status_json;
+    const relayEpoch = intOrNull(batch.cursorEpoch) ?? conn.relay_epoch;
+    core.stmt(
+      `UPDATE persistent_agent_connections
+          SET inbound_cursor = ?, relay_epoch = ?, capabilities_json = ?, rate_limited_until = NULL, remote_status_json = ?,
+              remote_json = ?, last_seen_at = ?, state = ?, verified_at = ?, updated_at = ?
+        WHERE id = ?`,
+    ).run(
+      batch.nextCursor ?? null, relayEpoch, JSON.stringify(caps), remoteStatusJson, remoteJson, lastSeenAt, state,
+      verifiedAt, now, connectionId,
+    );
+    const changed = state !== conn.state || observedAdded.length > 0 || lastSeenAt !== conn.last_seen_at
+      || remoteJson !== conn.remote_json || conn.rate_limited_until !== null || remoteStatusJson !== conn.remote_status_json;
+    if (changed) emits.push(a('connection', agent.id));
+    return {
+      result: { ...result, becameVerified: conn.state === 'pending' && state === 'verified', observedAdded },
+      emits,
+    };
+  });
+}
+
+/**
+ * Record a connection's bind state as this machine learned it (its own bind call's answer, or 426
+ * connection_bound on a protocol-1 call). Never lowered. Returns whether it changed.
+ */
+export function recordConnectionBindState(core: StoreCore, connectionId: string, state: ThreadsBindState): Promise<boolean> {
+  return core.write(queueKeyForConnection(core, connectionId), () => {
+    const row = getConnectionRow(core, connectionId);
+    if (!row) return { result: false, emits: [] };
+    const cur: ThreadsBindState = isOneOf(THREADS_BIND_STATES, row.bind_state) ? row.bind_state : 'unbound';
+    if (row.bind_state !== null && BIND_RANK[state] <= BIND_RANK[cur]) return { result: false, emits: [] };
+    core.stmt('UPDATE persistent_agent_connections SET bind_state = ?, updated_at = ? WHERE id = ?').run(state, core.iso(), connectionId);
+    return { result: true, emits: [a('connection', row.agent_id)] };
+  });
+}
+
+/** A local agent of this account whose current connection is to be bound. */
+export interface BindCandidate {
+  agentId: string;
+  connectionId: string;
+  relayConnectionId: string;
+  generation: number;
+}
+
+/**
+ * Agents of this account the directory knows whose current connection is this machine's own (not a directory
+ * mirror), live, and not bound yet.
+ */
+export function listBindCandidates(core: StoreCore, identity: ThreadsIdentity): BindCandidate[] {
+  return (core.stmt(
+    `SELECT a.id AS agentId, c.id AS connectionId, c.remote_id AS relayConnectionId, a.relay_generation AS generation
+       FROM persistent_agents a JOIN persistent_agent_connections c ON c.agent_id = a.id AND c.is_current = 1
+      WHERE a.account_id = ? AND a.origin = ? AND a.archived_at IS NULL AND a.relay_generation IS NOT NULL
+        AND a.directory_state != 'local' AND c.kind = 'bridge' AND c.connect_state IS NULL AND c.state != 'revoked'
+        AND c.remote_id IS NOT NULL AND ${NOT_MIRROR} AND COALESCE(c.bind_state, 'unbound') != 'bound'
+      ORDER BY a.created_at ASC, a.id ASC`,
+  ).all(identity.accountId, identity.origin) as BindCandidate[]);
+}
+
+/** The agent's pre-thread sends whose outcome is unknown (in its home thread), oldest first. */
+export function listLegacyAmbiguous(core: StoreCore, agentId: string): ThreadMessageRow[] {
+  return core.stmt(
+    `SELECT * FROM persistent_agent_thread_messages
+      WHERE thread_id = ? AND band = ${THREAD_BAND_LEGACY} AND legacy_direction = 'out' AND legacy_send_state = 'ambiguous'
+        AND is_probe = 0
+      ORDER BY order_key ASC`,
+  ).all(agentId) as ThreadMessageRow[];
+}
+
+export type LegacyAmbiguousOutcome =
+  /** The protocol-1 reconcile found it on the mailbox: it is awaiting import. */
+  | { kind: 'found'; at: string }
+  /** Still unknown: re-posted under its old id when young enough, else shown failed with Resend. */
+  | { kind: 'unresolved' };
+
+export type LegacyAmbiguousSettle = 'awaiting_import' | 'reposted' | 'failed' | 'stale';
+
+/**
+ * Settle one ambiguous pre-thread send before its connection's bind (design 8). An unresolved send younger than
+ * the mailbox's retention (LIVE_RETENTION_MS, by its creation time) becomes a pending post with its old id as
+ * clientOpId, at the bottom of the home thread (a home-thread post's delivery uses its clientOpId as the envelope
+ * id, so the mailbox's dedupe recognises a copy it already holds). An older one is shown failed, frozen just
+ * after the pre-cut-over rows, and keeps its text for Resend.
+ */
+export function settleLegacyAmbiguous(core: StoreCore, messageId: string, outcome: LegacyAmbiguousOutcome): Promise<LegacyAmbiguousSettle> {
+  // On the threads queue: it may turn the row into a pending post, which the post outbox claims there.
+  return core.write<LegacyAmbiguousSettle>(THREADS_QUEUE, () => {
+    const row = getThreadMessageRow(core, messageId);
+    if (!row || row.band !== THREAD_BAND_LEGACY || row.legacy_send_state !== 'ambiguous') return { result: 'stale', emits: [] };
+    const thread = getThreadRow(core, row.thread_id);
+    if (!thread) return { result: 'stale', emits: [] };
+    const now = core.iso();
+    if (outcome.kind === 'found') {
+      core.stmt(
+        `UPDATE persistent_agent_thread_messages SET legacy_send_state = 'on_bridge', legacy_sent_at = COALESCE(legacy_sent_at, ?),
+           updated_at = ? WHERE id = ?`,
+      ).run(outcome.at, now, messageId);
+      return { result: 'awaiting_import', emits: [threadEmit(thread, 'messages', [messageId])] };
+    }
+    const order = (core.stmt(
+      `SELECT COALESCE(MAX(order_key), 0) AS n FROM persistent_agent_thread_messages WHERE thread_id = ? AND band = ${THREAD_BAND_PENDING}`,
+    ).get(row.thread_id) as { n: number }).n + 1;
+    const created = Date.parse(row.created_at);
+    const young = Number.isFinite(created) && core.now().getTime() - created < LIVE_RETENTION_MS;
+    const sendable = young && row.account_id !== null && row.origin !== null;
+    core.stmt(
+      `UPDATE persistent_agent_thread_messages
+          SET band = ${THREAD_BAND_PENDING}, order_key = ?, client_op_id = COALESCE(client_op_id, id), sender_kind = 'user',
+              addressed_all = 1, mentions_json = '[]', post_state = ?, post_attempts = 0, attempted_epoch = NULL,
+              next_attempt_at = NULL, last_error = ?, frozen_after_epoch = ?, frozen_after_seq = ?,
+              legacy_send_state = NULL, updated_at = ?
+        WHERE id = ?`,
+    ).run(
+      order, sendable ? 'pending' : 'failed', sendable ? null : cut(CUTOVER_UNCONFIRMED_COPY, MAX_ERROR_CHARS),
+      sendable ? null : 0, sendable ? null : 0, now, messageId,
+    );
+    return { result: sendable ? 'reposted' : 'failed', emits: [threadEmit(thread, 'messages', [messageId])] };
+  });
+}

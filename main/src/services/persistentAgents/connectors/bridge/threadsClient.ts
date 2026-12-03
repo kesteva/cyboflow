@@ -93,6 +93,7 @@ const FAILURE_KIND_FOR_RELAY_KIND: Record<RelayErrorKind, ThreadsFailureKind> = 
   connection_revoked: 'conflict',
   connection_limit: 'conflict',
   connection_init_failed: 'unavailable',
+  connection_bound: 'conflict',
   stale_epoch: 'stale',
   ack_beyond_served: 'unexpected',
   rate_limited: 'rate_limited',

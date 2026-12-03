@@ -5,6 +5,8 @@
  * - A post carries its clientOpId (unique per account; a re-posted pre-thread send keeps its old envelope id)
  *   and the account and origin it was written under: it is only ever claimed under that account.
  * - Posts of one thread leave in insert order: a later post waits while an earlier one is still pending.
+ * - A post to a home thread waits while the agent's current connection is not bound to agent threads yet
+ *   (design 8: the user's posts to that agent stay pending until the cut-over of its connection).
  * - A pending post records the account epoch of its FIRST attempt. After an epoch change (a server restore)
  *   an attempted post is never re-sent on its own: it becomes outcome_unknown and waits for Resend.
  * - A post that stops (failed for good, or outcome unknown) keeps its text and its reason and is frozen at
@@ -213,6 +215,9 @@ export function claimPost(
         WHERE m.account_id = ? AND m.origin = ? AND m.band = ${THREAD_BAND_PENDING} AND m.post_state = 'pending'
           AND (m.next_attempt_at IS NULL OR m.next_attempt_at <= ?)
           AND t.deleted_at IS NULL AND t.deleting = 0
+          AND NOT EXISTS (SELECT 1 FROM persistent_agent_connections c
+                           WHERE t.is_home = 1 AND c.agent_id = t.home_agent_id AND c.is_current = 1
+                             AND COALESCE(c.bind_state, 'unbound') != 'bound')
           AND NOT EXISTS (SELECT 1 FROM persistent_agent_thread_messages e
                            WHERE e.thread_id = m.thread_id AND e.band = ${THREAD_BAND_PENDING}
                              AND e.post_state = 'pending' AND e.order_key < m.order_key)

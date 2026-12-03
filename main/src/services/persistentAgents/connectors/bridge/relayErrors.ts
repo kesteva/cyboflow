@@ -19,7 +19,7 @@ import {
 } from '../../../../../../shared/types/relayProtocol';
 import { computeBackoffMs, parseRetryAfter } from '../../../cloud/backoff';
 import { ConnectorError } from '../../connectorErrors';
-import { THREADS_CODE_FAILURE_KIND, type ThreadsFailureKind } from '../../threadsContract';
+import { THREADS_CODE_FAILURE_KIND, THREADS_ERROR_CODES, type ThreadsFailureKind } from '../../threadsContract';
 import { BRIDGE_COPY, isBridgeCopyKey } from './copy';
 import {
   BACKOFF_RATE_LIMITED,
@@ -38,6 +38,10 @@ export type RelayErrorKind =
   | 'update_required' | 'unauthorized' | 'device_revoked' | 'not_entitled'
   | 'not_found' | 'connection_revoked' | 'connection_limit' | 'connection_init_failed'
   | 'stale_epoch' | 'ack_beyond_served'
+  // A protocol-1 data-plane or lifecycle call on a connection whose agent-thread bind has begun (426
+  // connection_bound): the connection is bound (possibly by another computer) and is served through the thread
+  // API now. Not an update request.
+  | 'connection_bound'
   | 'rate_limited' | 'unavailable' | 'revoke_pending'
   | 'invalid_request' | 'too_large' | 'unexpected'
   // Thread API (protocol 2) conditions with no protocol-1 counterpart.
@@ -223,6 +227,8 @@ export function classifyRelayResponse(input: ClassifyInput): ClassifiedFailure {
   }
   if (status === 413) return { error: mk('too_large'), backoffClass: null };
   if (status === 426) {
+    // connection_bound shares the status but means "bound elsewhere, switch to threads", never "update required".
+    if (code === THREADS_ERROR_CODES.connection_bound) return { error: mk('connection_bound'), backoffClass: null };
     return { error: mk('update_required', { protocolRange: protocolRangeOf(input, details) }), backoffClass: null };
   }
   if (status === 429) {
@@ -439,6 +445,8 @@ export function toConnectorError(e: unknown, op: BridgeOp): ConnectorError {
       return new ConnectorError('conflict', msg, { httpStatus, code: e.code });
     case 'threads_gone':
       return new ConnectorError('not_found', msg, { httpStatus, code: e.code });
+    case 'connection_bound':
+      return new ConnectorError('conflict', msg, { httpStatus, code: THREADS_ERROR_CODES.connection_bound });
     case 'threads_disabled':
       return new ConnectorError('retryable', msg, { httpStatus, code: e.code, retryAfterMs: e.retryAfterMs });
     case 'stale_epoch':

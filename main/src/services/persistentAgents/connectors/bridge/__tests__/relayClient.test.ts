@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { RelayClient } from '../relayClient';
-import { RelayHttpError } from '../relayErrors';
+import { RelayHttpError, toConnectorError } from '../relayErrors';
+import { THREADS_ERROR_CODES } from '../../../threadsContract';
 import { fakeDevice, FakeCloud } from './fakeCloud';
 import { setupBridge, type BridgeHarness } from './fakeCore';
 import { FakeRelay } from './fakeRelay';
@@ -104,6 +105,20 @@ describe('RelayClient', () => {
     });
     const e = await caught(h.bridge.relay.listConnections());
     expect(e.protocolRange).toEqual({ min: 4, max: 5 });
+  });
+
+  it('426 connection_bound means bound elsewhere: its own kind, a conflict for the core, and no update gate', async () => {
+    h = setupBridge();
+    const spy = vi.spyOn(h.bridge.runtime, 'onUpdateRequired');
+    const created = await h.bridge.relay.createConnection({ transport: 'relay-mcp' });
+    h.relay.bound.add(created.connectionId);
+    const e = await caught(h.bridge.relay.pullInbound(created.connectionId, { epoch: 0, after: 0 }));
+    expect(e).toMatchObject({ kind: 'connection_bound', status: 426, code: THREADS_ERROR_CODES.connection_bound });
+    expect(spy).not.toHaveBeenCalled();
+    expect(h.bridge.runtime.status().state).not.toBe('needs_update');
+    expect(toConnectorError(e, 'pull')).toMatchObject({ kind: 'conflict', code: THREADS_ERROR_CODES.connection_bound });
+    // Other calls on the account keep working.
+    await h.bridge.relay.listConnections();
   });
 
   it('401 device_revoked marks the device revoked (once)', async () => {

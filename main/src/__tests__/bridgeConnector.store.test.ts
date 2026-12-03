@@ -85,9 +85,10 @@ function closeDb(): void {
   dbService = null;
 }
 
-function connRow(connectionId: string): { remote_id: string; inbound_cursor: string | null; relay_epoch: number | null; remote_json: string | null; state: string } {
-  return raw().prepare('SELECT remote_id, inbound_cursor, relay_epoch, remote_json, state FROM persistent_agent_connections WHERE id = ?')
-    .get(connectionId) as { remote_id: string; inbound_cursor: string | null; relay_epoch: number | null; remote_json: string | null; state: string };
+interface ConnRowView { remote_id: string; inbound_cursor: string | null; relay_epoch: number | null; remote_json: string | null; state: string; bind_state: string | null }
+function connRow(connectionId: string): ConnRowView {
+  return raw().prepare('SELECT remote_id, inbound_cursor, relay_epoch, remote_json, state, bind_state FROM persistent_agent_connections WHERE id = ?')
+    .get(connectionId) as ConnRowView;
 }
 
 function inboundCount(connectionId: string): number {
@@ -143,6 +144,15 @@ function boot(): Booted {
   comp.start();
   if (ctx === null) throw new Error('wiring context not captured');
   return { comp, ctx, cloud, capture };
+}
+
+/** Advances fake time in small steps until `cond` holds. */
+async function until(cond: () => boolean, maxMs = 60_000): Promise<void> {
+  for (let t = 0; t <= maxMs; t += 250) {
+    if (cond()) return;
+    await vi.advanceTimersByTimeAsync(250);
+  }
+  if (!cond()) throw new Error('condition not reached in fake time');
 }
 
 async function connect(b: Booted, transport: 'relay-mcp' | 'relay-http' = 'relay-mcp') {
@@ -209,4 +219,33 @@ describe('Bridge connector on the real persistent-agent store', () => {
     expect(b.comp.service.getPairing({ connectionId: res.connectionId })?.instructionBrief ?? null).toBeNull();
   });
 
+  it('before the bind the mailbox is read read-only: 250 replies mirrored into the home thread in pages, nothing acknowledged', async () => {
+    const b = boot();
+    const res = await connect(b);
+    for (let i = 1; i <= 250; i++) relay.vendorSend(res.relayId, { body: `reply ${i}` });
+    b.ctx.kick(res.connectionId);
+    await until(() => inboundCount(res.connectionId) === 250);
+    expect(pages).toEqual([100, 100, 50]);
+    expect(acks).toEqual([]);
+    expect(relay.inboundRows(res.relayId)).toHaveLength(250);
+    const page = b.comp.service.getThread({ agentId: res.agentId, limit: 200 });
+    expect(page.messages.at(-1)).toMatchObject({ band: 0, direction: 'in', body: 'reply 250' });
+    // A re-read stores nothing twice.
+    b.ctx.kick(res.connectionId);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(inboundCount(res.connectionId)).toBe(250);
+  });
+
+  it('426 connection_bound on a protocol-1 call: the connection is recorded bound elsewhere, never "update required"', async () => {
+    const b = boot();
+    const res = await connect(b);
+    relay.bound.add(res.relayId);
+    b.ctx.kick(res.connectionId);
+    await until(() => connRow(res.connectionId).bind_state === 'importing');
+    expect(b.comp.service.listConnectors()[0].availability.state).not.toBe('needs_update');
+    const before = relay.count(/\/inbound(\?|$)/);
+    b.ctx.kick(res.connectionId);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(relay.count(/\/inbound(\?|$)/)).toBe(before);
+  });
 });
