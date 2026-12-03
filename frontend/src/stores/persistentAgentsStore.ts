@@ -122,14 +122,23 @@ export interface PersistentAgentsState {
 }
 
 /**
- * Display order of a thread's messages: band first (0 pre-cut-over, 1 sequenced, 2 pending), then the order key
- * main supplies (compared as a string: old order, seq, insert order; a failed post keeps the place it had), then
- * the id. No clock and no seq is read here, so a late-arriving record with a lower seq slots before the ones held.
+ * Display order of a thread's messages: the order key main supplies, compared as a string, then the id. The key
+ * already starts with its band (0 pre-cut-over, 1 sequenced, 2 pending), then the position inside it (old order,
+ * seq, insert order). A post that stopped (failed, or outcome unknown) is still a pending row (`band` 2), but main
+ * keys it in the sequenced band right after the record it followed, so it keeps the place it had: `band` is never
+ * read here. No clock and no seq is read either, so a late-arriving record with a lower seq slots before the ones
+ * held.
  */
 export function compareThreadMessages(a: ThreadMessage, b: ThreadMessage): number {
-  if (a.band !== b.band) return a.band - b.band;
   if (a.orderKey !== b.orderKey) return a.orderKey < b.orderKey ? -1 : 1;
   return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+}
+
+const PENDING_KEY_PREFIX = `${THREAD_BAND_PENDING}:`;
+
+/** Whether a message sorts with the posts still waiting to be sequenced (its key is in the pending band). */
+function sortsAsPending(m: ThreadMessage): boolean {
+  return m.orderKey.startsWith(PENDING_KEY_PREFIX);
 }
 
 /** Union by id (incoming wins), sorted by {@link compareThreadMessages}. Pure. */
@@ -147,7 +156,8 @@ export function mergeThreadMessages(
  * What the newest page says about the messages held. A page that stops short of the oldest settled message held
  * leaves a hole, so the cache restarts from it. Otherwise the page is the truth for its own range: a held message
  * inside that range the page no longer has was deleted, and a page with no older messages is the whole thread.
- * A pending post is ignored for the hole check (it always sorts after every sequenced record).
+ * A post still waiting to be sequenced is ignored for the hole check (its key sorts after every sequenced record);
+ * a stopped post is not, since main keys it at the place it had among the sequenced records.
  */
 export function reconcileLatestPage(
   held: readonly ThreadMessage[],
@@ -162,7 +172,7 @@ export function reconcileLatestPage(
   }
   let newestSettled: ThreadMessage | undefined;
   for (const m of held) {
-    if (m.band === THREAD_BAND_PENDING) continue;
+    if (sortsAsPending(m)) continue;
     if (newestSettled === undefined || compareThreadMessages(m, newestSettled) > 0) newestSettled = m;
   }
   if (pageHasMore && newestSettled !== undefined && compareThreadMessages(oldestIncoming, newestSettled) > 0) {

@@ -105,6 +105,29 @@ const pend = (i: number, over: Parameters<typeof makeMessage>[0] = {}) =>
     postState: 'pending',
     ...over,
   });
+/**
+ * This machine's post that stopped (failed, or outcome unknown) right after the record at seq `after`, as main
+ * hands it over: still a pending row (band 2, no seq), keyed in the sequenced band right after that record, with
+ * its insert order as the last part.
+ */
+const stopped = (
+  id: string,
+  after: number,
+  postState: 'failed' | 'outcome_unknown',
+  insertOrder = 1,
+  over: Parameters<typeof makeMessage>[0] = {},
+) =>
+  makeMessage({
+    id,
+    band: THREAD_BAND_PENDING,
+    seq: null,
+    epoch: null,
+    recordId: null,
+    orderKey: threadOrderKey(THREAD_BAND_SEQUENCED, after, 1, insertOrder + 1),
+    postState,
+    lastError: postState === 'failed' ? 'The agent left the thread.' : null,
+    ...over,
+  });
 const page = (messages: ReturnType<typeof makeMessage>[], hasMore = false) => ({
   agentId: 'a1',
   threadId: 'a1',
@@ -520,6 +543,34 @@ describe('persistentAgentsStore: threads', () => {
     expect(store.getState().threads.a1.messages.map((m) => m.id)).toEqual(['m1', 'm2', 'm3', 'p1']);
   });
 
+  it('a stopped post keeps its place when a refetch brings a newer page that no longer reaches it', async () => {
+    const failed = stopped('f1', 2, 'failed');
+    getThreadQuery.mockResolvedValue(page([mk(1), mk(2), failed, mk(3)]));
+    store.getState().openThread('a1');
+    await advance(0);
+    expect(store.getState().threads.a1.messages.map((m) => m.id)).toEqual(['m1', 'm2', 'f1', 'm3']);
+    // The newest page starts at m3: the stopped post lies before it and is still held, where it was.
+    getThreadQuery.mockResolvedValue(page([mk(3), mk(4), mk(5)], true));
+    threadHandlers?.onData({ agentId: 'a1', threadId: 'a1', kind: 'messages', messageIds: [] });
+    await advance(200);
+    const t = store.getState().threads.a1;
+    expect(t.messages.map((m) => m.id)).toEqual(['m1', 'm2', 'f1', 'm3', 'm4', 'm5']);
+    expect(t.messages[2]).toMatchObject({ band: THREAD_BAND_PENDING, postState: 'failed' });
+  });
+
+  it('a post whose outcome is unknown stays between the records around it, before posts still waiting', async () => {
+    const unknown = stopped('u1', 1, 'outcome_unknown');
+    getThreadQuery.mockResolvedValue(page([pend(1), mk(2), unknown, mk(1)]));
+    store.getState().openThread('a1');
+    await advance(0);
+    expect(store.getState().threads.a1.messages.map((m) => m.id)).toEqual(['m1', 'u1', 'm2', 'p1']);
+    // An earlier page arrives: the post keeps its place among the merged records.
+    store.setState((s) => ({ threads: { ...s.threads, a1: { ...s.threads.a1, hasMore: true } } }));
+    getThreadQuery.mockResolvedValue(page([makeMessage({ id: 'old', band: THREAD_BAND_LEGACY, orderKey: threadOrderKey(THREAD_BAND_LEGACY, 9) })]));
+    await store.getState().loadEarlier('a1');
+    expect(store.getState().threads.a1.messages.map((m) => m.id)).toEqual(['old', 'm1', 'u1', 'm2', 'p1']);
+  });
+
   it('send posts to the thread, refetches on ok and returns a LocalFailure on a throw', async () => {
     store.getState().openThread('a1');
     await advance(0);
@@ -574,7 +625,7 @@ describe('persistentAgentsStore: threads', () => {
 });
 
 describe('compareThreadMessages', () => {
-  it('orders by band (legacy < sequenced < pending), then order key, then id', () => {
+  it('orders by the order key (legacy < sequenced < pending by its band prefix), then id', () => {
     const legacy = makeMessage({ id: 'z', band: THREAD_BAND_LEGACY, orderKey: threadOrderKey(THREAD_BAND_LEGACY, 5) });
     const seq = mk(1);
     const pending = pend(1);
@@ -595,13 +646,27 @@ describe('compareThreadMessages', () => {
   });
 
   it('a stopped post keeps the place it had: after the record it followed, before the next', () => {
-    const failed = mk(0, {
+    const failed = makeMessage({
       id: 'f1',
+      band: THREAD_BAND_PENDING,
       postState: 'failed',
       orderKey: threadOrderKey(THREAD_BAND_SEQUENCED, 5, 1, 3),
     });
-    const out = [mk(6), failed, mk(5)].sort(compareThreadMessages);
-    expect(out.map((m) => m.id)).toEqual(['m5', 'f1', 'm6']);
+    const out = [mk(6), pend(1), failed, mk(5)].sort(compareThreadMessages);
+    expect(out.map((m) => m.id)).toEqual(['m5', 'f1', 'm6', 'p1']);
+  });
+
+  it('reads the order key, never the band: a failed and an outcome-unknown post as main sends them', () => {
+    const failed = stopped('f1', 2, 'failed', 4);
+    const unknown = stopped('u1', 2, 'outcome_unknown', 7);
+    expect(failed.band).toBe(THREAD_BAND_PENDING);
+    const out = [pend(3), mk(3), unknown, mk(2), failed, mk(1)].sort(compareThreadMessages);
+    expect(out.map((m) => m.id)).toEqual(['m1', 'm2', 'f1', 'u1', 'm3', 'p3']);
+  });
+
+  it('a later-arriving record merges around a stopped post without moving it', () => {
+    const out = mergeThreadMessages([mk(1), stopped('f1', 1, 'failed'), mk(4)], [mk(2), mk(3)]);
+    expect(out.map((m) => m.id)).toEqual(['m1', 'f1', 'm2', 'm3', 'm4']);
   });
 
   it('breaks a tie by id', () => {
@@ -629,6 +694,51 @@ describe('reconcileLatestPage', () => {
   it('keeps the older pages held and the held hasMore when the new page overlaps', () => {
     const out = reconcileLatestPage([mk(1), mk(2), mk(3)], [mk(3), mk(4)], true, false);
     expect(out.messages.map((m) => m.id)).toEqual(['m1', 'm2', 'm3', 'm4']);
+    expect(out.hasMore).toBe(false);
+  });
+
+  it('a frozen post older than the newest page survives the refetch, at its place', () => {
+    for (const state of ['failed', 'outcome_unknown'] as const) {
+      const held = [mk(1), mk(2), stopped('f1', 2, state), mk(3), mk(4)];
+      const out = reconcileLatestPage(held, [mk(4), mk(5)], true, false);
+      expect(out.messages.map((m) => m.id)).toEqual(['m1', 'm2', 'f1', 'm3', 'm4', 'm5']);
+      expect(out.hasMore).toBe(false);
+    }
+  });
+
+  it('a frozen post inside the page range is taken from the page, and dropped when the page no longer has it', () => {
+    const held = [mk(1), mk(2), stopped('f1', 2, 'failed', 1, { body: 'old' }), mk(3)];
+    const kept = reconcileLatestPage(held, [mk(2), stopped('f1', 2, 'failed', 1, { body: 'new' }), mk(3)], true, false);
+    expect(kept.messages.map((m) => m.id)).toEqual(['m1', 'm2', 'f1', 'm3']);
+    expect(kept.messages[2].body).toBe('new');
+    // Cleared (a Clear on another machine removed it): within the page range and gone from the page.
+    const cleared = reconcileLatestPage(held, [mk(2), mk(3)], true, false);
+    expect(cleared.messages.map((m) => m.id)).toEqual(['m1', 'm2', 'm3']);
+  });
+
+  it('a frozen post counts as held history for the hole check, a post still waiting does not', () => {
+    // Nothing older than the page is held but a waiting post: no hole to restart from, the page is taken as is.
+    const onlyWaiting = reconcileLatestPage([pend(1)], [mk(4), mk(5), pend(1)], true, false);
+    expect(onlyWaiting.messages.map((m) => m.id)).toEqual(['m4', 'm5', 'p1']);
+    expect(onlyWaiting.hasMore).toBe(true);
+    // A frozen post that follows m5 is newer than the page's oldest record: the page overlaps, so it is kept.
+    const frozen = stopped('f1', 5, 'failed');
+    const overlap = reconcileLatestPage([mk(5), frozen], [mk(5), frozen, mk(6)], true, true);
+    expect(overlap.messages.map((m) => m.id)).toEqual(['m5', 'f1', 'm6']);
+    expect(overlap.hasMore).toBe(true);
+  });
+
+  it('a hole restarts the cache from the page, with a frozen post in it at its place', () => {
+    const held = [mk(1), mk(2), stopped('f0', 1, 'failed')];
+    const newer = [...Array.from({ length: 5 }, (_, i) => mk(10 + i)), stopped('f1', 11, 'outcome_unknown'), pend(1)];
+    const out = reconcileLatestPage(held, newer, true, false);
+    expect(out.messages.map((m) => m.id)).toEqual(['m10', 'm11', 'f1', 'm12', 'm13', 'm14', 'p1']);
+    expect(out.hasMore).toBe(true);
+  });
+
+  it('a page with nothing older is the whole thread, frozen posts in place', () => {
+    const out = reconcileLatestPage([mk(1), mk(2)], [mk(1), stopped('f1', 1, 'failed'), mk(2)], false, true);
+    expect(out.messages.map((m) => m.id)).toEqual(['m1', 'f1', 'm2']);
     expect(out.hasMore).toBe(false);
   });
 });
