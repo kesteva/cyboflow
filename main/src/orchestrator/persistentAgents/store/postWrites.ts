@@ -58,7 +58,13 @@ export type SettlePostOutcome =
   | { kind: 'failed'; error: string }
   | { kind: 'outcome_unknown'; error: string | null };
 
-/** applied; stale = the row moved on (another settle, a sync promoted it, a Resend); fenced = the epoch moved. */
+/**
+ * applied; fenced = the epoch moved; stale = nothing was written: the row moved on (another settle, a sync
+ * promoted it, a Resend), or a posted answer could not be applied to it (it names another clientOpId, or its
+ * record is malformed or belongs to another thread). In that second case the row stays pending under its
+ * lease: thread sync promotes it on its clientOpId, or the next attempt re-posts it (the relay answers a
+ * repeat with the original record).
+ */
 export type SettlePostResult = 'applied' | 'stale' | 'fenced';
 
 function writableReason(thread: ThreadRow | null, identity: ThreadsIdentity): ThreadNotWritableError | null {
@@ -248,6 +254,10 @@ export function settlePost(
           return { result: 'stale', emits: [] };
         }
         const r = applyRecordInTxn(core, identity, thread, outcome.record, now);
+        if (r.kind === 'skipped') {
+          core.logger?.warn('[persistent-agents] a post answer carried a record that could not be applied; left for thread sync');
+          return { result: 'stale', emits: [] };
+        }
         touches.touch(thread, [messageId, ...r.removedIds]);
         break;
       }

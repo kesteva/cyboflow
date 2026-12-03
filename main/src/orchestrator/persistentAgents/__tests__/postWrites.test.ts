@@ -150,6 +150,31 @@ describe('claimThreadPost / settleThreadPost', () => {
     expect(row(tried.messageId).post_state).toBe('outcome_unknown');
   });
 
+  it('a posted answer that cannot be applied (another clientOpId, a malformed record, a record of another thread) is stale and writes nothing', async () => {
+    await history(G2, [5]);
+    const a = await store.enqueueThreadPost(IDENTITY, G1, { body: 'a' });
+    const c = await store.claimThreadPost(IDENTITY, { epoch: 1, now: now(), leaseMs: LEASE });
+    const attempt = c?.attempt ?? 0;
+    const before = row(a.messageId);
+    expect(before).toMatchObject({ band: 2, post_state: 'pending', post_attempts: 1 });
+    const user = { kind: 'user', agentId: null } as const;
+    const answers = [
+      recordView(G1, 1, { clientOpId: '0f0f0f0f-0f0f-4f0f-8f0f-0f0f0f0f0f0f', sender: user }),
+      recordView(G1, 1, { clientOpId: a.clientOpId, sender: user, recordId: 'not-a-record-id' }),
+      recordView(G1, 0, { clientOpId: a.clientOpId, sender: user }),
+      recordView(G1, 5, { clientOpId: a.clientOpId, sender: user }),
+    ];
+    for (const record of answers) {
+      expect(await store.settleThreadPost(IDENTITY, a.messageId, { attempt }, { kind: 'posted', record, epoch: 1 })).toBe('stale');
+      expect(row(a.messageId)).toEqual(before);
+    }
+    expect(raw.prepare('SELECT COUNT(*) AS n FROM persistent_agent_thread_messages WHERE thread_id = ?').get(G1)).toEqual({ n: 1 });
+    // The claim still holds: the row can still be settled on this attempt, and a well-formed answer applies.
+    const good = recordView(G1, 1, { clientOpId: a.clientOpId, sender: user });
+    expect(await store.settleThreadPost(IDENTITY, a.messageId, { attempt }, { kind: 'posted', record: good, epoch: 1 })).toBe('applied');
+    expect(row(a.messageId)).toMatchObject({ band: 1, seq: 1, post_state: 'posted' });
+  });
+
   it('a claim under an epoch that is not the stored one (or before any snapshot) claims and writes nothing', async () => {
     const tried = await store.enqueueThreadPost(IDENTITY, G1, { body: 'tried' });
     expect(await store.claimThreadPost(IDENTITY, { epoch: 1, now: now(), leaseMs: LEASE })).toMatchObject({ row: { attempted_epoch: 1 } });
