@@ -93,9 +93,23 @@ export interface ThreadsCallOptions {
   signal?: AbortSignal;
 }
 
+export interface ThreadsAvailabilityOptions {
+  /**
+   * Answer for the lifecycle calls instead: getState, putSettings with the bare switch-off body
+   * (isSettingsSwitchOff), deleteHistory and deleteThread. The protocol admits them without the entitlement
+   * (THREADS_ROUTES_WITHOUT_ENTITLEMENT), so a closed entitlement gate does not hold them back. A service must
+   * check availability({ lifecycle: true }) before one of those calls, never the plain form, or it would hold
+   * back a delete or the switch-off that would in fact be sent.
+   */
+  lifecycle?: boolean;
+}
+
 export interface ThreadsTransport {
-  /** Synchronous, no network: whether a call may be made now (a refusal is a 'paused' error without network). */
-  availability(): ConnectorAvailability;
+  /**
+   * Synchronous, no network: whether a call may be made now (a refusal is a 'paused' error without network).
+   * Without options it answers for the calls that need the entitlement; see ThreadsAvailabilityOptions.lifecycle.
+   */
+  availability(o?: ThreadsAvailabilityOptions): ConnectorAvailability;
   /** The device and account the next request would use; null when signed out. */
   identity(): ThreadsTransportIdentity | null;
 

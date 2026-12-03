@@ -658,6 +658,18 @@ describe('fake thread store: admission', () => {
     expect(e.detailsOf(CODE.not_entitled)).toEqual({ required: 'bridge' });
   });
 
+  it('a not-entitled device reports lifecycle calls as available and the rest as not', () => {
+    const relay = new FakeThreadsRelay();
+    const dev = relay.device();
+    dev.availabilityOverride = { state: 'not_entitled', message: null, retryAt: null };
+    expect(dev.availability().state).toBe('not_entitled');
+    expect(dev.availability({ lifecycle: true }).state).toBe('ok');
+    dev.availabilityOverride = { state: 'locked', message: null, retryAt: null };
+    expect(dev.availability({ lifecycle: true }).state).toBe('locked');
+    dev.signedIn = false;
+    expect(dev.availability({ lifecycle: true }).state).toBe('signed_out');
+  });
+
   it('a signed-out device sends nothing', async () => {
     const relay = new FakeThreadsRelay();
     const dev = relay.device();

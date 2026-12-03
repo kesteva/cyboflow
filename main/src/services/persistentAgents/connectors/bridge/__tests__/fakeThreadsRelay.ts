@@ -133,6 +133,7 @@ import {
   THREADS_ERROR_CODES as CODE,
   THREADS_ROUTE_NAMES as ROUTE,
   ThreadsTransportError,
+  type ThreadsAvailabilityOptions,
   type ThreadsCallOptions,
   type ThreadsHttpRouteName,
   type ThreadsTransport,
@@ -1888,15 +1889,20 @@ function toGaps(missing: Array<{ seq: number; reason: ThreadGapReason }>): Threa
 
 /** One device signed in to the fake's account: a ThreadsTransport whose calls resolve asynchronously. */
 export class FakeThreadsDevice implements ThreadsTransport {
-  /** Overrides availability() (e.g. a paused or signed-out device). */
+  /**
+   * Overrides availability() (e.g. a paused or signed-out device). A 'not_entitled' override, like a closed
+   * entitlement gate, does not apply to availability({ lifecycle: true }).
+   */
   availabilityOverride: ConnectorAvailability | null = null;
   signedIn = true;
 
   constructor(private readonly relay: FakeThreadsRelay, readonly deviceId: string) {}
 
-  availability(): ConnectorAvailability {
-    if (this.availabilityOverride) return { ...this.availabilityOverride };
-    return this.signedIn ? { state: 'ok', message: null, retryAt: null } : { state: 'signed_out', message: null, retryAt: null };
+  availability(o?: ThreadsAvailabilityOptions): ConnectorAvailability {
+    if (!this.signedIn) return { state: 'signed_out', message: null, retryAt: null };
+    const override = this.availabilityOverride;
+    if (override && !(o?.lifecycle && override.state === 'not_entitled')) return { ...override };
+    return { state: 'ok', message: null, retryAt: null };
   }
 
   identity(): ThreadsTransportIdentity | null {

@@ -60,6 +60,7 @@ import {
   THREADS_CODE_FAILURE_KIND,
   THREADS_ROUTE_NAMES,
   ThreadsTransportError,
+  type ThreadsAvailabilityOptions,
   type ThreadsCallOptions,
   type ThreadsFailureKind,
   type ThreadsHttpRouteName,
@@ -68,7 +69,7 @@ import {
   type ThreadsTransportIdentity,
 } from '../../threadsContract';
 import type { BridgeAvailabilityDetail } from './bridgeRuntime';
-import type { RelayClient } from './relayClient';
+import type { RelayClient, RelayGateKind } from './relayClient';
 import { RelayHttpError, type RelayErrorKind } from './relayErrors';
 import { THREADS_RESPONSE_GUARDS } from './threadsGuards';
 
@@ -129,7 +130,7 @@ const LIFECYCLE_ROUTES: ReadonlySet<ThreadsRouteName> = new Set<ThreadsRouteName
 
 export interface ThreadsRelayClientDeps {
   relay: Pick<RelayClient, 'requestThreads' | 'identity'>;
-  runtime: { availabilityDetail(): BridgeAvailabilityDetail };
+  runtime: { availabilityDetail(gate?: RelayGateKind): BridgeAvailabilityDetail };
   /** Read per call (the agent-threads kill switch). */
   env?: NodeJS.ProcessEnv;
 }
@@ -144,16 +145,15 @@ export class ThreadsRelayClient implements ThreadsTransport {
   constructor(private readonly deps: ThreadsRelayClientDeps) {}
 
   /**
-   * The Bridge's account-level availability, except that the protocol-1 update gate does not apply (the
-   * thread API has its own protocol version), and the kill switch turns it off.
+   * The Bridge's account-level availability for thread calls: the protocol-1 update gate does not apply (the
+   * thread API has its own protocol version), the entitlement gate does not apply to the lifecycle calls
+   * (`lifecycle: true`), and the kill switch turns it off. It matches what call() would send.
    */
-  availability(): ConnectorAvailability {
+  availability(o?: ThreadsAvailabilityOptions): ConnectorAvailability {
     if (isThreadsKilled(this.deps.env ?? process.env)) {
       return { state: 'disabled', message: THREADS_KILLED_MESSAGE, retryAt: null };
     }
-    const d = this.deps.runtime.availabilityDetail();
-    if (d.code === 'needs_update') return { state: 'ok', message: null, retryAt: null };
-    return d.availability;
+    return this.deps.runtime.availabilityDetail(o?.lifecycle ? 'lifecycle' : 'threads').availability;
   }
 
   identity(): ThreadsTransportIdentity | null {

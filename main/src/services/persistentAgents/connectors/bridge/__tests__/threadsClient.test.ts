@@ -321,6 +321,29 @@ describe('ThreadsRelayClient gates', () => {
     expect(v2.requests).toHaveLength(4);
   });
 
+  it('availability answers for lifecycle calls separately: a closed entitlement gate holds back only the rest', () => {
+    const client = setup();
+    expect(client.availability({ lifecycle: true }).state).toBe('ok');
+    h.bridge.runtime.onNotEntitled();
+    expect(client.availability().state).toBe('not_entitled');
+    expect(client.availability({ lifecycle: true })).toEqual({ state: 'ok', message: null, retryAt: null });
+    // the update gate holds back neither
+    h.bridge.runtime.onUpdateRequired(2, 2);
+    expect(client.availability().state).toBe('ok');
+    expect(client.availability({ lifecycle: true }).state).toBe('ok');
+  });
+
+  it('lifecycle availability still reports a stopped Bridge, a signed-out device and the kill switch', () => {
+    const killed = setup({ [THREADS_KILL_SWITCH_ENV]: '1' });
+    expect(killed.availability({ lifecycle: true }).state).toBe('disabled');
+    h.bridge.dispose();
+    const client = setup();
+    h.cloud.signOut();
+    expect(client.availability({ lifecycle: true }).state).toBe('signed_out');
+    h.bridge.stop();
+    expect(client.availability({ lifecycle: true }).state).toBe('disabled');
+  });
+
   it('a lifecycle success does not reopen the protocol-1 entitlement gate', async () => {
     const client = setup();
     h.bridge.runtime.onNotEntitled();
