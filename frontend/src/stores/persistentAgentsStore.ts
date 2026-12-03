@@ -36,6 +36,8 @@ import type {
   CreateThreadResultT,
   DeleteThreadResultT,
   DisconnectResult,
+  MoveToThreadInputT,
+  MoveToThreadResultT,
   OkResultT,
   PairingPayloadT,
   RemoveThreadMemberInputT,
@@ -121,6 +123,8 @@ export interface PersistentAgentsState {
   addMember: (input: AddThreadMemberInputT) => Promise<OkResultT | LocalFailure>;
   removeMember: (input: RemoveThreadMemberInputT) => Promise<OkResultT | LocalFailure>;
   continueThread: (threadId: string) => Promise<ContinueThreadResultT | LocalFailure>;
+  /** "Move to thread…": an agent's private message into a group it is in, addressing only the members named. */
+  moveToThread: (input: MoveToThreadInputT) => Promise<MoveToThreadResultT | LocalFailure>;
   connect: (input: ConnectInputT) => Promise<ConnectResult | LocalFailure>;
   switchConnection: (agentId: string, input: ConnectionInputT) => Promise<SwitchResult | LocalFailure>;
   cancelSwitch: (agentId: string) => Promise<OkResultT | LocalFailure>;
@@ -645,6 +649,9 @@ export const usePersistentAgentsStore = create<PersistentAgentsState>((set, get)
 
     continueThread: (threadId) =>
       mutate(() => trpc.cyboflow.persistentAgents.continueThread.mutate({ threadId }), MUTATION_FALLBACK),
+
+    moveToThread: (input) =>
+      mutate(() => trpc.cyboflow.persistentAgents.moveToThread.mutate(input), MUTATION_FALLBACK),
 
     connect: (input) =>
       mutate(() => trpc.cyboflow.persistentAgents.connect.mutate(input), MUTATION_FALLBACK),

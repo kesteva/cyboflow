@@ -247,6 +247,48 @@ describe('PersistentAgentThreadView', () => {
     expect(await screen.findByTestId('add-member-dialog')).toBeInTheDocument();
   });
 
+  it('Move to thread… on an agent\'s private message opens the picker with the groups it named', async () => {
+    const groupT = makeThread({
+      id: 'th_g',
+      kind: 'group',
+      title: 'Launch plan',
+      homeAgentId: null,
+      members: [makeMember(), makeMember({ agentId: 'a2', handle: 'muse', displayName: 'Muse', vendor: 'meta-muse' })],
+    });
+    listThreadsQuery.mockResolvedValue([makeThread(), groupT]);
+    listAgentsQuery.mockResolvedValue([makeAgent(), makeAgent({ id: 'a2', handle: 'muse', displayName: 'Muse' })]);
+    getThreadQuery.mockResolvedValue(page([mk(1, { moveTargetThreadIds: ['th_g'] })]));
+    await mount();
+    fireEvent.click(await screen.findByTestId('move-to-thread-m1'));
+    expect(await screen.findByTestId('move-to-thread-dialog')).toBeInTheDocument();
+    expect(screen.getByTestId('move-target-th_g')).toBeChecked();
+  });
+
+  it('a digest row links to the held message it released', async () => {
+    const scrollIntoView = vi.fn();
+    Element.prototype.scrollIntoView = scrollIntoView;
+    getThreadQuery.mockResolvedValue(
+      page([
+        mk(1),
+        mk(2, {
+          id: 'dg',
+          direction: 'in',
+          author: 'relay',
+          kind: 'system',
+          body: '',
+          sender: { kind: 'system', agentId: null, handle: null, displayName: null },
+          systemCode: 'digest',
+          system: { code: 'digest', reason: 'continue', round: 2, recordIds: ['rec_1'], forAgentId: null, part: 1, parts: 1 },
+          digest: { reason: 'continue', round: 2, recordIds: ['rec_1'], messageIds: ['m1'], forAgentId: null, part: 1, parts: 1, label: '1 held message released' },
+        }),
+      ]),
+    );
+    await mount();
+    expect(await screen.findByTestId('message-dg')).toHaveTextContent('1 held message released');
+    fireEvent.click(screen.getByTestId('digest-show-dg'));
+    await waitFor(() => expect(scrollIntoView).toHaveBeenCalled());
+  });
+
   it('a post in a group thread carries the agents it names, and none when it names nobody', async () => {
     listThreads(
       makeThread({

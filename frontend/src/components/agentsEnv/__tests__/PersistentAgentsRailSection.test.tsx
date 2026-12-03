@@ -175,6 +175,13 @@ describe('PersistentAgentsRailSection', () => {
     expect(screen.getByTestId('rail-thread-row-a1')).toHaveTextContent('Other account');
   });
 
+  it('a thread a server restore left behind is marked as not in your account', () => {
+    seed([makeAgent()], [group('th_g', 2, { notInAccount: true }), makeThread()]);
+    render(<PersistentAgentsRailSection />);
+    expect(screen.getByTestId('rail-thread-row-th_g')).toHaveTextContent('Not in your account');
+    expect(screen.getByTestId('rail-thread-row-a1')).not.toHaveTextContent('Not in your account');
+  });
+
   it('clicking a row opens the pane on that thread', () => {
     seed([makeAgent()], [group('th_g', 2)]);
     useNavigationStore.setState({ agentsEnvTab: 'environments' });

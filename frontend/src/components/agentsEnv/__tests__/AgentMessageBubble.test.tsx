@@ -1,7 +1,12 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { cleanup, render, screen, fireEvent } from '@testing-library/react';
 import { AgentMessageBubble } from '../AgentMessageBubble';
-import { THREAD_BAND_PENDING, THREAD_BAND_SEQUENCED, threadOrderKey } from '../../../../../shared/types/persistentAgents';
+import {
+  THREAD_BAND_PENDING,
+  THREAD_BAND_SEQUENCED,
+  threadOrderKey,
+  type AgentThreadDigestView,
+} from '../../../../../shared/types/persistentAgents';
 import { makeDelivery, makeMessage, makeUserPost } from './fixtures';
 import { formatClock } from '../agentsEnvFormat';
 
@@ -423,6 +428,111 @@ describe('AgentMessageBubble', () => {
       bubble(agentMsg({ id: 'hh', held: true, deliveries: [makeDelivery({ agentId: 'a1', state: 'held' })] }));
       expect(screen.getByTestId('marker-held-hh')).toBeInTheDocument();
       expect(screen.queryByTestId('marker-not_shared-hh')).toBeNull();
+    });
+  });
+
+  describe('move to thread', () => {
+    it('an agent\'s private message with targets offers Move to thread…, which hands the message back', () => {
+      const onMove = vi.fn();
+      const m = makeMessage({ id: 'mv', moveTargetThreadIds: ['th_g'] });
+      render(<AgentMessageBubble message={m} agentName="x" connectionState="verified" now={NOW} onMoveToThread={onMove} />);
+      fireEvent.click(screen.getByTestId('move-to-thread-mv'));
+      expect(onMove).toHaveBeenCalledWith(m);
+    });
+
+    it('no action without targets, without a handler, or on the user\'s own post', () => {
+      const onMove = vi.fn();
+      const { unmount } = render(
+        <AgentMessageBubble message={makeMessage({ id: 'n1' })} agentName="x" connectionState="verified" now={NOW} onMoveToThread={onMove} />,
+      );
+      expect(screen.queryByTestId('move-to-thread-n1')).toBeNull();
+      unmount();
+      const { unmount: u2 } = render(
+        <AgentMessageBubble message={makeMessage({ id: 'n2', moveTargetThreadIds: ['th_g'] })} agentName="x" connectionState="verified" now={NOW} />,
+      );
+      expect(screen.queryByTestId('move-to-thread-n2')).toBeNull();
+      u2();
+      render(
+        <AgentMessageBubble message={makeUserPost({ id: 'n3', moveTargetThreadIds: ['th_g'] })} agentName="x" connectionState="verified" now={NOW} onMoveToThread={onMove} />,
+      );
+      expect(screen.queryByTestId('move-to-thread-n3')).toBeNull();
+    });
+
+    it('a moved message carries the "moved by you" marker and the sender it had', () => {
+      const members = [{ agentId: 'a2', handle: 'muse', displayName: 'Muse', vendor: 'meta-muse' as const, joinedSeq: 0 }];
+      render(
+        <AgentMessageBubble
+          message={makeMessage({ id: 'mb', movedByUser: true, sender: { kind: 'agent', agentId: 'a2', handle: 'muse', displayName: 'Muse' } })}
+          agentName="x"
+          connectionState="verified"
+          now={NOW}
+          members={members}
+          group
+        />,
+      );
+      expect(screen.getByTestId('marker-moved-mb')).toHaveTextContent('Moved by you');
+      expect(screen.getByTestId('sender-mb')).toHaveTextContent('Muse');
+    });
+  });
+
+  describe('digest rows', () => {
+    const digest = (over: Partial<AgentThreadDigestView> = {}) => ({
+      reason: 'continue' as const,
+      round: 2,
+      recordIds: ['rec_1', 'rec_2', 'rec_3'],
+      messageIds: ['h1', null, 'h3'] as Array<string | null>,
+      forAgentId: null,
+      part: 1,
+      parts: 1,
+      label: '3 held messages released',
+      ...over,
+    });
+    const sys = (over: Parameters<typeof makeMessage>[0]) =>
+      makeMessage({
+        direction: 'in',
+        author: 'relay',
+        kind: 'system',
+        body: '',
+        sender: { kind: 'system', agentId: null, handle: null, displayName: null },
+        systemCode: 'digest',
+        system: { code: 'digest', reason: 'continue', round: 2, recordIds: ['rec_1'], forAgentId: null, part: 1, parts: 1 },
+        ...over,
+      });
+
+    it('reads "N held messages released" and links to the first one this machine holds', () => {
+      const onShow = vi.fn();
+      render(
+        <AgentMessageBubble message={sys({ id: 'dg', digest: digest() })} agentName="x" connectionState="verified" now={NOW} onShowMessage={onShow} />,
+      );
+      expect(screen.getByTestId('message-dg')).toHaveTextContent('3 held messages released');
+      fireEvent.click(screen.getByTestId('digest-show-dg'));
+      expect(onShow).toHaveBeenCalledWith('h1');
+    });
+
+    it('a split digest says which part it is; a digest folding nothing held here has no link', () => {
+      render(
+        <AgentMessageBubble
+          message={sys({ id: 'dp', digest: digest({ part: 2, parts: 3, label: '1 held message released (part 2 of 3)', messageIds: [null] }) })}
+          agentName="x"
+          connectionState="verified"
+          now={NOW}
+          onShowMessage={vi.fn()}
+        />,
+      );
+      expect(screen.getByTestId('message-dp')).toHaveTextContent('1 held message released (part 2 of 3)');
+      expect(screen.queryByTestId('digest-show-dp')).toBeNull();
+    });
+
+    it('a join digest keeps its own wording', () => {
+      render(
+        <AgentMessageBubble
+          message={sys({ id: 'dj', digest: digest({ reason: 'join', label: 'Shared the last 20 messages with a new member' }) })}
+          agentName="x"
+          connectionState="verified"
+          now={NOW}
+        />,
+      );
+      expect(screen.getByTestId('message-dj')).toHaveTextContent('Shared the last 20 messages with a new member');
     });
   });
 

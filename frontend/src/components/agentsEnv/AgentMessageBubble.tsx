@@ -134,7 +134,16 @@ export function LinkList({ links }: { links: ReadonlyArray<{ url: string }> }): 
 }
 
 /** A note cyboflow or the Bridge wrote into the thread (pairing, membership, a digest, an expired-message note). Plain text. */
-export function SystemNote({ message, text }: { message: ThreadMessage; text: string }): React.JSX.Element {
+export function SystemNote({
+  message,
+  text,
+  action = null,
+}: {
+  message: ThreadMessage;
+  text: string;
+  /** A control beside the text (a digest's link to the messages it releases). */
+  action?: React.ReactNode;
+}): React.JSX.Element {
   return (
     <div
       data-testid={`message-${message.id}`}
@@ -143,6 +152,7 @@ export function SystemNote({ message, text }: { message: ThreadMessage; text: st
     >
       <Info className="mt-0.5 h-3 w-3 shrink-0" aria-hidden />
       <span className="min-w-0 whitespace-pre-wrap break-words">{text}</span>
+      {action}
     </div>
   );
 }
@@ -158,6 +168,8 @@ export function AgentMessageBubble({
   members = NO_MEMBERS,
   group = false,
   connectionStateOf,
+  onMoveToThread,
+  onShowMessage,
 }: {
   message: ThreadMessage;
   /** Fallback sender name for a record whose agent this machine has no row for. */
@@ -176,11 +188,29 @@ export function AgentMessageBubble({
   group?: boolean;
   /** Each member's connection state, for the per-member receipt rows. */
   connectionStateOf?: (agentId: string) => ConnectionState | null;
+  /** "Move to thread…" on an agent's private message: without it no such action shows. */
+  onMoveToThread?: (message: ThreadMessage) => void;
+  /** Bring a message of this thread into view (a digest links to the messages it released). */
+  onShowMessage?: (messageId: string) => void;
 }): React.JSX.Element {
   const [expanded, setExpanded] = useState(false);
 
   if (message.kind === 'system' || message.direction === 'local') {
-    return <SystemNote message={message} text={systemNoteText(message, nameOf)} />;
+    // A digest links to the released messages this machine holds; the first is where it takes the reader.
+    const firstFolded = message.digest?.messageIds.find((id): id is string => id !== null) ?? null;
+    return (
+      <SystemNote
+        message={message}
+        text={systemNoteText(message, nameOf)}
+        action={
+          firstFolded !== null && onShowMessage !== undefined ? (
+            <GhostButton data-testid={`digest-show-${message.id}`} onClick={() => onShowMessage(firstFolded)}>
+              Show
+            </GhostButton>
+          ) : null
+        }
+      />
+    );
   }
 
   // Only the user is "outbound": sender.kind is authoritative (an agent, the relay and a moved message are not).
@@ -243,6 +273,13 @@ export function AgentMessageBubble({
         </GhostButton>
       )}
       {!outbound && <LinkList links={links} />}
+      {!outbound && onMoveToThread !== undefined && message.moveTargetThreadIds.length > 0 && (
+        <div className="mt-1">
+          <GhostButton data-testid={`move-to-thread-${message.id}`} onClick={() => onMoveToThread(message)}>
+            Move to thread…
+          </GhostButton>
+        </div>
+      )}
       <div className="mt-1 flex flex-wrap items-center gap-x-1.5 text-[10px] text-text-tertiary">
         <span>{formatClock(message.createdAt, new Date(now))}</span>
         {outbound && (

@@ -35,6 +35,7 @@ export type RemoveThreadMemberInputT = RI['persistentAgents']['removeThreadMembe
 export type CreateThreadResultT = RO['persistentAgents']['createThread'];
 export type DeleteThreadResultT = RO['persistentAgents']['deleteThread'];
 export type ContinueThreadResultT = RO['persistentAgents']['continueThread'];
+export type MoveToThreadInputT = RI['persistentAgents']['moveToThread'];
 export type MoveToThreadResultT = RO['persistentAgents']['moveToThread'];
 export type ConnectInputT = RI['persistentAgents']['connect'];
 export type ConnectionInputT = ConnectInputT['connection'];

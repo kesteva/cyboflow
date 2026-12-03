@@ -6,6 +6,7 @@ import { useNow } from '../../hooks/useNow';
 import { THREAD_PAGE_SIZE, usePersistentAgentsStore } from '../../stores/persistentAgentsStore';
 import { AgentMessageBubble } from './AgentMessageBubble';
 import { ManageMembersDialog } from './ManageMembersDialog';
+import { MoveToThreadDialog } from './MoveToThreadDialog';
 import { ThreadBanner } from './ThreadBanner';
 import { ThreadComposer } from './ThreadComposer';
 import { ThreadHeader } from './ThreadHeader';
@@ -43,6 +44,9 @@ export function PersistentAgentThreadView({
   const now = useNow(30_000);
   const [reloadKey, setReloadKey] = useState(0);
   const [addMemberOpen, setAddMemberOpen] = useState(false);
+  const [moveMessageId, setMoveMessageId] = useState<string | null>(null);
+  // A message a digest linked to, to bring into view once it is on screen.
+  const [scrollToId, setScrollToId] = useState<string | null>(null);
   const [resendError, setResendError] = useState<string | null>(null);
   // null = following the newest messages; else the window starts at this message and stays put as new ones arrive.
   const [historyAnchorId, setHistoryAnchorId] = useState<string | null>(null);
@@ -56,6 +60,8 @@ export function PersistentAgentThreadView({
   useEffect(() => {
     setResendError(null);
     setHistoryAnchorId(null);
+    setMoveMessageId(null);
+    setScrollToId(null);
   }, [threadId]);
 
   const onResend = useCallback(
@@ -150,6 +156,26 @@ export function PersistentAgentThreadView({
     if (prev.current !== null) prev.current.nearBottom = true;
   }, []);
 
+  /** Bring a message into view; one off screen above or below the window is revealed first. */
+  const showMessage = useCallback(
+    (id: string): void => {
+      if (!messages.some((m) => m.id === id)) return;
+      if (!shown.some((m) => m.id === id)) setHistoryAnchorId(id);
+      setScrollToId(id);
+    },
+    [messages, shown],
+  );
+
+  useEffect(() => {
+    if (scrollToId === null) return;
+    const row = [...(listRef.current?.querySelectorAll<HTMLElement>('[data-message-id]') ?? [])].find(
+      (r) => r.dataset.messageId === scrollToId,
+    );
+    if (row === undefined) return;
+    row.scrollIntoView?.({ block: 'center' });
+    setScrollToId(null);
+  }, [scrollToId, shown.length, historyAnchorId]);
+
   useLayoutEffect(() => {
     const el = listRef.current;
     if (!el) return;
@@ -203,6 +229,7 @@ export function PersistentAgentThreadView({
         onAddMember={() => setAddMemberOpen(true)}
       />
       <ManageMembersDialog isOpen={addMemberOpen} thread={summary} onClose={() => setAddMemberOpen(false)} />
+      <MoveToThreadDialog message={messages.find((m) => m.id === moveMessageId) ?? null} onClose={() => setMoveMessageId(null)} />
       <ThreadBanner members={memberAgents} onOpenPairing={onOpenPairing} onReconnect={onReconnect} />
       {notices.map((n) => (
         <div
@@ -290,6 +317,8 @@ export function PersistentAgentThreadView({
                 members={summary.members}
                 group={summary.members.length > 1}
                 connectionStateOf={connectionStateOf}
+                onMoveToThread={(m) => setMoveMessageId(m.id)}
+                onShowMessage={showMessage}
               />
             </div>
           ),

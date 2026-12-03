@@ -31,6 +31,7 @@ let deleteThreadMutate: ReturnType<typeof vi.fn>;
 let addMemberMutate: ReturnType<typeof vi.fn>;
 let removeMemberMutate: ReturnType<typeof vi.fn>;
 let continueMutate: ReturnType<typeof vi.fn>;
+let moveMutate: ReturnType<typeof vi.fn>;
 let sendMutate: ReturnType<typeof vi.fn>;
 let markReadMutate: ReturnType<typeof vi.fn>;
 let switchMutate: ReturnType<typeof vi.fn>;
@@ -61,6 +62,7 @@ vi.mock('../../trpc/client', () => ({
         addThreadMember: { get mutate() { return addMemberMutate; } },
         removeThreadMember: { get mutate() { return removeMemberMutate; } },
         continueThread: { get mutate() { return continueMutate; } },
+        moveToThread: { get mutate() { return moveMutate; } },
         send: { get mutate() { return sendMutate; } },
         markRead: { get mutate() { return markReadMutate; } },
         switchConnection: { get mutate() { return switchMutate; } },
@@ -169,6 +171,7 @@ beforeEach(() => {
   addMemberMutate = vi.fn().mockResolvedValue({ ok: true });
   removeMemberMutate = vi.fn().mockResolvedValue({ ok: true });
   continueMutate = vi.fn().mockResolvedValue({ ok: true });
+  moveMutate = vi.fn().mockResolvedValue({ ok: true, threadId: 'th_g', recordId: 'rec_9' });
   sendMutate = vi.fn().mockResolvedValue({ ok: true, messageId: 'm9' });
   markReadMutate = vi.fn().mockResolvedValue({ unread: 0 });
   switchMutate = vi.fn().mockResolvedValue({ ok: true, agentId: 'a1', connectionId: 'c2', pairing: null });
@@ -819,8 +822,25 @@ describe('persistentAgentsStore: thread mutations', () => {
     expect(removeMemberMutate).toHaveBeenCalledWith({ threadId: 'th_new', agentId: 'a2' });
     await store.getState().continueThread('th_new');
     expect(continueMutate).toHaveBeenCalledWith({ threadId: 'th_new' });
+    await store.getState().moveToThread({ messageId: 'm1', threadId: 'th_g', mentions: ['a2'] });
+    expect(moveMutate).toHaveBeenCalledWith({ messageId: 'm1', threadId: 'th_g', mentions: ['a2'] });
     await advance(0);
-    expect(lists()).toBe(before + 7);
+    expect(lists()).toBe(before + 8);
+  });
+
+  it('a refused move leaves the lists alone and a throw becomes a LocalFailure', async () => {
+    moveMutate.mockResolvedValue({ ok: false, error: 'not_found', message: 'gone' });
+    expect(await store.getState().moveToThread({ messageId: 'm1', threadId: 'th_g', mentions: [] })).toEqual({
+      ok: false,
+      error: 'not_found',
+      message: 'gone',
+    });
+    moveMutate.mockRejectedValue(new Error('ipc down'));
+    expect(await store.getState().moveToThread({ messageId: 'm1', threadId: 'th_g', mentions: [] })).toEqual({
+      ok: false,
+      error: 'unknown',
+      message: 'ipc down',
+    });
   });
 
   it('a refused thread mutation leaves the lists alone, and a throw becomes a LocalFailure', async () => {
