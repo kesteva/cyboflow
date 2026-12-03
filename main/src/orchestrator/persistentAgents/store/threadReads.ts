@@ -141,6 +141,14 @@ export function listThreadRangeRows(core: StoreCore, threadId: string, epoch: nu
     .all(threadId, epoch) as ThreadRangeRow[];
 }
 
+/** This account has posts waiting to be sent (pending, due now or later). */
+export function hasPendingThreadPosts(core: StoreCore, identity: ThreadsIdentity): boolean {
+  return core.stmt(
+    `SELECT 1 FROM persistent_agent_thread_messages
+      WHERE account_id = ? AND origin = ? AND band = ${THREAD_BAND_PENDING} AND post_state = 'pending' LIMIT 1`,
+  ).get(identity.accountId, identity.origin) !== undefined;
+}
+
 export function getThreadMessageRow(core: StoreCore, id: string): ThreadMessageRow | null {
   return (core.stmt('SELECT * FROM persistent_agent_thread_messages WHERE id = ?').get(id) as ThreadMessageRow | undefined) ?? null;
 }

@@ -496,6 +496,11 @@ export class PersistentAgentStore {
     return postWrites.settlePost(this.core, identity, messageId, claim, outcome);
   }
 
+  /** This account has posts waiting to be sent (the post outbox's cheap check before it claims). */
+  hasPendingThreadPosts(identity: ThreadsIdentity): boolean {
+    return threadReads.hasPendingThreadPosts(this.core, identity);
+  }
+
   /** Resend a failed or outcome-unknown post (same clientOpId, back at the bottom). */
   resendThreadPost(identity: ThreadsIdentity, messageId: string): Promise<void> {
     return postWrites.resendPost(this.core, identity, messageId);

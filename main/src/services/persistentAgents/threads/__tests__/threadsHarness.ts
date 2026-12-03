@@ -13,6 +13,7 @@ import { THREADS_RESPONSE_GUARDS } from '../../connectors/bridge/threadsGuards';
 import { FakeThreadsRelay, type FakeThreadsDevice } from '../../connectors/bridge/__tests__/fakeThreadsRelay';
 import { makeThreadsTestDb } from '../../__tests__/threadsFixtures';
 import { ThreadFeed, type ThreadFeedDeps } from '../threadFeed';
+import { PostOutbox, type PostOutboxDeps } from '../postOutbox';
 
 export const AGENT_A = '11111111-2222-4333-8444-555555555555';
 export const AGENT_B = '66666666-7777-4888-9999-aaaaaaaaaaaa';
@@ -92,6 +93,7 @@ export interface Machine {
   seamErrors: Array<{ seam: string; err: unknown }>;
   env: { running: boolean; killed: boolean; doorbellOpen: boolean };
   feed: ThreadFeed;
+  outbox: PostOutbox;
 }
 
 let machineNo = 0;
@@ -104,7 +106,8 @@ export function inertTimer(): ReturnType<typeof setInterval> {
 }
 
 export function makeMachine(
-  relay: FakeThreadsRelay, clock: SharedClock, opts: { name?: string; feed?: Partial<ThreadFeedDeps> } = {},
+  relay: FakeThreadsRelay, clock: SharedClock,
+  opts: { name?: string; feed?: Partial<ThreadFeedDeps>; outbox?: Partial<PostOutboxDeps> } = {},
 ): Machine {
   const { raw, db } = makeThreadsTestDb();
   machineNo += 1;
@@ -128,11 +131,27 @@ export function makeMachine(
     logger,
     captureSeamError: (seam, err) => { seamErrors.push({ seam, err }); },
     doorbellOpen: () => env.doorbellOpen,
+    hasPendingPosts: (identity) => store.hasPendingThreadPosts(identity),
     ...opts.feed,
+  });
+  const outbox = new PostOutbox({
+    store,
+    transport: switcher.transport,
+    isRunning: () => env.running,
+    isThreadsKilled: () => env.killed,
+    now: clock.now,
+    jitter: () => 1,
+    setInterval: () => inertTimer(),
+    clearInterval: () => undefined,
+    logger,
+    captureSeamError: (seam, err) => { seamErrors.push({ seam, err }); },
+    onPosted: () => feed.noteActivity(),
+    onRefreshNeeded: () => feed.kick(),
+    ...opts.outbox,
   });
   return {
     name: tag, raw, store, device, switcher, transport: switcher.transport,
-    identity: { origin: relay.origin, accountId: relay.accountId }, logger, seamErrors, env, feed,
+    identity: { origin: relay.origin, accountId: relay.accountId }, logger, seamErrors, env, feed, outbox,
   };
 }
 
