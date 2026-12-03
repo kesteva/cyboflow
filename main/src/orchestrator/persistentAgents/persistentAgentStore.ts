@@ -85,6 +85,7 @@ import * as threadWrites from './store/threadWrites';
 import * as postWrites from './store/postWrites';
 import * as deleteLedgerWrites from './store/deleteLedgerWrites';
 import * as directoryWrites from './store/directoryWrites';
+import * as lifecycleWrites from './store/lifecycleWrites';
 import type { AgentListData, CredentialReferenceRow } from './store/reads';
 import type { DisconnectAgentResult, RemoteRevokeRecord } from './store/connectionWrites';
 
@@ -107,6 +108,7 @@ export type { OrderedThreadMessage, ThreadHistoryState, ThreadMessagePage } from
 export type { ClaimedPost, NewPostInput, SettlePostOutcome, SettlePostResult } from './store/postWrites';
 export type { AgentToRegister } from './store/directoryWrites';
 export { HANDLE_CONFLICT_COPY } from './store/directoryWrites';
+export { THREADS_REPLACE_FROM } from './store/lifecycleWrites';
 
 export type PersistentAgentStoreOptions = StoreCoreOptions;
 
@@ -548,6 +550,33 @@ export class PersistentAgentStore {
     identity: ThreadsIdentity | null, agentId: string, input: { handle: string; relay?: DirectoryAgentView | null },
   ): Promise<void> {
     return directoryWrites.renameAgentHandle(this.core, identity, agentId, input);
+  }
+
+  // ---- Connection lifecycle through the directory (store/lifecycleWrites.ts) --------------------------
+
+  /** The swap target moves to 'activating' (a replace through the directory starts or resumes). */
+  beginThreadsReplace(n: string): Promise<boolean> {
+    return lifecycleWrites.beginThreadsReplace(this.core, n);
+  }
+
+  /** The directory accepted the replace: n becomes current, the old row is retired, the generation recorded. */
+  activateThreadsReplace(n: string, generation: number): Promise<boolean> {
+    return lifecycleWrites.activateThreadsReplace(this.core, n, generation);
+  }
+
+  /** A generation the directory reported for the agent (never lowered). */
+  recordAgentGeneration(agentId: string, generation: number): Promise<void> {
+    return lifecycleWrites.recordAgentGeneration(this.core, agentId, generation);
+  }
+
+  /** The directory re-paired the connection: pending again, pairing facts cleared, new generation. */
+  recordThreadsRepair(connectionId: string, generation: number, issuedAt: string): Promise<void> {
+    return lifecycleWrites.recordThreadsRepair(this.core, connectionId, generation, issuedAt);
+  }
+
+  /** Due disconnects whose revoke goes through the directory. */
+  listRelayRevokesDue(nowIso: string): ConnectionRow[] {
+    return lifecycleWrites.listRelayRevokesDue(this.core, nowIso);
   }
 
   // ---- Delete ledger (store/deleteLedgerWrites.ts) ---------------------------------------------------

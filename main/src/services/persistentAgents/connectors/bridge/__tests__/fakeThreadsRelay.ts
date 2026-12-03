@@ -152,6 +152,13 @@ export interface FakeThreadsRelayOptions {
   quotaBytes?: number;
   /** Deletes answer 'done' and finish at once (default: they stay 'pending' until completeOperations()). */
   completeOperationsImmediately?: boolean;
+  /**
+   * Replace, disconnect and bind answer 'done' (default). With false they answer 'running' and the agent keeps
+   * the operation until completeAgentOperations(): any other operation on that agent meanwhile is refused with
+   * operation_in_progress (one operation per agent). The effect itself (the generation, the connection) is
+   * applied when the operation is accepted. Repair answers synchronously either way.
+   */
+  completeAgentOperationsImmediately?: boolean;
 }
 
 export type FakeThreadsFault =
@@ -420,6 +427,7 @@ export class FakeThreadsRelay {
   storeFull = false;
   recovering = false;
   completeOperationsImmediately: boolean;
+  completeAgentOperationsImmediately: boolean;
   readonly requests: FakeThreadsRequest[] = [];
 
   private s: StoreState;
@@ -436,6 +444,7 @@ export class FakeThreadsRelay {
     this.accountId = opts.accountId ?? 'acct_1';
     this.nowMs = opts.nowMs ?? Date.parse('2026-12-02T12:00:00.000Z');
     this.completeOperationsImmediately = opts.completeOperationsImmediately ?? false;
+    this.completeAgentOperationsImmediately = opts.completeAgentOperationsImmediately ?? true;
     this.s = emptyState(opts.quotaBytes ?? 1_000_000_000);
     this.fences = {
       recoveryGeneration: 1, historyGeneration: 1, history: this.s.history, tombstones: new Set(), clears: new Map(),
@@ -482,6 +491,47 @@ export class FakeThreadsRelay {
     const id = `c_${b32(++this.idCounter, 26)}`;
     this.s.connections.set(id, { connectionId: id, active: true, agentId: null, transport });
     return id;
+  }
+
+  /**
+   * The protocol-1 revoke of a connection (POST /bridge/v1/connections/:id/revoke), as the machine that created
+   * it calls it: an unbound connection (one never registered, or registered but not yet bound) is revoked; a
+   * connection whose bind has begun answers connection_bound, since its lifecycle goes through the agent
+   * operations. An unknown connection is not_found.
+   */
+  v1Revoke(connectionId: string): void {
+    const row = this.s.connections.get(connectionId);
+    if (!row) fail(CODE.not_found);
+    const owner = row.agentId !== null ? this.s.agents.get(row.agentId) ?? null : null;
+    if (owner && owner.connection?.connectionId === connectionId && owner.connection.bindState !== 'unbound') {
+      fail(CODE.connection_bound, { connectionId });
+    }
+    row.active = false;
+    if (owner && owner.connection?.connectionId === connectionId) {
+      owner.connection.state = 'revoked';
+      owner.changeSeq = this.bump();
+    }
+    this.ring();
+  }
+
+  /** What the account holds about a relay connection (null when unknown). */
+  connectionInfo(connectionId: string): { active: boolean; agentId: string | null } | null {
+    const row = this.s.connections.get(connectionId);
+    return row ? { active: row.active, agentId: row.agentId } : null;
+  }
+
+  /** Finishes every running agent operation (see completeAgentOperationsImmediately). */
+  completeAgentOperations(): void {
+    for (const a of this.s.agents.values()) {
+      if (a.operation === null) continue;
+      a.operation = null;
+      a.changeSeq = this.bump();
+      for (const op of this.s.ops.values()) {
+        const r = op.response as AgentOperationAccepted | null;
+        if (r && typeof r === 'object' && 'operation' in r && r.agentId === a.agentId) r.state = 'done';
+      }
+    }
+    this.ring();
   }
 
   /** A stored record's row becomes unreadable (it is kept; pages show an `unreadable` gap). */
@@ -1276,6 +1326,9 @@ export class FakeThreadsRelay {
     if (!isClientOpId(body.clientOpId)) invalid('clientOpId');
     const prior = this.priorOp(body.clientOpId, ROUTE.probeAgent);
     if (prior) return { ...(prior.response as ProbeAgentResponse), duplicate: true };
+    if (a.connection === null || a.connection.state === 'revoked') {
+      fail(CODE.connection_unavailable, { connectionId: a.connection?.connectionId ?? '' });
+    }
     const response: ProbeAgentResponse = { probeId: `pb_${b32(++this.idCounter, 26)}`, queuedAt: this.nowMs, duplicate: false };
     a.probes.push(response.probeId);
     this.rememberOp(body.clientOpId, ROUTE.probeAgent, null, response);
@@ -1795,13 +1848,18 @@ export class FakeThreadsRelay {
     const prior = this.priorOp(body.clientOpId, route);
     if (prior) return { ...(prior.response as AgentOperationAccepted), duplicate: true };
     if (!isCount(body.expectGeneration)) invalid('expectGeneration');
+    if (a.operation !== null) fail(CODE.operation_in_progress, { operation: a.operation });
     if (body.expectGeneration !== a.generation) {
       fail(CODE.generation_conflict, { generation: a.generation, connectionId: a.connection?.connectionId ?? null });
     }
     apply(a);
+    const running = !this.completeAgentOperationsImmediately && operation !== 'repair';
+    if (running) a.operation = operation;
     a.changeSeq = this.bump();
     this.fences.agentGenerations.set(agentId, Math.max(this.fences.agentGenerations.get(agentId) ?? 0, a.generation));
-    const response: AgentOperationAccepted = { agentId, operation, state: 'done', generation: a.generation, duplicate: false };
+    const response: AgentOperationAccepted = {
+      agentId, operation, state: running ? 'running' : 'done', generation: a.generation, duplicate: false,
+    };
     this.rememberOp(body.clientOpId, route, null, response);
     return response;
   }

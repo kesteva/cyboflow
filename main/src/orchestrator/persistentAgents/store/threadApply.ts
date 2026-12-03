@@ -56,7 +56,7 @@ import {
 import { isValidLink, sanitizeInboundBody, sanitizeLinks } from './sanitize';
 import { threadEmit, type Emit, type StoreCore } from './storeCore';
 import { getThreadRow, listThreadRangeRows } from './threadReads';
-import { writeDirectoryEntryInTxn } from './directoryWrites';
+import { mirrorConnectionSummaryInTxn, writeDirectoryEntryInTxn } from './directoryWrites';
 
 // ---------------------------------------------------------------------------
 // Small pure helpers
@@ -417,24 +417,22 @@ export function applyReadMarkerInTxn(
 
 /**
  * A directory entry for an agent this machine already has: stamp it with the account (when unstamped), mirror
- * its relay generation, the directory's handle and registration, and the bind state of the connection the entry
- * names. An agent this machine does not have is left alone (adoption is a separate step); one stamped for
- * another account too.
+ * its relay generation, the directory's handle and registration, and the summary of the connection the entry
+ * names (state, verification, pairing facts, bind state). An agent this machine does not have is left alone
+ * (adoption is a separate step); one stamped for another account too. A connection that became verified by
+ * this report is added to `verified` (the swap and verification cue).
  */
 export function applyDirectoryAgentInTxn(
-  core: StoreCore, identity: ThreadsIdentity, agent: DirectoryAgentView, now: string,
+  core: StoreCore, identity: ThreadsIdentity, agent: DirectoryAgentView, now: string, verified?: string[],
 ): boolean {
   if (!isAgentId(agent.agentId)) return false;
   const row = core.stmt('SELECT * FROM persistent_agents WHERE id = ?').get(agent.agentId) as AgentRow | undefined;
   if (!row) return false;
   if (!writeDirectoryEntryInTxn(core, identity, row, agent, msToIso(agent.createdAt) ?? now)) return false;
   core.stmt('UPDATE persistent_agents SET updated_at = ? WHERE id = ?').run(now, agent.agentId);
-  const c = agent.connection;
-  if (c && typeof c.connectionId === 'string' && typeof c.bindState === 'string') {
-    core.stmt(
-      `UPDATE persistent_agent_connections SET bind_state = ?, updated_at = ?
-        WHERE agent_id = ? AND remote_id = ? AND bind_state IS NOT ?`,
-    ).run(c.bindState, now, agent.agentId, c.connectionId, c.bindState);
+  if (agent.connection && typeof agent.connection === 'object') {
+    const became = mirrorConnectionSummaryInTxn(core, agent.agentId, agent.connection, now);
+    if (became !== null) verified?.push(became);
   }
   return true;
 }

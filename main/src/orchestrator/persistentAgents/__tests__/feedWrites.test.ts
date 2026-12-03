@@ -123,7 +123,7 @@ describe('applyThreadsSnapshot', () => {
         members: [{ agentId: AGENT_A, joinedSeq: 0 }, { agentId: AGENT_B, joinedSeq: 2 }],
       })],
     }), { cursor: null });
-    expect(r).toEqual({ applied: true, epochChanged: false, deletedThreadIds: [], notInAccountThreadIds: [] });
+    expect(r).toEqual({ applied: true, epochChanged: false, deletedThreadIds: [], notInAccountThreadIds: [], becameVerified: [] });
     expect(store.getThreadsFeedState(IDENTITY)).toMatchObject({
       epoch: 1, cursor: cursor(1, 10), history: 'on', history_generation: 4, kept_bytes: 12, threads_enabled: 1,
     });
@@ -183,7 +183,7 @@ describe('applyThreadsSnapshot', () => {
     expect(ids('SELECT id FROM persistent_agent_thread_messages WHERE thread_id = ?', G1)).toEqual([]);
     // Epoch 2: G2 is in the deleted ids → deleted; G3 just missing → kept, marked, records marked too.
     r = await store.applyThreadsSnapshot(IDENTITY, snapshot(2, 1, { threads: [], deletedThreadIds: [G2] }), { cursor: cursor(1, 2) });
-    expect(r).toEqual({ applied: true, epochChanged: true, deletedThreadIds: [G2], notInAccountThreadIds: [G3] });
+    expect(r).toEqual({ applied: true, epochChanged: true, deletedThreadIds: [G2], notInAccountThreadIds: [G3], becameVerified: [] });
     expect(thread(G2).deleted_at).toBe(NOW);
     expect(ids('SELECT id FROM persistent_agent_thread_messages WHERE thread_id = ?', G2)).toEqual(['p2']);
     expect(thread(G3)).toMatchObject({ deleted_at: null, not_in_account: 1 });
@@ -279,7 +279,7 @@ describe('applyThreadsFeedPage', () => {
     const ev = captureEvents([G1, G2]);
     const r = await store.applyThreadsFeedPage(IDENTITY, page, { cursor: cursor(1, 10) });
     ev.stop();
-    expect(r).toEqual({ applied: true, cursor: cursor(1, 15), more: true, deletedThreadIds: [G2] });
+    expect(r).toEqual({ applied: true, cursor: cursor(1, 15), more: true, deletedThreadIds: [G2], becameVerified: [] });
     // The feed only raises a read marker (the thread row's older one did not lower it); the marker row raised it.
     expect(thread(G1)).toMatchObject({ title: 'Renamed', read_through_seq: 7, unread_count: 1 });
     expect(thread(G2).deleted_at).toBe(NOW);

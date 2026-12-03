@@ -10,11 +10,18 @@
  * Part of the persistent-agents store (storeCore.ts has the write discipline): each function takes the
  * StoreCore; a write runs as one queued transaction and emits after it commits.
  */
-import { isAgentHandle, type DirectoryAgentView } from '../../../../../shared/types/relayProtocol';
-import { PERSISTENT_AGENT_HANDLE_RE } from '../../../../../shared/types/persistentAgents';
+import {
+  THREADS_BIND_STATES,
+  THREADS_CONNECTION_STATES,
+  isAgentHandle,
+  type DirectoryAgentView,
+  type PairedClient,
+  type ThreadsConnectionSummaryView,
+} from '../../../../../shared/types/relayProtocol';
+import { PERSISTENT_AGENT_HANDLE_RE, isOneOf } from '../../../../../shared/types/persistentAgents';
 import { AgentNotFoundError, HandleTakenError, InvalidAgentInputError } from '../errors';
-import { parseRemote, type AgentRow, type ThreadsIdentity } from '../rows';
-import { MAX_ERROR_CHARS, a, type StoreCore } from './storeCore';
+import { parseRemote, type AgentRow, type ConnectionRow, type ThreadsIdentity } from '../rows';
+import { MAX_ERROR_CHARS, a, mergeRemoteJson, type StoreCore } from './storeCore';
 import { ensureHomeThreadInTxn } from './threadWrites';
 import { cut } from './sanitize';
 import { getAgentRow } from './reads';
@@ -158,4 +165,77 @@ export function renameAgentHandle(
     }
     return { result: undefined, emits: [a('agents', agentId)] };
   });
+}
+
+// ---------------------------------------------------------------------------
+// The directory's connection summary
+// ---------------------------------------------------------------------------
+
+function isoOf(ms: number | null | undefined): string | null {
+  if (typeof ms !== 'number' || !Number.isFinite(ms)) return null;
+  const d = new Date(ms);
+  return Number.isNaN(d.getTime()) ? null : d.toISOString();
+}
+
+/** The later of two ISO times (either may be null). */
+function laterIso(x: string | null, y: string | null): string | null {
+  if (x === null) return y;
+  if (y === null) return x;
+  return x >= y ? x : y;
+}
+
+// eslint-disable-next-line no-control-regex
+const CLIENT_NAME_STRIP_RE = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g;
+const REDIRECT_HOST_RE = /^[A-Za-z0-9.:[\]-]{1,253}$/;
+
+/** A vendor-declared paired client as the directory reports it → a storable value (undefined = malformed, skip). */
+function pairedClientOf(v: PairedClient | null | undefined): PairedClient | null | undefined {
+  if (v === null || v === undefined) return null;
+  if (typeof v !== 'object' || typeof v.redirectHost !== 'string' || !REDIRECT_HOST_RE.test(v.redirectHost)) return undefined;
+  const name = typeof v.name === 'string' ? v.name.replace(CLIENT_NAME_STRIP_RE, '').trim().slice(0, 100) : '';
+  const pairedAt = typeof v.pairedAt === 'number' && Number.isFinite(v.pairedAt) ? v.pairedAt : 0;
+  return { name: name === '' ? null : name, redirectHost: v.redirectHost, pairedAt };
+}
+
+/**
+ * Mirror the directory's summary of an agent's connection onto the local row of that connection (matched by its
+ * relay connection id), INSIDE the caller's transaction: its state (a row revoked here stays revoked), when it
+ * was verified and last heard from (never earlier than what is stored), its pairing facts in remote_json (the
+ * Bridge shows the verify checklist from them) and its bind state. Works the same for a connection this machine
+ * created and for one it only mirrors. Returns the local connection id when the row became verified by this
+ * report (round-trip evidence: a probe or a message picked up), else null.
+ */
+export function mirrorConnectionSummaryInTxn(
+  core: StoreCore, agentId: string, summary: ThreadsConnectionSummaryView, now: string,
+): string | null {
+  if (typeof summary.connectionId !== 'string' || summary.connectionId === '') return null;
+  const row = core.stmt(
+    `SELECT * FROM persistent_agent_connections WHERE agent_id = ? AND remote_id = ? ORDER BY is_current DESC, created_at DESC LIMIT 1`,
+  ).get(agentId, summary.connectionId) as ConnectionRow | undefined;
+  if (!row) return null;
+  let state = row.state;
+  if (row.state !== 'revoked' && isOneOf(THREADS_CONNECTION_STATES, summary.state)) state = summary.state;
+  const remote = parseRemote(row.remote_json);
+  const patch: Record<string, unknown> = {
+    pairCalledAt: isoOf(summary.pairCalledAt),
+    firstPickupAt: (typeof remote.firstPickupAt === 'string' ? remote.firstPickupAt : null) ?? isoOf(summary.lastPickupAt),
+    relayState: state === 'revoked' ? 'revoked' : 'active',
+  };
+  const paired = pairedClientOf(summary.pairedClient);
+  if (paired !== undefined) patch.pairedClient = paired;
+  const bindState = isOneOf(THREADS_BIND_STATES, summary.bindState) ? summary.bindState : row.bind_state ?? null;
+  core.stmt(
+    `UPDATE persistent_agent_connections
+        SET state = ?, verified_at = ?, last_seen_at = ?, remote_json = ?, bind_state = ?, updated_at = ?
+      WHERE id = ?`,
+  ).run(
+    state,
+    laterIso(row.verified_at, isoOf(summary.verifiedAt)),
+    laterIso(row.last_seen_at, laterIso(isoOf(summary.lastVendorCallAt), isoOf(summary.lastPickupAt))),
+    mergeRemoteJson(row.remote_json, patch),
+    bindState,
+    now,
+    row.id,
+  );
+  return row.state !== 'verified' && state === 'verified' ? row.id : null;
 }

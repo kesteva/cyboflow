@@ -117,6 +117,11 @@ export interface ThreadFeedDeps {
    * falls back to pulling the whole history forward.
    */
   history?: Pick<HistoryPager, 'ensureNewest'>;
+  /**
+   * A local connection the directory reported verified for the first time (a probe or a message picked up):
+   * the connection lifecycle's cue (a verification wait, the verify checklist). Called after the apply committed.
+   */
+  onConnectionVerified?: (connectionId: string) => void;
 }
 
 export type ThreadFeedRunResult =
@@ -161,6 +166,16 @@ export class ThreadFeed {
 
   private nowMs(): number {
     return this.deps.now().getTime();
+  }
+
+  private reportVerified(connectionIds: readonly string[]): void {
+    for (const id of connectionIds) {
+      try {
+        this.deps.onConnectionVerified?.(id);
+      } catch (err) {
+        this.deps.captureSeamError('threads-feed', err, { errorKind: 'verified_listener' });
+      }
+    }
   }
 
   /** Idempotent. Arms one unref'd tick (after boot recovery); the first run is due at once. */
@@ -425,6 +440,7 @@ export class ThreadFeed {
         changed = true;
         applied = true;
         epochChanged = epochChanged || res.epochChanged;
+        this.reportVerified(res.becameVerified);
         continue;
       }
       const from = fs.cursor;
@@ -442,6 +458,7 @@ export class ThreadFeed {
         return { kind: 'failed', code: 'invalid_page', retryAfterMs: null };
       }
       applied = true;
+      this.reportVerified(res.becameVerified);
       if (page.rows.length > 0) changed = true;
       if (!res.more) {
         caughtUp = true;

@@ -747,6 +747,41 @@ describe('fake thread store: directory and connections', () => {
     expect(acc.relay.deliveries(rec.recordId)[0]).toMatchObject({ state: 'skipped', reason: 'disconnected' });
   });
 
+  it('one operation per agent: a running one refuses another until it completes', async () => {
+    const acc = await account([A]);
+    acc.relay.completeAgentOperationsImmediately = false;
+    const next = acc.relay.createConnection();
+    const replaced = await acc.d1.replaceAgent(A, { clientOpId: 'op-run', expectGeneration: 1, newConnectionId: next });
+    expect(replaced).toMatchObject({ state: 'running', generation: 2 });
+    expect((await acc.d1.getSnapshot()).agents[0].operation).toBe('replace');
+    const busy = await failure(acc.d2.disconnectAgent(A, { clientOpId: op('dc'), expectGeneration: 2 }));
+    expect(busy.detailsOf(CODE.operation_in_progress)).toEqual({ operation: 'replace' });
+    acc.relay.completeAgentOperations();
+    expect((await acc.d1.getSnapshot()).agents[0].operation).toBeNull();
+    expect((await acc.d1.replaceAgent(A, { clientOpId: 'op-run', expectGeneration: 1, newConnectionId: next })))
+      .toMatchObject({ state: 'done', duplicate: true });
+    await acc.d2.disconnectAgent(A, { clientOpId: op('dc'), expectGeneration: 2 });
+  });
+
+  it('a protocol-1 revoke works on an unbound connection and is refused once the bind began', async () => {
+    const acc = await account([A]);
+    expect((() => { try { acc.relay.v1Revoke(acc.conns[A]); return null; } catch (e) { return e as ThreadsTransportError; } })()
+      ?.hasCode(CODE.connection_bound)).toBe(true);
+    expect(acc.relay.connectionInfo(acc.conns[A])).toEqual({ active: true, agentId: A });
+    const spare = acc.relay.createConnection();
+    acc.relay.v1Revoke(spare);
+    expect(acc.relay.connectionInfo(spare)).toEqual({ active: false, agentId: null });
+    // a revoked connection cannot be used to replace
+    expect((await failure(acc.d1.replaceAgent(A, { clientOpId: op('re'), expectGeneration: 1, newConnectionId: spare })))
+      .hasCode(CODE.connection_unavailable)).toBe(true);
+  });
+
+  it('a probe needs a live connection', async () => {
+    const acc = await account([A]);
+    await acc.d1.disconnectAgent(A, { clientOpId: op('dc'), expectGeneration: 1 });
+    expect((await failure(acc.d1.probeAgent(A, { clientOpId: op('pr') }))).hasCode(CODE.connection_unavailable)).toBe(true);
+  });
+
   it('delivery states only move forward', async () => {
     const acc = await account();
     const rec = await post(acc, A, 'x');

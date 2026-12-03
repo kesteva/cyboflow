@@ -49,11 +49,17 @@ export type SnapshotApplyResult =
     deletedThreadIds: string[];
     /** Threads kept but marked "not in your account". */
     notInAccountThreadIds: string[];
+    /** Local connections the directory reported verified for the first time (round-trip evidence). */
+    becameVerified: string[];
   };
 
 export type FeedPageApplyResult =
   | FeedApplyRefusal
-  | { applied: true; cursor: string; more: boolean; deletedThreadIds: string[] };
+  | {
+    applied: true; cursor: string; more: boolean; deletedThreadIds: string[];
+    /** Local connections the directory reported verified for the first time (round-trip evidence). */
+    becameVerified: string[];
+  };
 
 function accountColumns(a: ThreadsAccountState): unknown[] {
   return [
@@ -117,8 +123,9 @@ export function applySnapshot(
         WHERE origin = ? AND account_id = ?`,
     ).run(snapshot.epoch, snapshot.cursor, now, now, identity.origin, identity.accountId);
 
+    const becameVerified: string[] = [];
     for (const agent of snapshot.agents) {
-      if (applyDirectoryAgentInTxn(core, identity, agent, now)) touches.agentsChanged = true;
+      if (applyDirectoryAgentInTxn(core, identity, agent, now, becameVerified)) touches.agentsChanged = true;
     }
 
     const present = new Set<string>();
@@ -162,7 +169,7 @@ export function applySnapshot(
     }
     touches.threadsChanged = true;
     return {
-      result: { applied: true, epochChanged: newEpoch !== null, deletedThreadIds, notInAccountThreadIds } as const,
+      result: { applied: true, epochChanged: newEpoch !== null, deletedThreadIds, notInAccountThreadIds, becameVerified } as const,
       emits: touches.emits(),
     };
   });
@@ -185,10 +192,11 @@ export function applyFeedPage(
     const now = core.iso();
     const touches = new ThreadTouches();
     const deletedThreadIds: string[] = [];
+    const becameVerified: string[] = [];
     for (const row of page.rows) {
       switch (row.type) {
         case 'agent':
-          if (applyDirectoryAgentInTxn(core, identity, row.agent, now)) touches.agentsChanged = true;
+          if (applyDirectoryAgentInTxn(core, identity, row.agent, now, becameVerified)) touches.agentsChanged = true;
           break;
         case 'thread': {
           const r = applyThreadSummaryInTxn(core, identity, row.thread, { replaceReadMarker: false, newEpoch: null, accountEpoch: epoch }, now);
@@ -225,7 +233,7 @@ export function applyFeedPage(
         WHERE origin = ? AND account_id = ?`,
     ).run(page.cursor, now, now, identity.origin, identity.accountId);
     return {
-      result: { applied: true, cursor: page.cursor, more: page.more === true, deletedThreadIds } as const,
+      result: { applied: true, cursor: page.cursor, more: page.more === true, deletedThreadIds, becameVerified } as const,
       emits: touches.emits(),
     };
   });
