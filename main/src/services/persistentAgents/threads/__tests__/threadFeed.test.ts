@@ -111,6 +111,27 @@ describe('ThreadFeed: bootstrap and feed', () => {
     expect(routesSince(relay, m2.device.deviceId, from)).toEqual([ROUTE.getEvents]);
   });
 
+  it('a thread whose last delivery row was erased (a clear) syncs once and is not synced again on every run', async () => {
+    m2.feed.start();
+    await m2.feed.runNow();
+    await m2.feed.noteThreadOpen(AGENT_A);
+    await userPost('waiting for the agent');
+    await m2.feed.runNow();
+    expect(bodies(m2, AGENT_A)).toEqual(['waiting for the agent']);
+    // The clear skips the waiting delivery (deliveriesHead moves) and then erases the record with its delivery.
+    await m1.device.deleteThread(AGENT_A, { opId: op('clr') });
+    relay.completeOperations();
+    let from = relay.requests.length;
+    await m2.feed.runNow();
+    expect(routesSince(relay, m2.device.deviceId, from)).toContain(ROUTE.syncThread);
+    expect(threadNeedsSync(m2.store.getThreadRow(AGENT_A)!)).toBe(false);
+    for (let i = 0; i < 3; i++) {
+      from = relay.requests.length;
+      await m2.feed.runNow();
+      expect(routesSince(relay, m2.device.deviceId, from)).toEqual([ROUTE.getEvents]);
+    }
+  });
+
   it('a feed cursor below the pruned floor gets resync and leads to a new snapshot in the same run', async () => {
     m2.feed.start();
     await m2.feed.runNow();

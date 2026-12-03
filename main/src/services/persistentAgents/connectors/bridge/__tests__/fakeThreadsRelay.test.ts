@@ -549,7 +549,7 @@ describe('fake thread store: history option and expiry', () => {
     expect(acc.relay.records(A)[1].expiresAt).toBeNull();
   });
 
-  it('expiry is an admission check; the sweep erases and expires undelivered copies', async () => {
+  it('expiry is an admission check; the sweep erases expired records with their deliveries and expires undelivered copies', async () => {
     const acc = await account();
     const rec = await post(acc, A, 'soon gone');
     acc.relay.advance(THREAD_RECORD_TTL_MS);
@@ -557,9 +557,45 @@ describe('fake thread store: history option and expiry', () => {
     expect(acc.relay.records(A)).toHaveLength(1);
     acc.relay.sweep();
     expect(acc.relay.records(A)).toHaveLength(0);
-    expect(acc.relay.deliveries(rec.recordId).map((d) => d.state)).toEqual(['expired']);
-    // a late pickup report still wins over the expiry
-    expect(acc.relay.setDeliveryState(rec.recordId, A, 'picked_up')).toBe(true);
+    expect(acc.relay.deliveries(rec.recordId)).toEqual([]);
+
+    // A kept record's undelivered copy expires on the sweep, and a late pickup report still wins over it.
+    await acc.d1.putSettings({ clientOpId: op('on'), history: 'on' });
+    const kept = await post(acc, A, 'kept');
+    acc.relay.advance(THREAD_RECORD_TTL_MS);
+    acc.relay.sweep();
+    expect(acc.relay.deliveries(kept.recordId).map((d) => d.state)).toEqual(['expired']);
+    expect(acc.relay.setDeliveryState(kept.recordId, A, 'picked_up')).toBe(true);
+  });
+
+  it('erasing a record deletes its deliveries; thread sync still reaches deliveriesHead over the rows that are gone', async () => {
+    const acc = await account([A, B]);
+    await acc.d1.createThread({ threadId: G, clientOpId: op('ct'), title: 'Plan', memberAgentIds: [A, B], ...acc.w() });
+    const cleared = await post(acc, A, 'to be cleared');
+    await post(acc, G, 'to be deleted');
+    // A clear of the home thread: its records go, and their deliveries with them.
+    await acc.d1.deleteThread(A, { opId: op('clr') });
+    acc.relay.completeOperations();
+    expect(acc.relay.deliveries(cleared.recordId)).toEqual([]);
+    const home = await acc.d2.syncThread(A, { afterSeq: 0, deliveriesSince: 0 });
+    expect(home.deliveries).toEqual([]);
+    expect(home.deliveriesThrough).toBe(home.deliveriesHead);
+    expect(home.deliveriesHead).toBeGreaterThan(0);
+    expect(home.more).toBe(false);
+
+    // A history delete erases every record; the group's sync also reaches its deliveriesHead.
+    await acc.d1.deleteHistory({ opId: op('hist') });
+    acc.relay.completeOperations();
+    const group = await acc.d2.syncThread(G, { afterSeq: 0, deliveriesSince: 0 });
+    expect(group.deliveries).toEqual([]);
+    expect(group.deliveriesThrough).toBe(group.deliveriesHead);
+
+    // Later deliveries are carried from where that page ended, and the next page ends at the new head.
+    for (let i = 0; i < 3; i++) await post(acc, G, `more ${i}`);
+    const head = acc.relay.summary(G)!.deliveriesHead;
+    const after = await acc.d2.syncThread(G, { afterSeq: 0, deliveriesSince: group.deliveriesThrough });
+    expect(after.deliveries.length).toBeGreaterThan(0);
+    expect(after.deliveriesThrough).toBe(head);
   });
 
   it('with history on, a mailbox copy is not served 7 days after hand-off, with no sweep run', async () => {

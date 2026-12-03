@@ -1251,7 +1251,11 @@ export class FakeThreadsRelay {
     const changed = this.sortedDeliveries((x, y) => x.changeSeq - y.changeSeq)
       .filter((d) => d.threadId === threadId && d.changeSeq > q.deliveriesSince);
     const deliveries = changed.slice(0, THREADS_PAGE_MAX_LIMIT);
-    const deliveriesThrough = deliveries.length > 0 ? deliveries[deliveries.length - 1].changeSeq : q.deliveriesSince;
+    const cut = deliveries.length < changed.length;
+    const lastRead = deliveries.length > 0 ? deliveries[deliveries.length - 1].changeSeq : q.deliveriesSince;
+    // Every changed delivery was read: the page reaches deliveriesHead even when the rows that took the last
+    // change_seqs were erased with their records (a clear, a delete, retention).
+    const deliveriesThrough = cut ? lastRead : Math.max(lastRead, t.deliveriesHead);
     return {
       threadId, epoch: this.s.epoch, records, gaps: toGaps(missing),
       deliveries: deliveries.map((d) => this.deliveryView(d)),
@@ -1737,6 +1741,9 @@ export class FakeThreadsRelay {
     }
     t.records.delete(seq);
     t.held = t.held.filter((id) => id !== r.view.recordId);
+    // The record's deliveries go with it (the real relay deletes them in the same erase): deliveriesHead is not
+    // lowered, so a thread sync has to reach it over rows that are gone.
+    for (const [key, d] of this.s.deliveries) if (d.recordId === r.view.recordId) this.s.deliveries.delete(key);
   }
 
   /** Raise clearedThrough (write order, maximum kept), skip what was waiting, erase what is covered. */
