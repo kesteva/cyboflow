@@ -355,6 +355,91 @@ describe('ThreadFeed: identity, epoch and pauses', () => {
   });
 });
 
+describe('ThreadFeed: conditional commit of feed pages and snapshots', () => {
+  /** Holds the first call of `route` after its answer arrived, until release() (nothing else is held). */
+  function holdFirst(m: Machine, route: 'getEvents' | 'getSnapshot'): { held: () => number; release: () => void; asked: Array<string | null> } {
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let held = 0;
+    const asked: Array<string | null> = [];
+    const original = m.device;
+    m.switcher.use(new Proxy(checked(original), {
+      get(target, prop, receiver) {
+        const v: unknown = Reflect.get(target, prop, receiver);
+        if (prop === 'getEvents' || prop === 'getSnapshot') {
+          return async (...args: unknown[]) => {
+            asked.push(prop === 'getEvents' ? (args[0] as { cursor: string }).cursor : null);
+            const out: unknown = await (v as (...a: unknown[]) => Promise<unknown>)(...args);
+            if (prop === route && held === 0) {
+              held += 1;
+              await gate;
+            }
+            return out;
+          };
+        }
+        return v;
+      },
+    }));
+    return { held: () => held, release, asked };
+  }
+
+  it('a feed page whose cursor moved while it was on its way writes nothing; the run reads on from the stored cursor', async () => {
+    m2.feed.start();
+    await m2.feed.runNow();
+    const c0 = m2.store.getThreadsFeedState(m2.identity)!.cursor!;
+    await m1.device.createThread({ threadId: GROUP, clientOpId: op('ct'), title: 'Plan', memberAgentIds: [AGENT_A], ...expectation(relay) });
+    const h = holdFirst(m2, 'getEvents');
+    const applies = vi.spyOn(m2.store, 'applyThreadsFeedPage');
+    const run = m2.feed.runNow();
+    for (let i = 0; i < 50 && h.held() === 0; i++) await Promise.resolve();
+    expect(h.held()).toBe(1);
+
+    // Meanwhile the same page is applied directly (another reader of this store), and the account moves on.
+    const page = await m2.device.getEvents({ cursor: c0, limit: 100 });
+    if ('resync' in page || 'reset' in page) throw new Error('expected a feed page');
+    expect(await m2.store.applyThreadsFeedPage(m2.identity, page, { cursor: c0 })).toMatchObject({ applied: true });
+    const c1 = m2.store.getThreadsFeedState(m2.identity)!.cursor!;
+    expect(c1).not.toBe(c0);
+    await m1.device.patchThread(GROUP, { clientOpId: op('pt'), title: 'Renamed', ...expectation(relay) });
+
+    h.release();
+    expect((await run).outcome).toBe('synced');
+    // The held page was refused (nothing written); the next read started from the stored cursor, not from c0.
+    const results = await Promise.all(applies.mock.results.map((r) => r.value as Promise<{ applied: boolean; reason?: string }>));
+    expect(results[0]).toMatchObject({ applied: true }); // the direct apply
+    expect(results[1]).toEqual({ applied: false, reason: 'fenced' }); // the held page
+    expect(results.slice(2).every((r) => r.applied)).toBe(true);
+    expect(h.asked).toEqual([c0, c1]);
+    expect(m2.store.getThreadsFeedState(m2.identity)?.cursor).toBe(encodeFeedCursor({ epoch: relay.epoch, changeSeq: relay.changeSeq }));
+    expect(m2.store.listThreadRows(m2.identity).filter((t) => t.id === GROUP).map((t) => t.title)).toEqual(['Renamed']);
+  });
+
+  it('a snapshot whose cursor moved while it was on its way writes nothing; the run goes on with the feed', async () => {
+    relay.vendorPost(AGENT_A, { body: 'before' });
+    const h = holdFirst(m2, 'getSnapshot');
+    const applies = vi.spyOn(m2.store, 'applyThreadsSnapshot');
+    m2.feed.start();
+    const run = m2.feed.runNow();
+    for (let i = 0; i < 50 && h.held() === 0; i++) await Promise.resolve();
+    expect(h.held()).toBe(1);
+
+    // Meanwhile a snapshot is applied directly, and the account moves on past it.
+    const snap = await m2.device.getSnapshot();
+    expect(await m2.store.applyThreadsSnapshot(m2.identity, snap, { cursor: null })).toMatchObject({ applied: true });
+    const c1 = m2.store.getThreadsFeedState(m2.identity)!.cursor!;
+    relay.vendorPost(AGENT_A, { body: 'after' });
+
+    h.release();
+    expect((await run).outcome).toBe('synced');
+    const results = await Promise.all(applies.mock.results.map((r) => r.value as Promise<{ applied: boolean; reason?: string }>));
+    expect(results).toEqual([expect.objectContaining({ applied: true }), { applied: false, reason: 'fenced' }]);
+    // No second snapshot: the next iteration read the feed from the cursor the direct apply stored.
+    expect(h.asked).toEqual([null, c1]);
+    expect(m2.store.getThreadsFeedState(m2.identity)?.cursor).toBe(encodeFeedCursor({ epoch: relay.epoch, changeSeq: relay.changeSeq }));
+    expect(m2.store.listThreadRows(m2.identity).filter((t) => t.id === AGENT_A).map((t) => t.head_seq)).toEqual([2]);
+  });
+});
+
 describe('ThreadFeed: doorbell rings', () => {
   it('a ring from the other machine\'s post brings the feed forward; a ring it already has is ignored', async () => {
     m2.feed.start();
