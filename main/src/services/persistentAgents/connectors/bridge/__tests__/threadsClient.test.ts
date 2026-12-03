@@ -30,6 +30,7 @@ import {
   type ThreadsTransport,
 } from '../../../threadsContract';
 import { THREADS_KILL_SWITCH_ENV } from '../../../flags';
+import { OFFLINE_GRACE_MS } from '../constants';
 import { wireBridgeConnector } from '../index';
 import { RelayHttpError, toConnectorError, type RelayErrorKind } from '../relayErrors';
 import { THREADS_KILLED_CODE, toThreadsTransportError } from '../threadsClient';
@@ -474,7 +475,33 @@ describe('ThreadsRelayClient error table', () => {
     expect(e.maybeReachedServer).toBe(true);
     expect(e.retryable).toBe(true);
     fetchSpy.mockRestore();
+    // a thread network failure never starts the Bridge's offline clock
+    vi.advanceTimersByTime(OFFLINE_GRACE_MS + 1);
     expect(h.bridge.runtime.status().state).toBe('ready');
+    expect(h.bridge.runtime.budget.blockedUntil()).toBe(0);
+  });
+
+  it('a malformed answer or a 5xx without a protocol code never moves the Bridge runtime', async () => {
+    const client = setup();
+    v2.replyJsonOnce('getSnapshot', 200, { unexpected: true });
+    expect((await failure(client.getSnapshot())).code).toBe('invalid_shape');
+    v2.replyOnce('getState', { status: 200, body: '<html>' });
+    expect((await failure(client.getState())).code).toBe('invalid_json');
+    v2.replyJsonOnce('getSnapshot', 503, {}, { 'Retry-After': '30' });
+    expect((await failure(client.getSnapshot())).kind).toBe('unavailable');
+    v2.replyJsonOnce('getSnapshot', 500, {});
+    expect((await failure(client.getSnapshot())).kind).toBe('server_error');
+    expect(h.bridge.runtime.budget.blockedUntil()).toBe(0);
+    vi.advanceTimersByTime(OFFLINE_GRACE_MS + 1);
+    expect(h.bridge.runtime.status().state).toBe('ready');
+  });
+
+  it('control: a transient failure reported to the runtime does show degraded after the offline grace', () => {
+    setup();
+    h.bridge.runtime.onTransientFailure('network', 0);
+    expect(h.bridge.runtime.status().state).toBe('ready');
+    vi.advanceTimersByTime(OFFLINE_GRACE_MS + 1);
+    expect(h.bridge.runtime.status().state).toBe('degraded');
   });
 
   it('an aborted call rejects as a network failure', async () => {
