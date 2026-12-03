@@ -99,6 +99,31 @@ describe('applyThreadSyncPage', () => {
     expect(raw.prepare('SELECT COUNT(*) AS n FROM persistent_agent_thread_messages').get()).toEqual({ n: 2 });
   });
 
+  it('never lowers the head: a feed summary that raised it after the page was computed keeps its higher head', async () => {
+    const head = (): unknown => raw.prepare('SELECT head_epoch, head_seq, synced_seq FROM persistent_agent_threads WHERE id = ?').get(G1);
+    await store.applyThreadSyncPage(IDENTITY, G1, syncPage({
+      records: [1, 2, 3, 4, 5].map((s) => recordView(G1, s)), recordsThroughSeq: 5, head: { epoch: 1, seq: 5 },
+    }), { epoch: 1, afterSeq: 0, deliveriesSince: 0 });
+    // The syncer asks from afterSeq 5; the relay computes its answer at head (1,7)...
+    const answer = syncPage({ records: [6, 7].map((s) => recordView(G1, s)), recordsThroughSeq: 7, head: { epoch: 1, seq: 7 } });
+    // ...meanwhile a feed page announces head (1,10)...
+    await store.applyThreadsFeedPage(IDENTITY, {
+      cursor: '1:2', more: false, rows: [{ type: 'thread', changeSeq: 2, thread: summary(G1, { head: { epoch: 1, seq: 10 } }) }],
+    }, { cursor: '1:1' });
+    // ...then the older answer lands: the records apply, the synced position moves, the head stays at 10.
+    expect(await store.applyThreadSyncPage(IDENTITY, G1, answer, { epoch: 1, afterSeq: 5, deliveriesSince: 0 }))
+      .toMatchObject({ applied: true });
+    expect(head()).toEqual({ head_epoch: 1, head_seq: 10, synced_seq: 7 });
+    // A page with a higher head raises it; a page with no head or a malformed one leaves it.
+    await store.applyThreadSyncPage(IDENTITY, G1, syncPage({ recordsThroughSeq: 7, head: { epoch: 1, seq: 12 } }),
+      { epoch: 1, afterSeq: 7, deliveriesSince: 0 });
+    expect(head()).toEqual({ head_epoch: 1, head_seq: 12, synced_seq: 7 });
+    await store.applyThreadSyncPage(IDENTITY, G1, syncPage({ recordsThroughSeq: 7, head: null }), { epoch: 1, afterSeq: 7, deliveriesSince: 0 });
+    await store.applyThreadSyncPage(IDENTITY, G1, syncPage({ recordsThroughSeq: 7, head: { epoch: 0, seq: 99 } }),
+      { epoch: 1, afterSeq: 7, deliveriesSince: 0 });
+    expect(head()).toEqual({ head_epoch: 1, head_seq: 12, synced_seq: 7 });
+  });
+
   it('deliveries are keyed by record id, need no message row, and never move back (except on_bridge → queued)', async () => {
     const r1 = recId(1);
     const apply = (deliveries: ThreadSyncPage['deliveries'], since: number, through: number) =>

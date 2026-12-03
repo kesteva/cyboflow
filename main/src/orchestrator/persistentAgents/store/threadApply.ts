@@ -71,7 +71,7 @@ export function msToIso(ms: number | null | undefined): string | null {
 const isPosInt = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 1;
 const isNonNegInt = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
 
-function isPosition(p: ThreadPosition | null | undefined): p is ThreadPosition {
+export function isPosition(p: ThreadPosition | null | undefined): p is ThreadPosition {
   return p !== null && p !== undefined && isPosInt(p.epoch) && isNonNegInt(p.seq);
 }
 
@@ -88,6 +88,10 @@ export function threadClearedThrough(row: ThreadRow): ThreadPosition | null {
   return row.cleared_through_epoch !== null && row.cleared_through_seq !== null
     ? { epoch: row.cleared_through_epoch, seq: row.cleared_through_seq }
     : null;
+}
+
+export function threadHead(row: ThreadRow): ThreadPosition | null {
+  return row.head_epoch !== null && row.head_seq !== null ? { epoch: row.head_epoch, seq: row.head_seq } : null;
 }
 
 function threadReadThrough(row: ThreadRow): ThreadPosition | null {

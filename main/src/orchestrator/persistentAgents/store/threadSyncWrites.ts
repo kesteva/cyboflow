@@ -9,6 +9,7 @@
  */
 import {
   THREAD_GAP_REASONS,
+  maxWriteOrder,
   type ThreadGap,
   type ThreadHistoryPage,
   type ThreadRecordView,
@@ -21,9 +22,11 @@ import {
   ThreadTouches,
   applyDeliveryInTxn,
   applyRecordInTxn,
+  isPosition,
   paintRangeInTxn,
   seqRuns,
   stampedFor,
+  threadHead,
 } from './threadApply';
 import { getFeedStateRow, getThreadRow } from './threadReads';
 
@@ -77,7 +80,7 @@ function applyRecordsAndGaps(
 /**
  * One page of GET /threads/:id/sync. `expected` is what the request was made with: the account epoch, and
  * the thread's synced_seq / synced_deliveries_head it resumed from. On success those advance to the page's
- * resume positions, and the thread's head and deliveriesHead take the page's current values.
+ * resume positions, and the thread's head and deliveriesHead are raised to the page's values (never lowered).
  */
 export function applyThreadSyncPage(
   core: StoreCore, identity: ThreadsIdentity, threadId: string, page: ThreadSyncPage,
@@ -99,11 +102,12 @@ export function applyThreadSyncPage(
     const applied = applyRecordsAndGaps(core, identity, t, expected.epoch, page.records, page.gaps, now);
     let deliveriesChanged = 0;
     for (const d of page.deliveries) if (applyDeliveryInTxn(core, threadId, d, now)) deliveriesChanged += 1;
-    const head = page.head;
+    // The head is raised only, in write order: a feed summary applied after this page was computed may already
+    // have announced a later head, and lowering it would hide the records above until something else changed.
+    const head = maxWriteOrder(threadHead(t), isPosition(page.head) ? page.head : null);
     core.stmt(
       `UPDATE persistent_agent_threads
-          SET synced_seq = ?, synced_deliveries_head = ?,
-              head_epoch = COALESCE(?, head_epoch), head_seq = COALESCE(?, head_seq),
+          SET synced_seq = ?, synced_deliveries_head = ?, head_epoch = ?, head_seq = ?,
               deliveries_head = MAX(deliveries_head, ?), updated_at = ?
         WHERE id = ?`,
     ).run(
