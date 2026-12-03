@@ -224,6 +224,39 @@ describe('fake thread store: posts and devices', () => {
     expect(acc.relay.requests.slice(-2).map((r) => r.outcome)).toEqual(['lost_response', 'ok']);
   });
 
+  it('a retry after a lost response is answered from the dedupe even after the thread was archived', async () => {
+    const acc = await account();
+    acc.relay.inject({ route: ROUTE.postMessage }, { kind: 'lost_response' });
+    await failure(acc.d1.postMessage(A, { clientOpId: 'op-arch', body: 'x', mentions: [], ...acc.w() }));
+    const committed = acc.relay.records(A)[0];
+    await acc.d2.patchThread(A, { clientOpId: op('pt'), archived: true, ...acc.w() });
+    const retry = await acc.d1.postMessage(A, { clientOpId: 'op-arch', body: 'x', mentions: [], ...acc.w() });
+    expect([retry.duplicate, retry.record.recordId, retry.record.seq]).toEqual([true, committed.recordId, committed.seq]);
+    // a new post is still refused
+    expect((await failure(post(acc, A, 'new'))).hasCode(CODE.thread_archived)).toBe(true);
+  });
+
+  it('a retry after a lost response is answered from the dedupe while the thread is being deleted', async () => {
+    const acc = await account([A, B]);
+    await acc.d1.createThread({ threadId: G, clientOpId: op('ct'), title: 'Plan', memberAgentIds: [A, B], ...acc.w() });
+    acc.relay.inject({ route: ROUTE.postMessage }, { kind: 'lost_response' });
+    await failure(acc.d1.postMessage(G, { clientOpId: 'op-del', body: 'x', mentions: [], ...acc.w() }));
+    acc.relay.inject({ route: ROUTE.addMember }, { kind: 'lost_response' });
+    await acc.d1.removeMember(G, { agentId: B, clientOpId: op('rm') });
+    await failure(acc.d1.addMember(G, { clientOpId: 'op-add', agentId: B, shareLast: 0, ...acc.w() }));
+    const committed = acc.relay.records(G).find((r) => r.clientOpId === 'op-del')!;
+    await acc.d2.deleteThread(G, { opId: op('del') });
+    expect(acc.relay.summary(G)?.deleting).toBe(true);
+    const retry = await acc.d1.postMessage(G, { clientOpId: 'op-del', body: 'x', mentions: [], ...acc.w() });
+    expect([retry.duplicate, retry.record.recordId]).toEqual([true, committed.recordId]);
+    expect((await acc.d1.addMember(G, { clientOpId: 'op-add', agentId: B, shareLast: 0, ...acc.w() })).duplicate).toBe(true);
+    expect((await failure(post(acc, G, 'new'))).hasCode(CODE.thread_deleting)).toBe(true);
+    // once the thread is gone there is nothing left to answer with
+    acc.relay.completeOperations();
+    expect((await failure(acc.d1.postMessage(G, { clientOpId: 'op-del', body: 'x', mentions: [], ...acc.w() }))).hasCode(CODE.thread_deleted))
+      .toBe(true);
+  });
+
   it('injected network failures and protocol errors apply nothing', async () => {
     const acc = await account();
     acc.relay.inject({ deviceId: 'dev_1' }, { kind: 'network' });

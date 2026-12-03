@@ -892,9 +892,10 @@ export class FakeThreadsRelay {
   }
 
   /** @internal */ patchThread(threadId: string, body: PatchThreadRequest): ThreadSummaryView {
-    const t = this.threadForWrite(threadId, { allowArchived: true });
+    const t = this.threadForRead(threadId);
     if (!isClientOpId(body.clientOpId)) invalid('clientOpId');
     if (this.priorOp(body.clientOpId, ROUTE.patchThread)) return this.summaryOf(t);
+    this.admitWrite(t, { allowArchived: true });
     this.expect(body);
     if (body.title !== undefined) {
       if (t.isHome) fail(CODE.home_thread, { threadId });
@@ -944,11 +945,12 @@ export class FakeThreadsRelay {
   }
 
   /** @internal */ addMember(threadId: string, body: AddMemberRequest): MembershipResponse {
-    const t = this.threadForWrite(threadId);
-    if (t.isHome) fail(CODE.home_thread, { threadId });
+    const t = this.threadForRead(threadId);
     if (!isClientOpId(body.clientOpId)) invalid('clientOpId');
     const prior = this.priorOp(body.clientOpId, ROUTE.addMember);
     if (prior) return { ...(prior.response as MembershipResponse), thread: this.summaryOf(t), duplicate: true };
+    this.admitWrite(t);
+    if (t.isHome) fail(CODE.home_thread, { threadId });
     this.expect(body);
     if (!this.s.agents.has(body.agentId)) invalid('agentId');
     if (!(SHARE_LAST_OPTIONS as readonly number[]).includes(body.shareLast)) invalid('shareLast');
@@ -966,11 +968,12 @@ export class FakeThreadsRelay {
   }
 
   /** @internal */ removeMember(threadId: string, q: RemoveMemberQuery): MembershipResponse {
-    const t = this.threadForWrite(threadId, { allowArchived: true });
-    if (t.isHome) fail(CODE.home_thread, { threadId });
+    const t = this.threadForRead(threadId);
     if (!isClientOpId(q.clientOpId)) invalid('clientOpId');
     const prior = this.priorOp(q.clientOpId, ROUTE.removeMember);
     if (prior) return { ...(prior.response as MembershipResponse), thread: this.summaryOf(t), duplicate: true };
+    this.admitWrite(t, { allowArchived: true });
+    if (t.isHome) fail(CODE.home_thread, { threadId });
     const current = this.currentMembers(t);
     if (!current.includes(q.agentId)) fail(CODE.not_member, { agentId: q.agentId });
     if (current.length <= 1) fail(CODE.last_member, { agentId: q.agentId });
@@ -989,10 +992,11 @@ export class FakeThreadsRelay {
   }
 
   /** @internal */ postMessage(threadId: string, body: PostMessageRequest): PostMessageResponse {
-    const t = this.threadForWrite(threadId);
+    const t = this.threadForRead(threadId);
     if (!isClientOpId(body.clientOpId)) invalid('clientOpId');
     const prior = this.priorOp(body.clientOpId, ROUTE.postMessage);
     if (prior) return this.duplicateRecordWrite(prior);
+    this.admitWrite(t);
     this.expect(body);
     const links = this.checkContent(body.body, body.links);
     const current = this.currentMembers(t);
@@ -1089,10 +1093,11 @@ export class FakeThreadsRelay {
   }
 
   /** @internal */ continueRound(threadId: string, body: ContinueRequest): ContinueResponse {
-    const t = this.threadForWrite(threadId, { allowArchived: true });
+    const t = this.threadForRead(threadId);
     if (!isClientOpId(body.clientOpId)) invalid('clientOpId');
     const prior = this.priorOp(body.clientOpId, ROUTE.continueRound);
     if (prior) return { ...(prior.response as ContinueResponse), duplicate: true };
+    this.admitWrite(t, { allowArchived: true });
     this.expect(body);
     if (body.expectRound !== t.round.round) fail(CODE.stale_round, { round: t.round.round });
     if (this.storeFull) fail(CODE.store_full);
@@ -1104,11 +1109,12 @@ export class FakeThreadsRelay {
   }
 
   /** @internal */ moveRecord(threadId: string, body: MoveRecordRequest): MoveRecordResponse {
-    const t = this.threadForWrite(threadId);
-    if (t.isHome) fail(CODE.home_thread, { threadId });
+    const t = this.threadForRead(threadId);
     if (!isClientOpId(body.clientOpId)) invalid('clientOpId');
     const prior = this.priorOp(body.clientOpId, ROUTE.moveRecord);
     if (prior) return this.duplicateRecordWrite(prior);
+    this.admitWrite(t);
+    if (t.isHome) fail(CODE.home_thread, { threadId });
     this.expect(body);
     const src = this.findRecord(body.sourceRecordId);
     const agentId = src?.rec.view.sender.agentId ?? null;
@@ -1374,11 +1380,15 @@ export class FakeThreadsRelay {
     return t;
   }
 
-  private threadForWrite(threadId: string, opts: { allowArchived?: boolean } = {}): ThreadState {
-    const t = this.threadForRead(threadId);
-    if (t.deleting) fail(CODE.thread_deleting, { threadId });
-    if (t.archived && !opts.allowArchived) fail(CODE.thread_archived, { threadId });
-    return t;
+  /**
+   * The state checks of a write that are made AFTER its clientOpId dedupe: a retry of a write that already
+   * committed gets the original answer even if the thread was archived or marked deleting since (the post
+   * transaction dedupes on clientOpId first). A deleted or unknown thread is refused before the dedupe
+   * (threadForRead), as nothing of it remains to answer with.
+   */
+  private admitWrite(t: ThreadState, opts: { allowArchived?: boolean } = {}): void {
+    if (t.deleting) fail(CODE.thread_deleting, { threadId: t.threadId });
+    if (t.archived && !opts.allowArchived) fail(CODE.thread_archived, { threadId: t.threadId });
   }
 
   private currentMembers(t: ThreadState): string[] {
