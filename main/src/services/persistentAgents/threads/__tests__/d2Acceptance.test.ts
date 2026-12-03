@@ -144,6 +144,9 @@ describe('D2 acceptance, two machines', () => {
     await b.store.enqueueThreadPost(b.identity, threadId, { body: 'stale post' });
 
     const del = await a.management.remove({ threadId });
+    // The relay takes one delete at a time against a history delete (operation arbitration): the thread delete runs
+    // to its end first.
+    relay.completeOperations();
     const hist = await a.history.deleteHistory();
     relay.vendorPost(AGENT_A, { body: 'after the deletes' });
     relay.completeOperations();

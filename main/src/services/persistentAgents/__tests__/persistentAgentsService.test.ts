@@ -1,6 +1,7 @@
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import { PersistentAgentsService, type PersistentAgentsThreadsDeps } from '../persistentAgentsService';
 import { InvalidAgentInputError, PersistentAgentsDisabledError } from '../errors';
+import { ConnectorError } from '../connectorErrors';
 import type { PersistentAgentsFacade } from '../../../orchestrator/persistentAgentsBridge';
 import type { ThreadsTransport, ThreadsTransportIdentity } from '../threadsContract';
 import { THREAD_MESSAGE_MAX_BYTES } from '../../../../../shared/types/relayProtocol';
@@ -183,12 +184,28 @@ describe('PersistentAgentsService', () => {
     expect(threads.lifecycle.probe).not.toHaveBeenCalled();
     expect(v1Probes()).toBe(1);
 
+    // Importing (the bind is running): the directory would refuse a probe (operation in progress, not bound yet).
+    h.raw.prepare(`UPDATE persistent_agent_connections SET bind_state = 'importing' WHERE id = ?`).run(connectionId);
+    h.clock.advance(11 * 60_000);
+    fake.script.pushVerify({ facts: [] });
+    await svc.verify({ connectionId });
+    expect(threads.lifecycle.probe).not.toHaveBeenCalled();
+
     h.raw.prepare(`UPDATE persistent_agent_connections SET bind_state = 'bound' WHERE id = ?`).run(connectionId);
     h.clock.advance(11 * 60_000);
     fake.script.pushVerify({ facts: [], probe: { body: 'ping' } });
     expect((await svc.verify({ connectionId })).probeQueued).toBe(true);
     expect(threads.lifecycle.probe).toHaveBeenCalledWith(agentId);
     expect(v1Probes()).toBe(1);
+
+    // A probe the directory refuses (an operation on the agent running) does not fail Verify: the connection is
+    // verified directly instead.
+    vi.mocked(threads.lifecycle.probe).mockRejectedValueOnce(new ConnectorError('conflict', 'busy', { code: 'operation_in_progress' }));
+    h.clock.advance(11 * 60_000);
+    fake.script.pushVerify({ facts: [] });
+    const view = await svc.verify({ connectionId });
+    expect(view.connectionId).toBe(connectionId);
+    expect(fake.calls.filter((c) => c.method === 'verify')).toHaveLength(4);
   });
 
   it('send with nobody signed in and an unstamped agent asks to sign in; nothing is stored', async () => {
@@ -266,7 +283,8 @@ describe('PersistentAgentsService', () => {
     // As adoption leaves it: directory state 'adopted', and a current connection this computer only mirrors.
     h.raw.prepare(`UPDATE persistent_agents SET relay_generation = 1, directory_state = 'adopted', relay_handle = handle WHERE id = ?`).run(agentId);
     const row = h.store.getConnectionRow(connectionId)!;
-    h.raw.prepare(`UPDATE persistent_agent_connections SET state = 'verified', remote_json = ?, credential_id = NULL WHERE id = ?`)
+    // A mirror of a connection its owner bound (the directory probes only a bound connection).
+    h.raw.prepare(`UPDATE persistent_agent_connections SET state = 'verified', bind_state = 'bound', remote_json = ?, credential_id = NULL WHERE id = ?`)
       .run(JSON.stringify({ ...JSON.parse(row.remote_json ?? '{}'), directoryMirror: true }), connectionId);
     const view = svc.listAgents({ includeArchived: false })[0];
     expect(view).toMatchObject({ adopted: true, connection: { mirrored: true } });

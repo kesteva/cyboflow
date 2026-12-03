@@ -977,6 +977,7 @@ export class FakeThreadsRelay {
     if (!isOpId(q.opId)) invalid('opId');
     const prior = this.s.deletes.get(q.opId);
     if (prior) return { opId: prior.opId, bound: clone(prior.bound), state: prior.state, repeat: true };
+    this.assertNoConflictingDelete('history');
     let generation: number;
     if (q.historyGeneration !== undefined) {
       if (!isCount(q.historyGeneration)) invalid('historyGeneration');
@@ -1105,6 +1106,7 @@ export class FakeThreadsRelay {
     }
     const t = this.s.threads.get(threadId);
     if (!t) fail(CODE.thread_not_found, { threadId });
+    this.assertNoConflictingDelete({ threadId, homeAgentId: isHome ? threadId : null });
     if (given && (given.epoch > this.s.epoch || (given.epoch === this.s.epoch && given.seq > t.headSeq))) invalid('throughSeq');
     const through = given ?? { epoch: this.s.epoch, seq: t.headSeq };
     if (kind === 'clear_thread') {
@@ -1457,8 +1459,10 @@ export class FakeThreadsRelay {
     if (!isClientOpId(body.clientOpId)) invalid('clientOpId');
     const prior = this.priorOp(body.clientOpId, ROUTE.probeAgent);
     if (prior) return { ...(prior.response as ProbeAgentResponse), duplicate: true };
-    if (a.connection === null || a.connection.state === 'revoked') {
-      fail(CODE.connection_unavailable, { connectionId: a.connection?.connectionId ?? '' });
+    if (a.operation !== null) fail(CODE.operation_in_progress, { operation: a.operation });
+    // The probe is an envelope on the agent's BOUND connection: one not bound yet is refused (as the relay).
+    if (a.connection === null || a.connection.state === 'revoked' || a.connection.bindState !== 'bound') {
+      fail(CODE.connection_unavailable, { connectionId: a.connection?.connectionId ?? '', reason: 'unknown' });
     }
     const response: ProbeAgentResponse = { probeId: `pb_${b32(++this.idCounter, 26)}`, queuedAt: this.nowMs, duplicate: false };
     a.probes.push(response.probeId);
@@ -2028,6 +2032,32 @@ export class FakeThreadsRelay {
     return found.thread.members.some((m) => m.agentId === agentId) ? found.thread.threadId : null;
   }
 
+  // ---- operation arbitration (as the relay) ---------------------------------------------------------
+
+  /** The kind of the first running delete (pending in this double) matching `pick`, else null. */
+  private runningDelete(pick: (b: ThreadsDeleteBound) => boolean): ThreadsDeleteBound['kind'] | null {
+    for (const op of this.s.deletes.values()) if (op.state === 'pending' && pick(op.bound)) return op.bound.kind;
+    return null;
+  }
+
+  /**
+   * 409 operation_in_progress when a running operation holds what a new delete needs: a history delete waits for any
+   * running delete or agent operation; a clear or thread delete for a running history delete, a running delete of the
+   * same thread, or (a home thread) a running operation on its agent, whose bind may be importing into it.
+   */
+  private assertNoConflictingDelete(scope: { threadId: string; homeAgentId: string | null } | 'history'): void {
+    let blocking: string | null;
+    if (scope === 'history') {
+      blocking = this.runningDelete(() => true)
+        ?? ([...this.s.agents.values()].find((a) => a.operation !== null)?.operation ?? null);
+    } else {
+      blocking = this.runningDelete((b) => b.kind === 'delete_history')
+        ?? this.runningDelete((b) => b.kind !== 'delete_history' && b.threadId === scope.threadId)
+        ?? (scope.homeAgentId === null ? null : this.s.agents.get(scope.homeAgentId)?.operation ?? null);
+    }
+    if (blocking !== null) fail(CODE.operation_in_progress, { operation: blocking as ThreadsAgentOperation });
+  }
+
   // ---- agent operations ----------------------------------------------------------------------------
 
   private agentOperation(
@@ -2046,10 +2076,12 @@ export class FakeThreadsRelay {
     const prior = this.priorOp(body.clientOpId, route);
     if (prior) return { ...(prior.response as AgentOperationAccepted), duplicate: true };
     if (!isCount(body.expectGeneration)) invalid('expectGeneration');
-    if (a.operation !== null) fail(CODE.operation_in_progress, { operation: a.operation });
     if (body.expectGeneration !== a.generation) {
       fail(CODE.generation_conflict, { generation: a.generation, connectionId: a.connection?.connectionId ?? null });
     }
+    // Another operation on the agent, or a history delete, is running.
+    if (a.operation !== null) fail(CODE.operation_in_progress, { operation: a.operation });
+    if (this.runningDelete((b) => b.kind === 'delete_history') !== null) fail(CODE.operation_in_progress, { operation: 'delete_history' });
     const effect = validate(a);
     const running = !this.completeAgentOperationsImmediately && operation !== 'repair';
     const completesAt = a.generation + (bumpsGeneration ? 1 : 0);

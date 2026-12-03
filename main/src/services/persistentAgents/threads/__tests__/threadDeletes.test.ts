@@ -75,9 +75,14 @@ describe('ThreadDeletes', () => {
     relay.threadsEnabled = false;
     await m.store.recordThreadDeleteIssued(m.identity, { opId: 'del-g', kind: 'delete_thread', threadId: GROUP });
     await m.store.recordThreadDeleteIssued(m.identity, { opId: 'del-h', kind: 'delete_history', threadId: null });
-    expect(await m.deletes.runNow()).toEqual({ outcome: 'done', sent: 2, replayed: 0, failed: 0 });
+    // The history delete waits while the thread delete runs (409 operation_in_progress), and is sent again after it.
+    expect(await m.deletes.runNow()).toEqual({ outcome: 'done', sent: 1, replayed: 0, failed: 1 });
     // The bound is the group's head: its one member's join record.
     expect(ledger('del-g')).toMatchObject({ state: 'pending', through_seq: 1 });
+    expect(ledger('del-h')).toMatchObject({ state: 'unsent', last_error: CODE.operation_in_progress });
+    relay.completeOperations();
+    clock.advance(60_000);
+    expect(await m.deletes.runNow()).toEqual({ outcome: 'done', sent: 1, replayed: 0, failed: 0 });
     expect(ledger('del-h')).toMatchObject({ state: 'pending', history_generation: 2 });
   });
 

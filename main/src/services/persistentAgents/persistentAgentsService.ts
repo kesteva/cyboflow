@@ -25,7 +25,7 @@ import type {
 import type { PersistentAgentStore } from '../../orchestrator/persistentAgents/persistentAgentStore';
 import { isValidLink } from '../../orchestrator/persistentAgents/persistentAgentStore';
 import {
-  isDirectoryAgent, parseRemote, parseSystemView, toConnectionHandle, type AgentRow, type ThreadsIdentity,
+  isDirectoryAgent, parseSystemView, toConnectionHandle, type AgentRow, type ThreadsIdentity,
 } from '../../orchestrator/persistentAgents/rows';
 import {
   DISABLED_AVAILABILITY,
@@ -545,14 +545,21 @@ export class PersistentAgentsService implements PersistentAgentsFacade {
     const row = this.deps.store.getConnectionRow(input.connectionId);
     if (!row) throw new ConnectionNotFoundError(input.connectionId);
     const agent = row.is_current === 1 ? this.directoryAgent(row.agent_id) : null;
-    // A connection of this machine's that is not bound yet is probed over protocol 1 (ConnectionService.verify):
-    // its mailbox still serves protocol-1 envelopes. A bound one, or a directory mirror, through the directory.
-    const ownUnbound = parseRemote(row.remote_json).directoryMirror !== true && (row.bind_state ?? 'unbound') === 'unbound';
+    // The directory probes only a BOUND connection (its probe is an envelope on the bound mailbox; one not bound yet,
+    // an adopted mirror of a connection its owner never bound included, is refused), and refuses while an operation
+    // on the agent runs (a bind importing, a replace). Anything else, or a probe that fails, is verified as before the
+    // cut-over (ConnectionService.verify), so Verify still refreshes the connection's state.
     let probeQueued = false;
-    if (agent && row.state !== 'revoked' && !ownUnbound) {
-      // Round-trip evidence through the directory: the probe's pickup verifies the connection (the feed reports it).
-      await this.deps.threads?.lifecycle.probe(agent.id);
-      probeQueued = true;
+    if (agent && row.state !== 'revoked' && row.bind_state === 'bound' && this.deps.threads) {
+      try {
+        // Round-trip evidence through the directory: the probe's pickup verifies the connection (the feed reports it).
+        await this.deps.threads.lifecycle.probe(agent.id);
+        probeQueued = true;
+      } catch (err) {
+        this.deps.logger.info('[persistent-agents] the directory probe failed; verifying the connection directly', {
+          error: err instanceof ConnectorError ? err.code ?? err.kind : errorName(err),
+        });
+      }
     }
     const view = await this.deps.connections.verify(input.connectionId);
     return probeQueued ? { ...view, probeQueued: true } : view;

@@ -149,6 +149,8 @@ describe('fake thread store: shapes', () => {
     await d1.disconnectAgent(B, { clientOpId: op('dc'), expectGeneration: 1 });
     await d1.deleteThread(G, { opId: op('del') });
     await d1.deleteThread(A, { opId: op('clr') });
+    // A history delete waits for every running delete (operation arbitration).
+    relay.completeOperations();
     await d1.deleteHistory({ opId: op('hist') });
     relay.completeOperations();
     await d1.getEvents({ cursor: snap.cursor });
@@ -652,6 +654,7 @@ describe('fake thread store: admission', () => {
     acc.relay.threadsEnabled = false;
     await acc.d1.getState();
     await acc.d1.deleteThread(A, { opId: op('clr') });
+    acc.relay.completeOperations();
     await acc.d1.deleteHistory({ opId: op('h') });
     expect((await failure(acc.d1.getSnapshot())).kind).toBe('threads_disabled');
     expect((await failure(acc.d1.putSettings({ clientOpId: op('on'), history: 'on' }))).kind).toBe('threads_disabled');
