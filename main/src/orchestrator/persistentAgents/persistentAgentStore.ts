@@ -662,8 +662,8 @@ export class PersistentAgentStore {
     return threadReads.getThreadMessageRow(this.core, messageId);
   }
 
-  getThreadMessagePage(threadId: string, before: string | null, limit: number): threadReads.ThreadMessagePage {
-    return threadReads.getThreadMessagePage(this.core, threadId, before, limit);
+  getThreadMessagePage(threadId: string, before: string | null, limit: number, minBand = 0): threadReads.ThreadMessagePage {
+    return threadReads.getThreadMessagePage(this.core, threadId, before, limit, minBand);
   }
 
   listThreadDeliveryRows(recordIds: readonly string[]): DeliveryRow[] {

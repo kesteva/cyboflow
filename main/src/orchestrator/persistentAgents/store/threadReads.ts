@@ -82,16 +82,21 @@ function toOrdered(r: KeyedRow): OrderedThreadMessage {
 
 /**
  * The newest `limit` messages of a thread before `before` (an order key from an earlier page; null = from
- * the newest), returned oldest → newest with their order keys.
+ * the newest), returned oldest → newest with their order keys. `minBand` leaves out the rows sorting in a lower
+ * band (1: no pre-cut-over rows, while older records are still to be fetched: they sort above every one of them).
  */
 export function getThreadMessagePage(
-  core: StoreCore, threadId: string, before: string | null, limit: number,
+  core: StoreCore, threadId: string, before: string | null, limit: number, minBand = 0,
 ): ThreadMessagePage {
   const n = Math.max(1, Math.floor(limit));
   const cursor = before === null ? null : parseThreadOrderKey(before);
-  const where = cursor === null ? '' : 'WHERE (k_band, k_pos, k_epoch, k_after) < (?, ?, ?, ?)';
-  const params: unknown[] = [threadId];
-  if (cursor !== null) params.push(cursor.band, cursor.position, cursor.epoch, cursor.after);
+  const conds = ['k_band >= ?'];
+  const params: unknown[] = [threadId, minBand];
+  if (cursor !== null) {
+    conds.push('(k_band, k_pos, k_epoch, k_after) < (?, ?, ?, ?)');
+    params.push(cursor.band, cursor.position, cursor.epoch, cursor.after);
+  }
+  const where = `WHERE ${conds.join(' AND ')}`;
   params.push(n + 1);
   const rows = core.stmt(
     `SELECT * FROM (SELECT m.*, ${ORDER_COLUMNS} FROM persistent_agent_thread_messages m WHERE m.thread_id = ?)

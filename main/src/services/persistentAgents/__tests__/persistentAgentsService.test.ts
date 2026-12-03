@@ -236,6 +236,40 @@ describe('PersistentAgentsService', () => {
     expect(h.store.getThreadRow(agentId)?.opened_at).not.toBeNull();
   });
 
+  it('while older records are still to be fetched, paging back stops before the pre-cut-over rows', async () => {
+    h = makeHarness({ connectors: [createFakeConnector()], cutover: true });
+    const threads = stubThreads();
+    let olderOnRelay = true;
+    threads.pager.view = vi.fn(() => ({ hasMore: olderOnRelay, earlierNotKept: false, ranges: [] }));
+    const svc = makeService(ON, threads);
+    const { agentId } = await svc.connect({ agent: { displayName: 'Dot', vendor: 'openai-dots' }, connection: BRIDGE });
+    const NOW = '2026-10-07T12:00:00.000Z';
+    const legacy = h.raw.prepare(
+      `INSERT INTO persistent_agent_thread_messages (id, thread_id, band, order_key, record_kind, sender_kind, body,
+         legacy_direction, legacy_author, legacy_kind, created_at, updated_at)
+       VALUES (?, ?, 0, ?, 'message', 'agent', ?, 'in', 'agent', 'text', ?, ?)`,
+    );
+    for (const k of [1, 2, 3]) legacy.run(`old-${k}`, agentId, k, `old ${k}`, NOW, NOW);
+    const rec = h.raw.prepare(
+      `INSERT INTO persistent_agent_thread_messages (id, thread_id, band, order_key, record_id, epoch, seq, record_kind, sender_kind,
+         body, created_at, updated_at)
+       VALUES (?, ?, 1, ?, ?, 1, ?, 'message', 'agent', ?, ?, ?)`,
+    );
+    for (const seq of [71, 72]) rec.run(`r-${seq}`, agentId, seq, `rec_${String(seq).padStart(26, 'a')}`, seq, `record ${seq}`, NOW, NOW);
+
+    // Records 1..70 are not fetched yet: the newest page and the next one stop at the records.
+    const newest = svc.getThread({ threadId: agentId, limit: 10 });
+    expect(newest.messages.map((m) => m.body)).toEqual(['record 71', 'record 72']);
+    expect(newest.hasMore).toBe(true);
+    const earlier = svc.getThread({ threadId: agentId, limit: 10, before: newest.messages[0].id });
+    expect(earlier.messages).toEqual([]);
+    expect(earlier.hasMore).toBe(true);
+    // Once every older record is here, the pre-cut-over rows follow below them.
+    olderOnRelay = false;
+    expect(svc.getThread({ threadId: agentId, limit: 10, before: newest.messages[0].id }).messages.map((m) => m.body))
+      .toEqual(['old 1', 'old 2', 'old 3']);
+  });
+
   it('markRead marks pre-cut-over rows read here and sends the account read marker for a sequenced head', async () => {
     h = makeHarness({ connectors: [createFakeConnector()], cutover: true });
     const threads = stubThreads();

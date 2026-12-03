@@ -45,6 +45,9 @@ import {
   type ThreadPosition,
 } from '../../../../shared/types/relayProtocol';
 import {
+  THREAD_BAND_LEGACY,
+  THREAD_BAND_PENDING,
+  THREAD_BAND_SEQUENCED,
   isConnectorCallable,
   type ActivityView,
   type AddCredentialInput,
@@ -404,7 +407,14 @@ export class PersistentAgentsService implements PersistentAgentsFacade {
       beforeKey = store.getThreadMessageOrderKey(before) ?? (ORDER_KEY_RE.test(before) ? before : null);
       if (beforeKey === null) return empty;
     }
-    const page = store.getThreadMessagePage(threadId, beforeKey, limit);
+    const history = this.deps.threads?.pager.view(threadId) ?? null;
+    // While older records are still to be fetched, a page that starts in the records (or at the newest) stops before
+    // the pre-cut-over rows: those records sort above every one of them, so paging into the rows first would step
+    // over records not fetched yet. The empty page that follows is the renderer's cue to load the older records.
+    // An order key starts with its band digit (threadOrderKey).
+    const cursorBand = beforeKey === null ? THREAD_BAND_PENDING : Number(beforeKey.charAt(0));
+    const minBand = history?.hasMore === true && cursorBand >= THREAD_BAND_SEQUENCED ? THREAD_BAND_SEQUENCED : THREAD_BAND_LEGACY;
+    const page = store.getThreadMessagePage(threadId, beforeKey, limit, minBand);
     const recordIds = page.rows.map((r) => r.row.record_id).filter((id): id is string => id !== null);
     const deliveries = store.listThreadDeliveryRows(recordIds);
     const agents = new Map<string, AgentRow>();
@@ -423,7 +433,6 @@ export class PersistentAgentsService implements PersistentAgentsFacade {
     const move = thread.is_home === 1 && thread.home_agent_id !== null && identity !== null
       ? { targetThreadIds: store.listMoveTargetThreadIds(identity, thread.home_agent_id), now: this.deps.now().toISOString() }
       : undefined;
-    const history = this.deps.threads?.pager.view(threadId) ?? null;
     if (this.deps.threads && thread.opened_at === null && this.status().running) {
       void store.markThreadOpened(threadId).then((marked) => {
         if (marked) this.deps.threads?.feed.kick();
