@@ -72,6 +72,10 @@ const FILES = [
   'main/src/__tests__/hostsBridge.test.ts',
   'frontend/src/stores/cloudAccountStore.ts',
   'frontend/src/stores/persistentAgentsStore.ts',
+  'frontend/src/stores/threadHistoryStore.ts',
+  'frontend/src/stores/__tests__/threadHistoryStore.test.ts',
+  'frontend/src/stores/__tests__/persistentAgentsStore.test.ts',
+  'frontend/src/stores/__tests__/navigationStore.agentsEnv.test.ts',
   'tests/agents-environments.spec.ts',
 ];
 
@@ -87,13 +91,15 @@ const DIRS = [
 ];
 
 /** Doc sections added by this build: [file, start marker (line prefix), end rule]. */
-type SectionEnd = 'next-h3-or-h2' | 'next-h2' | 'bullet';
+type SectionEnd = 'next-h3-or-h2' | 'next-h2' | 'bullet' | 'file';
 const DOC_SECTIONS: Array<{ file: string; start: string; end: SectionEnd }> = [
   { file: 'docs/ARCHITECTURE.md', start: '### Agents & Environments', end: 'next-h3-or-h2' },
   { file: 'docs/BACKUP-RESTORE.md', start: '## Secrets do not restore across machines', end: 'next-h2' },
   { file: 'docs/BACKUP-RESTORE.md', start: '## Agent threads and cyboflow cloud', end: 'next-h2' },
   { file: 'docs/CODE-PATTERNS.md', start: '### `persistent_agent*` + `vendor_credentials` write chokepoint', end: 'next-h2' },
   { file: 'docs/SHELL-LAYOUT.md', start: '- **Agents & Environments**', end: 'bullet' },
+  // A whole new file: the live smoke matrix names the service only by what it does, never by its internals.
+  { file: 'docs/smoke/agent-threads-live-smoke.md', start: '# Agent threads', end: 'file' },
 ];
 
 function walk(dir: string): string[] {
@@ -106,7 +112,10 @@ function walk(dir: string): string[] {
   return out;
 }
 
-/** The section starting at the first line that begins with `start`, up to (not including) its end. */
+/**
+ * The section starting at the first line that begins with `start`, up to (not including) its end. `file` runs to
+ * the end of the file, for a doc this build added whole.
+ */
 function sliceSection(text: string, start: string, end: SectionEnd): string | null {
   const lines = text.split('\n');
   const from = lines.findIndex((l) => l.startsWith(start));
@@ -184,5 +193,7 @@ describe('public-repo hygiene (Agents & Environments)', () => {
     expect(sliceSection(md, '### Agents & Environments', 'next-h2')).toContain('### Next');
     const list = ['- **Other**', '- **Agents & Environments** (`agentsEnvOpen`): a', '  continued line', '- **Next**'].join('\n');
     expect(sliceSection(list, '- **Agents & Environments**', 'bullet')).toBe('- **Agents & Environments** (`agentsEnvOpen`): a\n  continued line');
+    const whole = ['# Agent threads: x', 'a', '## B', 'b', '### C', 'c'].join('\n');
+    expect(sliceSection(whole, '# Agent threads', 'file')).toBe(whole);
   });
 });
