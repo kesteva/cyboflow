@@ -16,8 +16,6 @@ import {
   THREADS_ROUTES,
   threadsPath,
   type ThreadsRouteName,
-  type AckRequest,
-  type AckResponse,
   type CreateConnectionRequest,
   type CreateConnectionResponse,
   type InboundPage,
@@ -26,7 +24,6 @@ import {
   type OutboundResponse,
   type RepairResponse,
   type RevokeResponse,
-  type WithdrawResponse,
 } from '../../../../../../shared/types/relayProtocol';
 import type { LoggerLike } from '../../../../orchestrator/types';
 import { computeBackoffMs } from '../../../cloud/backoff';
@@ -110,9 +107,6 @@ export function isInboundPage(v: unknown): v is InboundPage {
   if (v.gap !== undefined && v.gap !== null && !isObj(v.gap)) return false;
   return true;
 }
-export function isAckResponse(v: unknown): v is AckResponse {
-  return isObj(v) && isNonNegInt(v.acked);
-}
 export function isOutboundResponse(v: unknown): v is OutboundResponse {
   return isObj(v) && isNonNegInt(v.relaySeq) && typeof v.duplicate === 'boolean';
 }
@@ -134,10 +128,6 @@ export function isRepairResponse(v: unknown): v is RepairResponse {
 export function isRevokeResponse(v: unknown): v is RevokeResponse {
   return isObj(v) && v.revoked === true;
 }
-export function isWithdrawResponse(v: unknown): v is WithdrawResponse {
-  return isObj(v) && typeof v.withdrawn === 'boolean';
-}
-
 // ---- Helpers ----------------------------------------------------------------------------------------
 
 const NEVER_ABORTS: AbortSignal = new AbortController().signal;
@@ -289,15 +279,6 @@ export class RelayClient {
     return r.data;
   }
 
-  async ack(relayId: string, req: AckRequest, opts?: RelayCallOptions): Promise<AckResponse> {
-    const id = this.idSegment(relayId);
-    const r = await this.request({
-      method: 'POST', route: '/connections/:id/ack', relayId, path: `/connections/${id}/ack`,
-      body: { epoch: req.epoch, upTo: req.upTo }, priority: 'high', validate: isAckResponse, opts,
-    });
-    return r.data;
-  }
-
   async postOutbound(
     relayId: string,
     req: OutboundRequest,
@@ -309,16 +290,6 @@ export class RelayClient {
       body: req, priority: 'high', validate: isOutboundResponse, opts,
     });
     return { relaySeq: r.data.relaySeq, duplicate: r.data.duplicate, status: r.status === 201 ? 201 : 200 };
-  }
-
-  async withdrawOutbound(relayId: string, envelopeId: string, opts?: RelayCallOptions): Promise<WithdrawResponse> {
-    const id = this.idSegment(relayId);
-    const r = await this.request({
-      method: 'DELETE', route: '/connections/:id/outbound/:envelopeId', relayId,
-      path: `/connections/${id}/outbound/${encodeURIComponent(envelopeId)}`, priority: 'high',
-      validate: isWithdrawResponse, opts,
-    });
-    return r.data;
   }
 
   async revoke(relayId: string, opts?: RelayCallOptions): Promise<RevokeResponse> {

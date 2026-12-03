@@ -6,7 +6,6 @@ import type { InboundPage } from '../../../../../../shared/types/relayProtocol';
 import type { VerifiedFlag } from '../../../../../../shared/types/persistentAgents';
 import type { InboundBatch, InboundMessage, InboundReceipt } from '../../connectorContract';
 import {
-  encodeAckToken,
   encodeBridgeCursor,
   type BridgeCursor,
   type BridgeRemoteV1,
@@ -215,7 +214,6 @@ export function mapInboundPage(input: MapInput): MapOutput {
     observed,
     hasMore: page.items.length > 0 && top < page.head,
   };
-  if (top > 0) batch.ackToken = encodeAckToken({ epoch: page.epoch, upTo: top });
   if (Object.keys(remotePatch).length > 0) batch.remotePatch = remotePatch;
   if (lastSeen) batch.lastSeenAt = new Date(lastSeen.ms).toISOString();
   return { batch, refreshPairedClient, skipped };

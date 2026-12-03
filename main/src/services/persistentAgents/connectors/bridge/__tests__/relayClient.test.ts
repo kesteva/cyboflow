@@ -45,16 +45,14 @@ describe('RelayClient', () => {
     const created = await bridge.relay.createConnection({ transport: 'relay-mcp', label: 'Scout' });
     relay.vendorSend(created.connectionId, { body: 'hi' });
     await bridge.relay.listConnections();
-    const page = await bridge.relay.pullInbound(created.connectionId, { epoch: 1, after: 0 });
-    await bridge.relay.ack(created.connectionId, { epoch: page.epoch, upTo: 1 });
+    await bridge.relay.pullInbound(created.connectionId, { epoch: 1, after: 0 });
     await bridge.relay.postOutbound(created.connectionId, { envelope: { id: 'm1', kind: 'text', body: 'x', links: [] } });
-    await bridge.relay.withdrawOutbound(created.connectionId, 'm1');
     await bridge.relay.repair(created.connectionId);
     await bridge.relay.revoke(created.connectionId);
     const methods = relay.requests.map((r) => `${r.method} ${r.path.replace(/\?.*$/, '').replace(/c_[a-z2-7]+/, ':id')}`);
     expect(methods).toEqual([
-      'POST /connections', 'GET /connections', 'GET /connections/:id/inbound', 'POST /connections/:id/ack',
-      'POST /connections/:id/outbound', 'DELETE /connections/:id/outbound/m1', 'POST /connections/:id/repair',
+      'POST /connections', 'GET /connections', 'GET /connections/:id/inbound',
+      'POST /connections/:id/outbound', 'POST /connections/:id/repair',
       'POST /connections/:id/revoke',
     ]);
     for (const r of relay.requests) {
@@ -168,15 +166,6 @@ describe('RelayClient', () => {
 
   it('409 details are parsed', async () => {
     h = setupBridge();
-    const { connectionId } = await h.bridge.relay.createConnection({ transport: 'relay-mcp' });
-    const stale = await caught(h.bridge.relay.ack(connectionId, { epoch: 999, upTo: 1 }));
-    expect(stale.kind).toBe('stale_epoch');
-    expect(stale.details.epoch).toBe(1);
-    h.relay.vendorSend(connectionId, { body: 'x' });
-    await h.bridge.relay.pullInbound(connectionId, { epoch: 1, after: 0 });
-    const beyond = await caught(h.bridge.relay.ack(connectionId, { epoch: 1, upTo: 5 }));
-    expect(beyond.kind).toBe('ack_beyond_served');
-    expect(beyond.details.maxServed).toBe(1);
     h.relay.injectOnce({ method: 'POST', path: /^\/connections$/ }, { kind: 'http', status: 409, error: 'connection_limit', details: { max: 20 } });
     const limit = await caught(h.bridge.relay.createConnection({ transport: 'relay-mcp' }));
     expect(limit.kind).toBe('connection_limit');

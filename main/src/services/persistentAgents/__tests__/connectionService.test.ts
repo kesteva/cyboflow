@@ -7,7 +7,7 @@ import {
   CredentialUndecryptableError,
   NoSwapInProgressError,
 } from '../errors';
-import type { ConnectRequest, InboundBatch, SendReceipt } from '../connectorContract';
+import type { ConnectRequest, InboundBatch } from '../connectorContract';
 import { buildConnectionView } from '../../../orchestrator/persistentAgents/views';
 import type { SwapState } from '../../../../../shared/types/persistentAgents';
 import { createFakeConnector, emptyBatch, makeHarness, type Harness } from './fakeConnector';
@@ -32,8 +32,6 @@ async function connectNative(name = 'Cma', credentialId?: string) {
 }
 const conn = (id: string): Record<string, unknown> | undefined =>
   h.raw.prepare('SELECT * FROM persistent_agent_connections WHERE id = ?').get(id) as Record<string, unknown> | undefined;
-const msg = (id: string): Record<string, unknown> =>
-  h.raw.prepare('SELECT * FROM persistent_agent_messages WHERE id = ?').get(id) as Record<string, unknown>;
 const setConn = (id: string, cols: Record<string, unknown>): void => {
   const keys = Object.keys(cols);
   h.raw.prepare(`UPDATE persistent_agent_connections SET ${keys.map((k) => `${k} = ?`).join(', ')} WHERE id = ?`).run(...keys.map((k) => cols[k]), id);
@@ -165,29 +163,6 @@ describe('swap', () => {
     expect(conn(o)).toMatchObject({ is_current: 1, swap_error: 'Interrupted while connecting' });
   });
 
-  it('a send in flight during swap settles late and is never re-sent through the new connection', async () => {
-    const fake = createFakeConnector({ kind: 'native' });
-    h = makeHarness({ connectors: [fake] });
-    const { agentId, connectionId: o } = await connectNative();
-    const { messageId } = await h.store.enqueueOutbound(agentId, { kind: 'text', body: 'held', links: [] });
-    let release: () => void = () => undefined;
-    fake.script.pushSend(() => new Promise<SendReceipt>((r) => { release = () => r({ state: 'sent', acceptedAt: h.clock.now().toISOString() }); }));
-    fake.script.setDefaultReconcile('unknown');
-    const sendRun = h.outbox._runForTest(agentId);
-    await vi.waitFor(() => expect(msg(messageId).send_state).toBe('in_flight'));
-    const n = await startSwitch(agentId, 'native', credOf(o));
-    setConn(n, { state: 'verified' });
-    await h.connections.onConnectionVerified(n);
-    expect(conn(n)?.is_current).toBe(1);
-    release();
-    await sendRun;
-    await h.outbox._runForTest(agentId);
-    const sendsOnN = fake.calls.filter((c) => c.method === 'send' && c.handle?.connectionId === n
-      && (c.args[0] as { id: string }).id === messageId);
-    expect(sendsOnN).toHaveLength(0);
-    expect(msg(messageId).connection_id).toBe(o);
-  });
-
   it('a swap reconciles nothing on the old connection (posts belong to the home thread)', async () => {
     const fake = createFakeConnector({ kind: 'native' });
     h = makeHarness({ connectors: [fake], cutover: true });
@@ -293,20 +268,20 @@ describe('swap', () => {
     expect(conn(n)).toMatchObject({ is_current: 1, swap_state: null });
   });
 
-  it('swap drains o before revoke (inbound posted after the last poll is stored)', async () => {
+  it('swap reads o read-only before revoke (inbound posted after the last read is stored)', async () => {
     const fake = createFakeConnector();
     h = makeHarness({ connectors: [fake] });
     const { agentId, connectionId: o } = await connectBridge();
     const n = await startSwitch(agentId);
     const late: InboundBatch = emptyBatch({
       messages: [{ remoteEventId: 'late-reply', author: 'agent', kind: 'text', body: 'last words', links: [], remoteCreatedAt: null }],
-      hasMore: false, ackToken: 'a1',
+      hasMore: false,
     });
     fake.script.pushPull(async () => late);
     let storedAtDisconnect = -1;
     const disconnect = fake.connector.disconnect.bind(fake.connector);
     fake.connector.disconnect = async (hh, opts) => {
-      storedAtDisconnect = (h.raw.prepare(`SELECT COUNT(*) AS n FROM persistent_agent_messages WHERE remote_event_id = 'late-reply'`).get() as { n: number }).n;
+      storedAtDisconnect = (h.raw.prepare(`SELECT COUNT(*) AS n FROM persistent_agent_thread_messages WHERE legacy_remote_event_id = 'late-reply'`).get() as { n: number }).n;
       return disconnect(hh, opts);
     };
     setConn(n, { state: 'verified' });
@@ -316,9 +291,10 @@ describe('swap', () => {
     expect(order.indexOf('pull:o')).toBeLessThan(order.indexOf('disconnect:o'));
     expect(storedAtDisconnect).toBe(1);
     expect(conn(o)?.remote_revoke_state).toBe('done');
+    expect(fake.calls.some((c) => c.method === 'acknowledge')).toBe(false);
   });
 
-  it('failed revoke keeps pulling o until revoke done', async () => {
+  it('a failed revoke stays pending and is retried; the revoked connection is no longer read', async () => {
     const fake = createFakeConnector();
     h = makeHarness({ connectors: [fake] });
     const { agentId, connectionId: o } = await connectBridge();
@@ -327,9 +303,8 @@ describe('swap', () => {
     setConn(n, { state: 'verified' });
     await h.connections.onConnectionVerified(n);
     expect(conn(o)).toMatchObject({ state: 'revoked', remote_revoke_state: 'pending' });
-    expect(h.store.listPumpTargets().map((t) => t.id)).toContain(o);
-    await h.store.recordRemoteRevoke(o, { ok: true });
-    expect(h.store.listPumpTargets().map((t) => t.id)).not.toContain(o);
+    expect(h.store.listRevokeDue(new Date(h.clock.now().getTime() + 60_000).toISOString()).map((r) => r.id)).toContain(o);
+    expect(h.store.listLegacyPullTargets().map((t) => t.id)).not.toContain(o);
   });
 
   it('swap chain stops when a CAS fails', async () => {

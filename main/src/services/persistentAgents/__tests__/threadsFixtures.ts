@@ -18,12 +18,6 @@ export const THREADS_MIGRATIONS = [
   '157_persistent_agent_threads_cutover.sql',
 ] as const;
 
-/**
- * The migrations before the cut-over (157 drops the pre-thread message table): only for the tests of the
- * pre-thread modules that are retired with that table.
- */
-export const PRE_CUTOVER_MIGRATIONS = THREADS_MIGRATIONS.slice(0, -1) as ReadonlyArray<(typeof THREADS_MIGRATIONS)[number]>;
-
 export function readThreadsMigration(name: (typeof THREADS_MIGRATIONS)[number]): string {
   return readFileSync(join(MIGRATIONS_DIR, name), 'utf-8');
 }

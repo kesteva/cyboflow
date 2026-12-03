@@ -3,9 +3,9 @@
  *
  * - Every public method checks availability first and refuses WITHOUT network when the Bridge is not
  *   callable (kill switch, signed out, locked, revoked, relay gate, other account, unreadable record).
- * - pull() returns one page and never acks; acknowledge() runs only after the core committed the batch,
- *   with the page's own epoch, and never throws.
- * - send()/reconcile() reuse the local message id as the envelope id, so every retry is idempotent.
+ * - pull() returns one page and never acknowledges it: since the cut-over to agent threads it serves only the
+ *   read-only pull of a connection not bound yet (the bind's import removes protocol-1 inbound).
+ * - reconcile() re-posts a pre-thread send under its own id as the envelope id, so every retry is idempotent.
  * - Every call honours `o.signal`: budget wait, fetch, lock wait and revoke retry sleep.
  */
 import {
@@ -42,7 +42,6 @@ import { ConnectorError } from '../../connectorErrors';
 import {
   bridgeRemoteMatchesAccount,
   encodeBridgeCursor,
-  parseAckToken,
   parseBridgeCursor,
   parseBridgeRemote,
   samePairedClient,
@@ -60,7 +59,6 @@ import {
   BRIDGE_MAX_LINK_CHARS,
   BRIDGE_MAX_LINKS,
   BRIDGE_PROBE_TEXT,
-  CAPTURE_THROTTLE_MS,
   CONNECT_INIT_FAILED_RETRIES,
   RELAY_BUDGET_CAPACITY,
   RELAY_BUDGET_REFILL_PER_MIN,
@@ -126,11 +124,8 @@ export class BridgeConnector implements AgentConnector {
   readonly definition = BRIDGE_DEFINITION;
   private readonly now: () => number;
   private readonly locks = new Map<string, Promise<void>>();
-  private readonly lastAcked = new Map<string, { epoch: number; upTo: number }>();
-  private readonly afterOverride = new Map<string, { epoch: number; after: number }>();
   private readonly malformedCursorWarned = new Set<string>();
   private readonly invalidRemoteCaptured = new Set<string>();
-  private lastBeyondServedCapture = Number.NEGATIVE_INFINITY;
 
   constructor(private readonly deps: BridgeConnectorDeps) {
     this.now = deps.now ?? Date.now;
@@ -444,7 +439,7 @@ export class BridgeConnector implements AgentConnector {
     }
   }
 
-  // ---- pull / acknowledge -----------------------------------------------------------------------
+  // ---- pull (read-only) -----------------------------------------------------------------------------
 
   async pull(h: ConnectionHandle, cursor: string | null, o: ConnectorCallOptions): Promise<InboundBatch> {
     const remote = this.ensureCallable(h);
@@ -456,9 +451,7 @@ export class BridgeConnector implements AgentConnector {
         this.deps.logger.warn('[bridge] malformed cursor; re-draining from the start', { connectionId: h.connectionId });
       }
       const stored = parsed.cursor;
-      const override = this.afterOverride.get(relayId);
-      this.afterOverride.delete(relayId);
-      const after = override && override.epoch === stored.epoch ? Math.min(override.after, stored.seq) : stored.seq;
+      const after = stored.seq;
       let page;
       try {
         page = await this.deps.relay.pullInbound(
@@ -467,7 +460,6 @@ export class BridgeConnector implements AgentConnector {
           { signal: o.signal },
         );
       } catch (e) {
-        if (override) this.afterOverride.set(relayId, override);
         throw toConnectorError(e, 'pull');
       }
       const out = mapInboundPage({ page, requested: { epoch: stored.epoch, seq: after }, remote, nowMs: this.now() });
@@ -495,51 +487,7 @@ export class BridgeConnector implements AgentConnector {
     });
   }
 
-  async acknowledge(h: ConnectionHandle, ackToken: string, o: ConnectorCallOptions): Promise<void> {
-    let relayId: string | null = null;
-    let t: { epoch: number; upTo: number } | null = null;
-    try {
-      t = parseAckToken(ackToken);
-      if (t === null) return;
-      if (!isConnectorCallable(this.availability(h))) return;
-      const remote = parseBridgeRemote(h.remote);
-      if (remote === null) return;
-      relayId = remote.relayConnectionId;
-      const last = this.lastAcked.get(relayId);
-      if (last && last.epoch === t.epoch && last.upTo >= t.upTo) return;
-      await this.deps.relay.ack(relayId, { epoch: t.epoch, upTo: t.upTo }, { signal: o.signal });
-      this.lastAcked.set(relayId, { epoch: t.epoch, upTo: t.upTo });
-    } catch (e) {
-      if (relayId === null || t === null) return;
-      if (isRelayHttpError(e) && e.kind === 'stale_epoch') {
-        this.lastAcked.delete(relayId);
-        this.deps.logger.info('[bridge] ack stale_epoch; next pull re-drains', { connectionId: h.connectionId });
-        return;
-      }
-      if (isRelayHttpError(e) && e.kind === 'ack_beyond_served') {
-        this.afterOverride.set(relayId, { epoch: t.epoch, after: e.details.maxServed ?? 0 });
-        this.lastAcked.delete(relayId);
-        this.deps.logger.warn('[bridge] ack beyond served; re-reading from the served mark', { connectionId: h.connectionId });
-        const nowMs = this.now();
-        if (nowMs - this.lastBeyondServedCapture >= CAPTURE_THROTTLE_MS) {
-          this.lastBeyondServedCapture = nowMs;
-          try {
-            this.deps.captureSeamError('relay-drain', e, {
-              connectorId: 'bridge', relayKind: e.kind, relayCode: e.code.slice(0, 64), httpStatus: String(e.status),
-            });
-          } catch {
-            // never throws
-          }
-        }
-        return;
-      }
-      this.deps.logger.debug('[bridge] ack failed; next pull re-acks', {
-        connectionId: h.connectionId, kind: isRelayHttpError(e) ? e.kind : 'unknown',
-      });
-    }
-  }
-
-  // ---- send / reconcile -------------------------------------------------------------------------
+  // ---- reconcile ---------------------------------------------------------------------------------
 
   private validateOutbound(msg: Pick<OutboundMessage, 'id' | 'kind' | 'body' | 'links'>): void {
     if (typeof msg.id !== 'string' || !BRIDGE_ENVELOPE_ID_RE.test(msg.id) || msg.id.startsWith('rcpt:') || msg.id.startsWith('sys:')) {
@@ -562,7 +510,7 @@ export class BridgeConnector implements AgentConnector {
   private async post(
     remote: BridgeRemoteV1,
     msg: Pick<OutboundMessage, 'id' | 'kind' | 'body' | 'links'>,
-    op: 'send' | 'reconcile',
+    op: 'reconcile',
     signal: AbortSignal,
   ): Promise<SendReceipt> {
     this.validateOutbound(msg);
@@ -582,11 +530,6 @@ export class BridgeConnector implements AgentConnector {
     } catch (e) {
       throw toConnectorError(e, op);
     }
-  }
-
-  async send(h: ConnectionHandle, msg: OutboundMessage, o: ConnectorCallOptions): Promise<SendReceipt> {
-    const remote = this.ensureCallable(h);
-    return this.post(remote, msg, 'send', o.signal);
   }
 
   async reconcile(
@@ -673,8 +616,6 @@ export class BridgeConnector implements AgentConnector {
         });
         throw new ConnectorError('permanent', 'Bridge repair failed (missing_token)', { code: 'missing_token' });
       }
-      this.lastAcked.delete(relayId);
-      this.afterOverride.delete(relayId);
       const issuedAt = this.now();
       const pairing = this.pairingPayload(h.connectionId, remote, issuedAt, res.pairingCode, res.token ?? null, h.agentHandle);
       return {
@@ -743,15 +684,12 @@ export class BridgeConnector implements AgentConnector {
 
   // ---- lifecycle ----------------------------------------------------------------------------------
 
-  private forget(relayId: string): void {
-    this.lastAcked.delete(relayId);
-    this.afterOverride.delete(relayId);
+  private forget(_relayId: string): void {
+    // Nothing is kept per connection since pulls stopped acknowledging.
   }
 
   /** In-memory per-connection state (none of it is needed for correctness after a restart). */
   clearMemory(): void {
-    this.lastAcked.clear();
-    this.afterOverride.clear();
     this.malformedCursorWarned.clear();
     this.invalidRemoteCaptured.clear();
   }

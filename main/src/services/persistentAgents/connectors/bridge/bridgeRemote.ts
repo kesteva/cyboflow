@@ -103,25 +103,6 @@ export function parseBridgeCursor(raw: string | null): { cursor: BridgeCursor; m
   return { cursor: { epoch, seq }, malformed: false };
 }
 
-// ---- Ack token ---------------------------------------------------------------------------------------
-
-export const BRIDGE_ACK_PREFIX = 'bridge-ack:v1:';
-export interface BridgeAckToken { epoch: number; upTo: number }
-
-export function encodeAckToken(t: BridgeAckToken): string {
-  return `${BRIDGE_ACK_PREFIX}${t.epoch}:${t.upTo}`;
-}
-
-export function parseAckToken(raw: unknown): BridgeAckToken | null {
-  if (typeof raw !== 'string') return null;
-  const m = /^bridge-ack:v1:(\d{1,15}):(\d{1,15})$/.exec(raw);
-  if (!m) return null;
-  const epoch = Number(m[1]);
-  const upTo = Number(m[2]);
-  if (!Number.isSafeInteger(epoch) || !Number.isSafeInteger(upTo) || upTo <= 0) return null;
-  return { epoch, upTo };
-}
-
 // ---- Sanitisers --------------------------------------------------------------------------------------
 
 /** C0/C1 controls, zero-width characters, bidi embeddings/overrides/isolates, BOM. */

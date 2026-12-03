@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { OutboundMessage, ConnectionHandle } from '../../../connectorContract';
+import type { ConnectionHandle, ReconcileItem, ReconcileResult } from '../../../connectorContract';
 import { ConnectorError } from '../../../connectorErrors';
 import { parseBridgeRemote } from '../bridgeRemote';
 import { BRIDGE_COPY } from '../copy';
@@ -26,10 +26,14 @@ function make(o: Parameters<typeof setupBridge>[0] = {}): BridgeHarness {
   return h;
 }
 
-function msg(id: string, over: Partial<OutboundMessage> = {}): OutboundMessage {
-  return {
-    id, kind: 'text', body: 'hello', links: [], contentHash: 'h', isProbe: false, createdAt: new Date().toISOString(), ...over,
-  };
+function item(id: string, over: Partial<ReconcileItem> = {}): ReconcileItem {
+  return { messageId: id, kind: 'text', body: 'hello', links: [], contentHash: 'h', createdAt: new Date().toISOString(), ...over };
+}
+
+/** Put a pre-thread send on the mailbox the way the pre-bind reconcile does (re-post under its own id). */
+async function repost(h: BridgeHarness, handle: ConnectionHandle, id: string, over: Partial<ReconcileItem> = {}): Promise<ReconcileResult> {
+  const [r] = await h.connector.reconcile(handle, [item(id, over)], new Date(0).toISOString(), opts());
+  return r;
 }
 
 async function rejection(p: Promise<unknown>): Promise<ConnectorError> {
@@ -51,8 +55,8 @@ function dump(v: unknown): string {
   return JSON.stringify(v) ?? String(v);
 }
 
-function ackBodies(relay: FakeRelay): Array<{ epoch: number; upTo: number }> {
-  return relay.requests.filter((r) => r.path.endsWith('/ack')).map((r) => r.body as { epoch: number; upTo: number });
+function ackRequests(relay: FakeRelay): number {
+  return relay.requests.filter((r) => r.path.endsWith('/ack')).length;
 }
 
 beforeEach(() => {
@@ -147,136 +151,21 @@ describe('BridgeConnector: connect', () => {
   });
 });
 
-describe('BridgeConnector: drain and acknowledge', () => {
-  it('multi-page drain: 250 messages → pulls 100/100/50, acks 100/200/250, all after commit', async () => {
+describe('BridgeConnector: read-only pull', () => {
+  it('multi-page read: 250 messages → pulls 100/100/50, the cursor advances, nothing is acknowledged or removed', async () => {
     const h = make();
     const { row, relayId } = await connectAgent(h);
     for (let i = 0; i < 250; i += 1) h.relay.vendorSend(relayId, { body: `m${i}` });
     const res = await h.core.drain(h.connector, row.connectionId);
     expect(res.pages).toBe(3);
     expect(h.core.messagesFor(row.connectionId)).toHaveLength(250);
-    expect(ackBodies(h.relay).map((b) => b.upTo)).toEqual([100, 200, 250]);
-    expect(h.core.trace).toEqual(['apply:100', 'ack', 'apply:100', 'ack', 'apply:50', 'ack']);
-    expect(h.relay.inboundRows(relayId)).toEqual([]);
+    expect(h.core.trace).toEqual(['apply:100', 'apply:100', 'apply:50']);
+    expect(ackRequests(h.relay)).toBe(0);
+    expect(h.relay.inboundRows(relayId)).toHaveLength(250);
     expect(h.core.row(row.connectionId).inboundCursor).toBe(`bridge:v1:${h.relay.epochOf(relayId)}:250`);
-  });
-
-  it('pull never acks by itself', async () => {
-    const h = make();
-    const { row, relayId } = await connectAgent(h);
-    h.relay.vendorSend(relayId, { body: 'x' });
-    await h.connector.pull(h.core.handle(row.connectionId), null, opts());
-    expect(ackBodies(h.relay)).toEqual([]);
-  });
-
-  it('no ack when apply fails; the next drain re-serves and stores each message once', async () => {
-    const h = make();
-    const { row, relayId } = await connectAgent(h);
-    for (let i = 0; i < 5; i += 1) h.relay.vendorSend(relayId, { body: `m${i}` });
-    h.core.failNextApply = true;
-    await expect(h.core.drain(h.connector, row.connectionId)).rejects.toThrow('simulated apply failure');
-    expect(ackBodies(h.relay)).toEqual([]);
+    // Read again from the stored cursor: nothing new, nothing twice.
     await h.core.drain(h.connector, row.connectionId);
-    expect(h.core.messagesFor(row.connectionId)).toHaveLength(5);
-    expect(h.relay.inboundRows(relayId)).toEqual([]);
-  });
-
-  it('restart between commit and ack re-acks the cursor', async () => {
-    const relay = new FakeRelay();
-    const cloud = new FakeCloud({ fetch: relay.fetch });
-    const core = new FakeCore(cloud);
-    const h = make({ relay, cloud, core });
-    const { row, relayId } = await connectAgent(h);
-    for (let i = 0; i < 5; i += 1) relay.vendorSend(relayId, { body: `m${i}` });
-    relay.injectOnce({ path: /\/ack$/ }, { kind: 'network' });
-    await core.drain(h.connector, row.connectionId);
-    expect(relay.inboundRows(relayId)).toHaveLength(5);
-    h.bridge.dispose();
-    const h2 = make({ relay, cloud, core });
-    const acksBefore = ackBodies(relay).length;
-    await core.drain(h2.connector, row.connectionId);
-    const acks = ackBodies(relay).slice(acksBefore);
-    expect(acks).toEqual([{ epoch: relay.epochOf(relayId), upTo: 5 }]);
-    expect(relay.inboundRows(relayId)).toEqual([]);
-    expect(core.messagesFor(row.connectionId)).toHaveLength(5);
-  });
-
-  it('a repeat drain with nothing new does not re-ack within one run', async () => {
-    const h = make();
-    const { row, relayId } = await connectAgent(h);
-    h.relay.vendorSend(relayId, { body: 'x' });
-    await h.core.drain(h.connector, row.connectionId);
-    await h.core.drain(h.connector, row.connectionId);
-    expect(ackBodies(h.relay)).toHaveLength(1);
-  });
-
-  it('epoch change (fence) re-drains from 0 and dedupes', async () => {
-    const h = make();
-    const { row, relayId } = await connectAgent(h);
-    for (let i = 0; i < 50; i += 1) h.relay.vendorSend(relayId, { body: `m${i}` });
-    h.relay.injectAlways({ path: /\/ack$/ }, { kind: 'network' });
-    await h.core.drain(h.connector, row.connectionId);
-    const e1 = h.relay.epochOf(relayId);
-    expect(h.core.row(row.connectionId).inboundCursor).toBe(`bridge:v1:${e1}:50`);
-    h.relay.clearFaults();
-    h.relay.fence(relayId);
-    const e2 = h.relay.epochOf(relayId);
-    await h.core.drain(h.connector, row.connectionId);
-    expect(h.core.messagesFor(row.connectionId)).toHaveLength(50);
-    const lastAck = ackBodies(h.relay).at(-1);
-    expect(lastAck).toEqual({ epoch: e2, upTo: 50 });
-    expect(h.core.row(row.connectionId).relayEpoch).toBe(e2);
-    expect(h.relay.inboundRows(relayId)).toEqual([]);
-  });
-
-  it('stale_epoch on ack is swallowed and healed by the next pull', async () => {
-    const h = make();
-    const { row, relayId } = await connectAgent(h);
-    for (let i = 0; i < 3; i += 1) h.relay.vendorSend(relayId, { body: `m${i}` });
-    const handle = h.core.handle(row.connectionId);
-    const batch = await h.connector.pull(handle, handle.inboundCursor, opts());
-    h.core.applyInboundBatch(row.connectionId, batch);
-    h.relay.fence(relayId);
-    await expect(h.connector.acknowledge(h.core.handle(row.connectionId), batch.ackToken ?? '', opts())).resolves.toBeUndefined();
-    expect(h.relay.requests.at(-1)?.status).toBe(409);
-    await h.core.drain(h.connector, row.connectionId);
-    expect(h.core.messagesFor(row.connectionId)).toHaveLength(3);
-    expect(h.relay.inboundRows(relayId)).toEqual([]);
-  });
-
-  it('ack_beyond_served sets an after-override and heals', async () => {
-    const h = make();
-    const { row, relayId } = await connectAgent(h);
-    for (let i = 0; i < 50; i += 1) h.relay.vendorSend(relayId, { body: `m${i}` });
-    h.relay.injectOnce({ path: /\/ack$/ }, { kind: 'http', status: 409, error: 'ack_beyond_served', details: { maxServed: 40 } });
-    await h.core.drain(h.connector, row.connectionId);
-    expect(h.core.captures.some((c) => c.seam === 'relay-drain' && c.tags?.relayCode === 'ack_beyond_served')).toBe(true);
-    await h.core.drain(h.connector, row.connectionId);
-    const pulls = h.relay.requests.filter((r) => r.path.includes('/inbound'));
-    expect(pulls.at(-1)?.path).toContain('after=40');
-    expect(h.core.messagesFor(row.connectionId)).toHaveLength(50);
-    expect(ackBodies(h.relay).at(-1)?.upTo).toBe(50);
-    expect(h.relay.inboundRows(relayId)).toEqual([]);
-  });
-
-  it('gap note inserted once even when re-reported (first ack network-fails)', async () => {
-    const h = make();
-    const { row, relayId } = await connectAgent(h);
-    for (let i = 0; i < 10; i += 1) h.relay.vendorSend(relayId, { body: `m${i}` });
-    h.relay.expireInbound(relayId, 5);
-    h.relay.injectOnce({ path: /\/ack$/ }, { kind: 'network' });
-    await h.core.drain(h.connector, row.connectionId);
-    const gapNotes = () => h.core.messagesFor(row.connectionId).filter((m) => m.remoteEventId.startsWith('gap:'));
-    expect(gapNotes()).toHaveLength(1);
-    expect(gapNotes()[0]).toMatchObject({ author: 'local', kind: 'system', direction: 'local', remoteEventId: `gap:${h.relay.epochOf(relayId)}:5` });
-    // The relay re-reports the gap to a re-read of the same epoch from 0 (a lost cursor).
-    const again = await h.connector.pull(h.core.handle(row.connectionId), null, opts());
-    expect(again.messages.some((m) => m.remoteEventId.startsWith('gap:'))).toBe(true);
-    h.core.applyInboundBatch(row.connectionId, again);
-    expect(gapNotes()).toHaveLength(1);
-    expect(h.core.messagesFor(row.connectionId).filter((m) => m.direction === 'in')).toHaveLength(5);
-    await h.core.drain(h.connector, row.connectionId);
-    expect(h.relay.inboundRows(relayId)).toEqual([]);
+    expect(h.core.messagesFor(row.connectionId)).toHaveLength(250);
   });
 
   it('Picked up survives restart', async () => {
@@ -285,7 +174,7 @@ describe('BridgeConnector: drain and acknowledge', () => {
     const core = new FakeCore(cloud);
     const h = make({ relay, cloud, core });
     const { row, relayId } = await connectAgent(h);
-    await h.connector.send(core.handle(row.connectionId), msg('m1'), opts());
+    await repost(h, core.handle(row.connectionId), 'm1');
     core.addOutbound('m1', row.connectionId);
     relay.vendorReadOutbox(relayId);
     h.bridge.dispose();
@@ -295,23 +184,13 @@ describe('BridgeConnector: drain and acknowledge', () => {
     expect(core.row(row.connectionId).remote.firstPickupAt).toEqual(expect.any(String));
   });
 
-  it('drains after 2 days offline with nothing lost', async () => {
-    const h = make();
-    const { row, relayId } = await connectAgent(h);
-    await vi.advanceTimersByTimeAsync(48 * 3_600_000);
-    for (let i = 0; i < 500; i += 1) h.relay.vendorSend(relayId, { body: `m${i}` });
-    await h.core.drain(h.connector, row.connectionId);
-    expect(h.core.messagesFor(row.connectionId)).toHaveLength(500);
-    expect(h.relay.inboundRows(relayId)).toEqual([]);
-  });
-
   it('round trip verifies only after a pickup and a later agent reply', async () => {
     const h = make();
     const { row, relayId } = await connectAgent(h);
     h.relay.vendorSend(relayId, { body: 'hello first' });
     await h.core.drain(h.connector, row.connectionId);
     expect(h.core.row(row.connectionId).state).toBe('pending');
-    await h.connector.send(h.core.handle(row.connectionId), msg('probe-1'), opts());
+    await repost(h, h.core.handle(row.connectionId), 'probe-1');
     h.relay.vendorReadOutbox(relayId);
     await vi.advanceTimersByTimeAsync(1000);
     h.relay.vendorSend(relayId, { body: 'reply' });
@@ -320,92 +199,12 @@ describe('BridgeConnector: drain and acknowledge', () => {
   });
 });
 
-describe('BridgeConnector: send and reconcile', () => {
-  it('send posts envelope id = message id and is idempotent', async () => {
-    const h = make();
-    const { row } = await connectAgent(h);
-    const handle = h.core.handle(row.connectionId);
-    const m = msg('2b7f6c1e-4a1d-4c9e-9f53-0d6c9a3c1a11', { links: ['https://x.test/1'] });
-    const first = await h.connector.send(handle, m, opts());
-    const post = h.relay.requests.at(-1);
-    expect(post?.body).toEqual({ envelope: { id: m.id, kind: 'text', body: 'hello', links: ['https://x.test/1'] } });
-    const second = await h.connector.send(handle, m, opts());
-    expect(first).toMatchObject({ state: 'on_bridge', remoteEventId: m.id, remoteOutSeq: 1, duplicate: false });
-    expect(second).toMatchObject({ state: 'on_bridge', remoteEventId: m.id, remoteOutSeq: 1, duplicate: true });
-    expect(typeof first.acceptedAt).toBe('string');
-  });
-
-  it('send validation without network', async () => {
-    const h = make();
-    const { row } = await connectAgent(h);
-    const handle = h.core.handle(row.connectionId);
-    const n = h.relay.requests.length;
-    const cases: Array<[OutboundMessage, string]> = [
-      [msg('big', { body: 'x'.repeat(65_537) }), 'message_too_large'],
-      [msg('rcpt:x'), 'invalid_message_id'],
-      [msg('sys:x'), 'invalid_message_id'],
-      [msg('bad id with spaces'), 'invalid_message_id'],
-      [msg('links', { links: Array.from({ length: 21 }, (_, i) => `https://x.test/${i}`) }), 'invalid_links'],
-      [msg('jslink', { links: ['javascript:alert(1)'] }), 'invalid_links'],
-      [msg('kind', { kind: 'system' as unknown as 'text' }), 'unsupported_kind'],
-    ];
-    for (const [m, code] of cases) {
-      const e = await rejection(h.connector.send(handle, m, opts()));
-      expect([e.kind, e.code]).toEqual(['invalid', code]);
-    }
-    expect(h.relay.requests.length).toBe(n);
-  });
-
-  it('send error kinds', async () => {
-    const run = async (setup: (h: BridgeHarness, relayId: string) => void) => {
-      const h = make();
-      const { row, relayId } = await connectAgent(h);
-      setup(h, relayId);
-      const e = await rejection(h.connector.send(h.core.handle(row.connectionId), msg(`m-${Math.random().toString(36).slice(2)}`), opts()));
-      return { e, h };
-    };
-    const unavailable = await run((h) => h.relay.injectOnce({ path: /outbound/ }, { kind: 'http', status: 503, error: 'accounts_unavailable', retryAfterSec: 5 }));
-    expect([unavailable.e.kind, unavailable.e.retryAfterMs, unavailable.e.maybeDelivered]).toEqual(['retryable', 5000, false]);
-    const update = await run((h) => { h.relay.protocolRange = { min: 2, max: 2 }; });
-    expect([update.e.kind, update.e.code]).toEqual(['upgrade_required', 'needs_update']);
-    const revoked = await run((h) => { h.relay.revokedDevice = true; });
-    expect([revoked.e.kind, revoked.e.code]).toEqual(['device_auth', 'needs_sign_in']);
-    expect(revoked.h.cloud.markRevokedCalls).toEqual(['device_revoked']);
-    const gone = await run((h, id) => h.relay.revokeServerSide(id));
-    expect([gone.e.kind, gone.e.code]).toEqual(['revoked', 'relay_revoked']);
-    const notFound = await run((h) => h.relay.injectOnce({ path: /outbound/ }, { kind: 'http', status: 404, error: 'not_found' }));
-    expect([notFound.e.kind, notFound.e.code]).toEqual(['not_found', 'relay_not_found']);
-    const tooLarge = await run((h) => h.relay.injectOnce({ path: /outbound/ }, { kind: 'http', status: 413, error: 'payload_too_large' }));
-    expect([tooLarge.e.kind, tooLarge.e.code]).toEqual(['invalid', 'message_too_large']);
-    const limited = await run((h) => h.relay.injectOnce({ path: /outbound/ }, { kind: 'http', status: 429, error: 'rate_limited', retryAfterSec: 9 }));
-    expect([limited.e.kind, limited.e.retryAfterMs]).toEqual(['rate_limited', 9000]);
-    const entitled = await run((h) => { h.relay.entitled = false; });
-    expect([entitled.e.kind, entitled.e.code]).toEqual(['not_entitled', 'not_entitled']);
-    const odd = await run((h) => h.relay.injectOnce({ path: /outbound/ }, { kind: 'http', status: 418, error: 'Teapot!' }));
-    expect([odd.e.kind, odd.e.code]).toEqual(['permanent', 'relay_418_http_418']);
-  });
-
-  it('send network error → maybeDelivered true; 503 → false', async () => {
-    const h = make();
-    const { row } = await connectAgent(h);
-    const handle = h.core.handle(row.connectionId);
-    h.relay.injectOnce({ path: /outbound/ }, { kind: 'network' });
-    const net = await rejection(h.connector.send(handle, msg('m-net'), opts()));
-    expect([net.kind, net.maybeDelivered]).toEqual(['retryable', true]);
-    h.relay.injectOnce({ path: /outbound/ }, { kind: 'drop_response' });
-    const dropped = await rejection(h.connector.send(handle, msg('m-drop'), opts()));
-    expect(dropped.maybeDelivered).toBe(true);
-    expect(h.relay.outboundRows(row.remoteId ?? '').map((e) => e.id)).toContain('m-drop');
-    h.relay.injectOnce({ path: /outbound/ }, { kind: 'http', status: 503, error: 'relay_disabled', retryAfterSec: 2 });
-    const unavailable = await rejection(h.connector.send(handle, msg('m-503'), opts()));
-    expect([unavailable.kind, unavailable.maybeDelivered]).toEqual(['retryable', false]);
-  });
-
+describe('BridgeConnector: reconcile', () => {
   it('reconcile re-POSTs and reports found (201 and 200 duplicate)', async () => {
     const h = make();
     const { row } = await connectAgent(h);
     const handle = h.core.handle(row.connectionId);
-    await h.connector.send(handle, msg('a1'), opts());
+    await repost(h, handle, 'a1');
     const items = ['a1', 'a2'].map((id) => ({ messageId: id, contentHash: 'h', createdAt: new Date().toISOString(), body: 'hello', links: [], kind: 'text' as const }));
     const res = await h.connector.reconcile(handle, [...items, { ...items[0], messageId: 'big', body: 'x'.repeat(70_000) }], new Date(0).toISOString(), opts());
     expect(res.map((r) => [r.messageId, r.outcome])).toEqual([['a1', 'found'], ['a2', 'found'], ['big', 'not_found']]);
@@ -480,16 +279,11 @@ describe('BridgeConnector: disconnect and repair', () => {
     expect(h.relay.count(/revoke$/) - before).toBeLessThanOrEqual(3);
   });
 
-  it('repairPairing returns a new epoch cursor and code, clears pairing fields and in-memory ack state', async () => {
+  it('repairPairing returns a new epoch cursor and code and clears pairing fields', async () => {
     const h = make();
     const { row, relayId, outcome } = await connectAgent(h);
     h.relay.vendorSend(relayId, { body: 'x' });
     await h.core.drain(h.connector, row.connectionId);
-    const lastToken = `bridge-ack:v1:${h.relay.epochOf(relayId)}:1`;
-    const acks = () => ackBodies(h.relay).length;
-    const before = acks();
-    await h.connector.acknowledge(h.core.handle(row.connectionId), lastToken, opts());
-    expect(acks()).toBe(before);
     const oldCode = outcome.pairing?.pairingCode;
     const repaired = await h.connector.repairPairing(h.core.handle(row.connectionId), opts());
     const epoch = h.relay.epochOf(relayId);
@@ -499,8 +293,6 @@ describe('BridgeConnector: disconnect and repair', () => {
     expect(repaired.pairing.pairingCode).toBe(h.relay.pairingCodeOf(relayId));
     expect(repaired.pairing.mcpUrl).toBe(outcome.pairing?.mcpUrl);
     expect(repaired.remotePatch).toEqual({ pairedClient: null, pairCalledAt: null, firstPickupAt: null, pairingIssuedAt: new Date().toISOString() });
-    await h.connector.acknowledge(h.core.handle(row.connectionId), lastToken, opts());
-    expect(acks()).toBe(before + 1);
   });
 
   it('repair on a revoked connection → revoked (connection gone)', async () => {
@@ -525,8 +317,8 @@ describe('BridgeConnector: disconnect and repair', () => {
     expect(h.core.row(row.connectionId).inboundCursor).toBe(repaired.inboundCursor);
     await h.core.drain(h.connector, row.connectionId);
     expect(h.core.messagesFor(row.connectionId)).toHaveLength(5);
-    expect(ackBodies(h.relay).at(-1)).toEqual({ epoch: h.relay.epochOf(relayId), upTo: 5 });
-    expect(h.relay.inboundRows(relayId)).toEqual([]);
+    expect(ackRequests(h.relay)).toBe(0);
+    expect(h.relay.inboundRows(relayId)).toHaveLength(5);
   });
 
   it('per-connection serialization: concurrent pull and repairPairing never overlap', async () => {
@@ -737,7 +529,7 @@ describe('BridgeConnector: verify and facts', () => {
 });
 
 describe('BridgeConnector: gates and signals', () => {
-  it('other-account handle is paused without network (pull, send, verify)', async () => {
+  it('other-account handle is paused without network (pull, reconcile, verify)', async () => {
     const h = make();
     const { row } = await connectAgent(h);
     h.cloud.signIn(fakeDevice({ accountId: 'acct_2', deviceId: 'dev_2' }));
@@ -745,7 +537,7 @@ describe('BridgeConnector: gates and signals', () => {
     const n = h.relay.requests.length;
     for (const p of [
       h.connector.pull(handle, null, opts()),
-      h.connector.send(handle, msg('m1'), opts()),
+      h.connector.reconcile(handle, [item('m1')], new Date(0).toISOString(), opts()),
       h.connector.verify(handle, opts()),
     ]) {
       const e = await rejection(p);
@@ -771,7 +563,7 @@ describe('BridgeConnector: gates and signals', () => {
     expect(h.relay.requests.length).toBe(n + 1);
   });
 
-  it('bridge send aborts when o.signal aborts during the budget wait', async () => {
+  it('bridge reconcile aborts when o.signal aborts during the budget wait', async () => {
     const h = make();
     const { row } = await connectAgent(h);
     for (let i = 0; i < 19; i += 1) await h.bridge.runtime.budget.acquire('normal', 1000);
@@ -779,7 +571,7 @@ describe('BridgeConnector: gates and signals', () => {
     const c = new AbortController();
     const t0 = Date.now();
     let settledAt = -1;
-    const p = rejection(h.connector.send(h.core.handle(row.connectionId), msg('m-abort'), { signal: c.signal }))
+    const p = rejection(h.connector.reconcile(h.core.handle(row.connectionId), [item('m-abort')], new Date(0).toISOString(), { signal: c.signal }))
       .finally(() => { settledAt = Date.now() - t0; });
     await vi.advanceTimersByTimeAsync(5);
     c.abort();
@@ -817,18 +609,6 @@ describe('BridgeConnector: gates and signals', () => {
     expect(h.core.patches).toEqual([{ connectionId: 'b', patch: { pairedClient: expect.objectContaining({ name: 'ChatGPT' }) } }]);
   });
 
-  it('acknowledge never throws', async () => {
-    const h = make();
-    const { row } = await connectAgent(h);
-    const handle = h.core.handle(row.connectionId);
-    h.relay.injectOnce({ path: /\/ack$/ }, { kind: 'network' });
-    await expect(h.connector.acknowledge(handle, 'bridge-ack:v1:1:5', opts())).resolves.toBeUndefined();
-    await expect(h.connector.acknowledge(handle, 'garbage', opts())).resolves.toBeUndefined();
-    await expect(h.connector.acknowledge({ ...handle, remote: {} }, 'bridge-ack:v1:1:5', opts())).resolves.toBeUndefined();
-    h.cloud.state = 'signed_out';
-    await expect(h.connector.acknowledge(handle, 'bridge-ack:v1:1:6', opts())).resolves.toBeUndefined();
-  });
-
   it('budget() matches the internal request budget', () => {
     const h = make();
     expect(h.connector.budget(h.core.listHandles('bridge')[0] ?? ({} as ConnectionHandle)))
@@ -864,9 +644,9 @@ describe('BridgeConnector: secret hygiene', () => {
       await attempt(h.connector.repairPairing(h.core.handle('mcp'), opts()));
     }
     h.relay.injectOnce({ path: /outbound/ }, { kind: 'raw', status: 400, body: JSON.stringify({ error: `cbh_${'k'.repeat(30)}` }) });
-    await attempt(h.connector.send(h.core.handle('mcp'), msg('m1', { body: `AMBER-RIVER-1234 cbh_${'z'.repeat(40)}` }), opts()));
+    await attempt(h.connector.reconcile(h.core.handle('mcp'), [item('m1', { body: `AMBER-RIVER-1234 cbh_${'z'.repeat(40)}` })], new Date(0).toISOString(), opts()));
     h.relay.injectOnce({ path: /outbound/ }, { kind: 'network' });
-    await attempt(h.connector.send(h.core.handle('mcp'), msg('m2'), opts()));
+    await attempt(h.connector.reconcile(h.core.handle('mcp'), [item('m2')], new Date(0).toISOString(), opts()));
     h.relay.revokedDevice = true;
     await attempt(h.connector.pull(h.core.handle('mcp'), null, opts()));
     await attempt(h.connector.verify(h.core.handle('mcp'), opts()));

@@ -81,7 +81,7 @@ describe('directory adoption', () => {
     expect(conn).toMatchObject({ kind: 'bridge', connector_id: 'bridge', remote_id: agent.relayConnectionId, credential_id: null, bind_state: 'bound' });
     expect(JSON.parse(conn.remote_json ?? '{}')).toMatchObject({ directoryMirror: true, relayConnectionId: agent.relayConnectionId, accountId: relay.accountId });
     // Never pulled, never handed to the connector: this machine holds no mailbox for it.
-    expect(b.store.listPumpTargets()).toEqual([]);
+    expect(b.store.listLegacyPullTargets()).toEqual([]);
     expect(b.store.listHandleRows('bridge')).toEqual([]);
     expect(b.store.getThreadRow(agent.agentId)).toMatchObject({ is_home: 1, home_agent_id: agent.agentId, account_id: relay.accountId });
   });

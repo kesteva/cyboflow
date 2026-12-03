@@ -84,15 +84,12 @@ export interface VerifyOutcome {
   probe?: { body: string };
 }
 
+/** A pre-thread outbound message as the protocol-1 reconcile re-posts it (idempotent on id: the envelope id). */
 export interface OutboundMessage {
-  /** Local message id = the idempotency key the connector MUST reuse (Bridge: the envelope id). */
   id: string;
   kind: Extract<MessageKind, 'text' | 'brief'>;
   body: string;
   links: string[];
-  contentHash: string;
-  isProbe: boolean;
-  createdAt: string;
 }
 
 export interface SendReceipt {
@@ -136,7 +133,10 @@ export interface InboundReceipt {
   at: string;
 }
 
-/** Connectors never write rows; they return batches. */
+/**
+ * Connectors never write rows; they return batches. Since the cut-over to agent threads a batch is only read
+ * (the read-only pull of a connection not bound yet): nothing is acknowledged.
+ */
 export interface InboundBatch {
   messages: InboundMessage[];
   activity: ActivityEvent[];
@@ -151,8 +151,6 @@ export interface InboundBatch {
   observed: VerifiedFlag[];
   /** true → the pump re-pulls this connection on the next tick (one page per pull). */
   hasMore: boolean;
-  /** Opaque; passed to acknowledge() AFTER applyInboundBatch commits. Never persisted. */
-  ackToken?: string;
   /** Shallow-merged into remote_json in the SAME transaction (null stores null; absent keys untouched). */
   remotePatch?: Record<string, unknown>;
   /** Max agent-evidence time in this batch (ISO). When set, last_seen_at = max(last_seen_at, this); else now on evidence. */
@@ -175,8 +173,6 @@ export interface RepairOutcome {
   inboundCursor?: string;
 }
 
-export type InboundSink = (batch: InboundBatch) => void;
-
 export interface AgentConnector {
   readonly definition: ConnectorDefinition;
   /** Synchronous, cheap, no network; consulted before EVERY call. With a handle: may add connection-level gates (other_account). */
@@ -191,12 +187,15 @@ export interface AgentConnector {
   /** Best-effort remote cleanup when the core could not persist a successful connect. Never throws. */
   rollbackConnect?(req: ConnectRequest, outcome: ConnectOutcome, o: ConnectorCallOptions): Promise<void>;
   verify(h: ConnectionHandle, o: ConnectorCallOptions): Promise<VerifyOutcome>;
-  /** MUST be idempotent on msg.id. */
-  send(h: ConnectionHandle, msg: OutboundMessage, o: ConnectorCallOptions): Promise<SendReceipt>;
-  /** At most ONE page. */
+  /**
+   * At most ONE page, read-only (nothing is acknowledged). Used for a connection not bound to agent threads yet;
+   * a bound connection answers with ConnectorError('conflict', code connection_bound).
+   */
   pull(h: ConnectionHandle, cursor: string | null, o: ConnectorCallOptions): Promise<InboundBatch>;
-  /** Called only after the batch committed. Must never throw. */
-  acknowledge?(h: ConnectionHandle, ackToken: string, o: ConnectorCallOptions): Promise<void>;
+  /**
+   * The protocol-1 reconcile of pre-thread sends whose outcome is unknown, run before a connection's bind:
+   * idempotent on each item's id; 'found' means the mailbox holds it (it is then imported at the bind).
+   */
   reconcile(h: ConnectionHandle, items: ReconcileItem[], sinceIso: string, o: ConnectorCallOptions): Promise<ReconcileResult[]>;
   /** Remote revoke. Idempotent. Throw ConnectorError('retryable') to be retried; resolve when already gone. */
   disconnect(h: ConnectionHandle, o: ConnectorCallOptions): Promise<void>;
@@ -208,8 +207,6 @@ export interface AgentConnector {
    * connector's shape.
    */
   pairingFor?(h: ConnectionHandle, p: { pairingCode: string; token: string | null; issuedAtMs: number }): PairingPayload | null;
-  /** Live stream while the app runs (native connectors). Not used by the Bridge. */
-  subscribe?(h: ConnectionHandle, sink: InboundSink): () => void;
   /** Terminal synchronous teardown (sockets, timers). Quit drain only (registry.disposeAll). */
   dispose?(): void;
 }

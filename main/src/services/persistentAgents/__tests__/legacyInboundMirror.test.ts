@@ -49,8 +49,8 @@ describe('LegacyInboundMirror', () => {
   it('mirrors each page into the home thread, follows the cursor, reads on while there is more, and never acknowledges', async () => {
     const { fake, mirror, verified } = setup();
     const { agentId, connectionId } = await connect();
-    fake.script.pushPull(emptyBatch({ messages: [reply('env-1', 'one')], nextCursor: 'c1', hasMore: true, ackToken: 'a1' }));
-    fake.script.pushPull(emptyBatch({ messages: [reply('env-2', 'two')], nextCursor: 'c2', ackToken: 'a2', observed: ['round-trip'] }));
+    fake.script.pushPull(emptyBatch({ messages: [reply('env-1', 'one')], nextCursor: 'c1', hasMore: true }));
+    fake.script.pushPull(emptyBatch({ messages: [reply('env-2', 'two')], nextCursor: 'c2', observed: ['round-trip'] }));
     mirror.kick(connectionId);
     await vi.waitFor(() => expect(pulls(fake)).toHaveLength(2));
     await vi.waitFor(() => expect(h.store.getConnectionRow(connectionId)?.inbound_cursor).toBe('c2'));
@@ -89,8 +89,8 @@ describe('LegacyInboundMirror', () => {
   it('drainNow reads what the mailbox still holds, read-only', async () => {
     const { fake, mirror } = setup();
     const { agentId, connectionId } = await connect();
-    fake.script.pushPull(emptyBatch({ messages: [reply('env-1', 'one')], nextCursor: 'c1', hasMore: true, ackToken: 'a1' }));
-    fake.script.pushPull(emptyBatch({ messages: [reply('env-2', 'two')], nextCursor: 'c2', ackToken: 'a2' }));
+    fake.script.pushPull(emptyBatch({ messages: [reply('env-1', 'one')], nextCursor: 'c1', hasMore: true }));
+    fake.script.pushPull(emptyBatch({ messages: [reply('env-2', 'two')], nextCursor: 'c2' }));
     expect(await mirror.drainNow(connectionId)).toEqual({ pages: 2, complete: true });
     expect(fake.calls.some((c) => c.method === 'acknowledge')).toBe(false);
     expect(h.store.getThreadMessagePage(agentId, null, 10).rows).toHaveLength(2);

@@ -6,7 +6,7 @@
  */
 import { REVOKE_SURFACE_AFTER, THREAD_BAND_LEGACY } from '../../../../../shared/types/persistentAgents';
 import { ConnectionNotFoundError } from '../errors';
-import type { AgentRow, ConnectionRow, CredentialRow, EventRow, MessageRow, PumpTargetRow, UsageRow } from '../rows';
+import type { AgentRow, ConnectionRow, CredentialRow, EventRow, UsageRow } from '../rows';
 import { GLOBAL_QUEUE, type StoreCore } from './storeCore';
 
 export interface AgentConnectionsData {
@@ -26,7 +26,6 @@ export interface AgentListData {
 
 export interface CredentialReferenceRow { credential_id: string; connection_id: string; agent_id: string; display_name: string }
 
-const UNREAD_PREDICATE = `direction = 'in' AND read_at IS NULL AND author = 'agent' AND kind IN ('text', 'delivery_report')`;
 
 /** A pre-cut-over row of a home thread that is unread here (unread on those rows stays local). */
 const LEGACY_UNREAD_PREDICATE = `band = ${THREAD_BAND_LEGACY} AND legacy_direction = 'in' AND read_at IS NULL
@@ -43,27 +42,6 @@ export function homeThreadUnread(core: StoreCore, agentId: string): number {
   ).get(agentId) as { n: number }).n;
   return (t?.unread_count ?? 0) + legacy;
 }
-
-/** The claim's predicates (claimOutbound, hasClaimable, peekClaimableConnection). Plain `?` params: agent, now, now. */
-export const CLAIM_INNER_SELECT = `
-       SELECT m.id
-         FROM persistent_agent_messages m
-         JOIN persistent_agent_connections c ON c.id = m.connection_id
-         JOIN persistent_agents a ON a.id = m.agent_id
-        WHERE m.agent_id = ?
-          AND m.direction = 'out'
-          AND m.send_state = 'queued'
-          AND (m.next_attempt_at IS NULL OR m.next_attempt_at <= ?)
-          AND a.archived_at IS NULL
-          AND c.state NOT IN ('revoked', 'auth_failed')
-          AND c.connect_state IS NULL
-          AND (c.rate_limited_until IS NULL OR c.rate_limited_until <= ?)
-          AND (c.is_current = 1 OR m.is_probe = 1)
-          AND NOT EXISTS (SELECT 1 FROM persistent_agent_connections s
-                           WHERE s.agent_id = m.agent_id
-                             AND s.swap_state IN ('fencing', 'reconciling', 'revoking_remote', 'activating'))
-        ORDER BY m.created_at ASC, m.rowid ASC
-        LIMIT 1`;
 
 /** The write-queue key of a connection: its agent, else the global queue. */
 export function queueKeyForConnection(core: StoreCore, connectionId: string): string {
@@ -94,19 +72,8 @@ export function getSwapTarget(core: StoreCore, agentId: string): ConnectionRow |
     .get(agentId) as ConnectionRow | undefined) ?? null;
 }
 
-export function getMessageRow(core: StoreCore, id: string): MessageRow | null {
-  return (core.stmt('SELECT rowid AS _rowid, * FROM persistent_agent_messages WHERE id = ?')
-    .get(id) as MessageRow | undefined) ?? null;
-}
-
 export function listConnectionsForConnector(core: StoreCore, connectorId: string): ConnectionRow[] {
   return core.stmt('SELECT * FROM persistent_agent_connections WHERE connector_id = ?').all(connectorId) as ConnectionRow[];
-}
-
-/** The pre-thread table's unread count (retired with that table; kept for its own tests). */
-export function unreadCount(core: StoreCore, agentId: string): number {
-  return (core.stmt(`SELECT COUNT(*) AS n FROM persistent_agent_messages WHERE agent_id = ? AND ${UNREAD_PREDICATE}`)
-    .get(agentId) as { n: number }).n;
 }
 
 /** Everything listAgents needs, one query per table, joined in JS. */
@@ -164,24 +131,6 @@ export function listAgentsWithConnections(core: StoreCore, includeArchived: bool
   return { agents, connections, unread, lastMessageAt, credentials };
 }
 
-/** Newest `limit` messages before `before` (a message id), returned oldest → newest. */
-export function getThreadPage(
-  core: StoreCore,
-  agentId: string,
-  before: string | null,
-  limit: number,
-): { rows: MessageRow[]; hasMore: boolean } {
-  const rows = core.stmt(
-    `SELECT rowid AS _rowid, * FROM persistent_agent_messages
-      WHERE agent_id = ?
-        AND (? IS NULL OR (created_at, rowid) < (SELECT created_at, rowid FROM persistent_agent_messages WHERE id = ?))
-      ORDER BY created_at DESC, rowid DESC
-      LIMIT ?`,
-  ).all(agentId, before, before, limit + 1) as MessageRow[];
-  const hasMore = rows.length > limit;
-  return { rows: rows.slice(0, limit).reverse(), hasMore };
-}
-
 export function listActivity(core: StoreCore, agentId: string, scope: string | null, limit: number): EventRow[] {
   return core.stmt(
     `SELECT * FROM persistent_agent_events
@@ -193,89 +142,6 @@ export function listActivity(core: StoreCore, agentId: string, scope: string | n
 export function listUsage(core: StoreCore, agentId: string): UsageRow[] {
   return core.stmt('SELECT * FROM persistent_agent_usage WHERE agent_id = ? ORDER BY computed_at ASC')
     .all(agentId) as UsageRow[];
-}
-
-/**
- * Connections the pump pulls: live current/swap-target rows, plus every Bridge row whose remote revoke
- * is still pending (its relay mailbox is alive until the revoke lands, so it keeps being drained).
- */
-export function listPumpTargets(core: StoreCore): PumpTargetRow[] {
-  return core.stmt(
-    `SELECT c.id, c.agent_id, c.connector_id, c.kind, c.state, c.is_current, c.swap_state, c.remote_revoke_state,
-            c.created_at, c.last_seen_at, c.remote_status_json, c.rate_limited_until, c.auth_retry_at
-       FROM persistent_agent_connections c
-       JOIN persistent_agents a ON a.id = c.agent_id
-      WHERE c.connect_state IS NULL
-        AND a.archived_at IS NULL
-        AND COALESCE(CASE WHEN json_valid(c.remote_json) THEN json_extract(c.remote_json, '$.directoryMirror') END, 0) != 1
-        AND (
-              ((c.is_current = 1 OR c.swap_state = 'awaiting_verify')
-                AND (c.state IN ('pending', 'verified', 'stale') OR (c.state = 'auth_failed' AND c.auth_retry_at IS NOT NULL)))
-           OR (c.kind = 'bridge' AND c.remote_revoke_state = 'pending')
-            )
-      ORDER BY c.created_at ASC`,
-  ).all() as PumpTargetRow[];
-}
-
-/** Agents with outbound rows a run can act on now (rows parked on a revoked/auth_failed connection excluded). */
-export function listAgentsWithDueOutbound(core: StoreCore, nowIso: string): string[] {
-  return (core.stmt(
-    `SELECT DISTINCT m.agent_id
-       FROM persistent_agent_messages m
-       JOIN persistent_agent_connections c ON c.id = m.connection_id
-       JOIN persistent_agents a ON a.id = m.agent_id
-      WHERE m.direction = 'out' AND m.send_state IN ('queued', 'ambiguous')
-        AND (m.next_attempt_at IS NULL OR m.next_attempt_at <= ?)
-        AND a.archived_at IS NULL
-        AND c.state NOT IN ('revoked', 'auth_failed')
-        AND c.connect_state IS NULL
-        AND (c.rate_limited_until IS NULL OR c.rate_limited_until <= ?)`,
-  ).all(nowIso, nowIso) as Array<{ agent_id: string }>).map((r) => r.agent_id);
-}
-
-/** Exactly the claim's predicates: would claimOutbound(agentId, now) return a row? */
-export function hasClaimable(core: StoreCore, agentId: string, nowIso: string): boolean {
-  return core.stmt(CLAIM_INNER_SELECT).get(agentId, nowIso, nowIso) !== undefined;
-}
-
-/**
- * The connection of the row claimOutbound(agentId, now) would claim next (null when none): a probe on a
- * swap target is sent through that target, not through the current connection.
- */
-export function peekClaimableConnection(core: StoreCore, agentId: string, nowIso: string): string | null {
-  const r = core.stmt(
-    `SELECT connection_id FROM persistent_agent_messages WHERE id = (${CLAIM_INNER_SELECT})`,
-  ).get(agentId, nowIso, nowIso) as { connection_id: string | null } | undefined;
-  return r?.connection_id ?? null;
-}
-
-/** Ambiguous rows due for reconcile; `nowIso` null ignores their schedule (swap reconcile). */
-export function listAmbiguous(
-  core: StoreCore,
-  connectionId: string,
-  nowIso: string | null,
-  limit: number,
-): MessageRow[] {
-  return core.stmt(
-    `SELECT rowid AS _rowid, * FROM persistent_agent_messages
-      WHERE connection_id = ? AND direction = 'out' AND send_state = 'ambiguous'
-        AND (? IS NULL OR next_attempt_at IS NULL OR next_attempt_at <= ?)
-      ORDER BY created_at ASC, rowid ASC LIMIT ?`,
-  ).all(connectionId, nowIso, nowIso, limit) as MessageRow[];
-}
-
-export function countInFlight(core: StoreCore, connectionId: string): number {
-  return (core.stmt(
-    `SELECT COUNT(*) AS n FROM persistent_agent_messages
-      WHERE connection_id = ? AND direction = 'out' AND send_state IN ('in_flight', 'creating')`,
-  ).get(connectionId) as { n: number }).n;
-}
-
-export function hasQueuedProbe(core: StoreCore, connectionId: string): boolean {
-  return core.stmt(
-    `SELECT 1 FROM persistent_agent_messages
-      WHERE connection_id = ? AND is_probe = 1 AND send_state IN ('queued', 'in_flight', 'creating') LIMIT 1`,
-  ).get(connectionId) !== undefined;
 }
 
 /**
@@ -304,14 +170,6 @@ export function findConnectionIdByRemoteId(core: StoreCore, connectorId: string,
   const r = core.stmt('SELECT id FROM persistent_agent_connections WHERE connector_id = ? AND remote_id = ?')
     .get(connectorId, remoteId) as { id: string } | undefined;
   return r?.id ?? null;
-}
-
-export function lastOutboundAtByAgent(core: StoreCore): Map<string, string> {
-  const m = new Map<string, string>();
-  for (const r of core.stmt(
-    `SELECT agent_id, MAX(created_at) AS at FROM persistent_agent_messages WHERE direction = 'out' AND author = 'user' GROUP BY agent_id`,
-  ).all() as Array<{ agent_id: string; at: string }>) m.set(r.agent_id, r.at);
-  return m;
 }
 
 /**

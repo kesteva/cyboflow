@@ -188,11 +188,16 @@ export function applyLegacyPull(
     }
     let state = conn.state;
     let verifiedAt = conn.verified_at;
+    let authCleared = false;
     if (state === 'pending' && observedNow.has('round-trip')) {
       state = 'verified';
       verifiedAt = verifiedAt ?? now;
     } else if (state === 'stale' && evidence) {
       state = 'verified';
+    } else if (state === 'auth_failed') {
+      // A read succeeded, so the connection's credential works again.
+      state = verifiedAt !== null ? 'verified' : 'pending';
+      authCleared = true;
     }
     const remoteJson = mergeRemoteJson(conn.remote_json, batch.remotePatch);
     let lastSeenAt = conn.last_seen_at;
@@ -207,12 +212,22 @@ export function applyLegacyPull(
     core.stmt(
       `UPDATE persistent_agent_connections
           SET inbound_cursor = ?, relay_epoch = ?, capabilities_json = ?, rate_limited_until = NULL, remote_status_json = ?,
-              remote_json = ?, last_seen_at = ?, state = ?, verified_at = ?, updated_at = ?
+              remote_json = ?, last_seen_at = ?, state = ?, verified_at = ?,
+              auth_retry_at = CASE WHEN ? = 1 THEN NULL ELSE auth_retry_at END,
+              error_kind = CASE WHEN ? = 1 THEN NULL ELSE error_kind END,
+              last_error = CASE WHEN ? = 1 THEN NULL ELSE last_error END, updated_at = ?
         WHERE id = ?`,
     ).run(
       batch.nextCursor ?? null, relayEpoch, JSON.stringify(caps), remoteStatusJson, remoteJson, lastSeenAt, state,
-      verifiedAt, now, connectionId,
+      verifiedAt, authCleared ? 1 : 0, authCleared ? 1 : 0, authCleared ? 1 : 0, now, connectionId,
     );
+    if (conn.credential_id !== null) {
+      const c = core.stmt(
+        `UPDATE vendor_credentials SET state = 'ok', last_error = NULL, last_verified_at = ?, updated_at = ?
+          WHERE id = ? AND state = 'auth_failed'`,
+      ).run(now, now, conn.credential_id);
+      if (c.changes === 1) emits.push(a('credentials', null));
+    }
     const changed = state !== conn.state || observedAdded.length > 0 || lastSeenAt !== conn.last_seen_at
       || remoteJson !== conn.remote_json || conn.rate_limited_until !== null || remoteStatusJson !== conn.remote_status_json;
     if (changed) emits.push(a('connection', agent.id));

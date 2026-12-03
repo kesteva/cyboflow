@@ -26,23 +26,6 @@ export async function markSwapState(core: StoreCore, n: string, from: SwapState,
   });
 }
 
-/** fencing → reconciling, bumping o's generation (settles of earlier claims become fenced). */
-export async function fenceSwap(core: StoreCore, n: string): Promise<boolean> {
-  return core.write(queueKeyForConnection(core, n), () => {
-    const now = core.iso();
-    const row = getConnectionRow(core, n);
-    if (!row || row.swap_state !== 'fencing') return { result: false, emits: [] };
-    if (row.swap_from_connection_id !== null) {
-      core.stmt('UPDATE persistent_agent_connections SET generation = generation + 1, updated_at = ? WHERE id = ?')
-        .run(now, row.swap_from_connection_id);
-    }
-    core.stmt(
-      `UPDATE persistent_agent_connections SET swap_state = 'reconciling', updated_at = ? WHERE id = ? AND swap_state = 'fencing'`,
-    ).run(now, n);
-    return { result: true, emits: [a('connection', row.agent_id)] };
-  });
-}
-
 /**
  * activating → done, in ONE transaction (statement order is load-bearing for idx_pac_current: o is
  * demoted before n is promoted), with a local note in the agent's home thread. Messages are not moved: the

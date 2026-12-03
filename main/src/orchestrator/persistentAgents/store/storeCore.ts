@@ -23,7 +23,7 @@ import type {
   SwapState,
 } from '../../../../../shared/types/persistentAgents';
 import { parseRemote, type ConnectionRow, type NewConnectionRow } from '../rows';
-import { contentHashOf, cut } from './sanitize';
+import { cut } from './sanitize';
 
 export const GLOBAL_QUEUE = '__global__';
 export const CREDENTIALS_QUEUE = '__credentials__';
@@ -149,23 +149,6 @@ export function insertConnectionRow(
     JSON.stringify({ descriptor: conn.descriptor, descriptorVersion: conn.connectorVersion, observed: {} }),
     opts.isCurrent, opts.swapState, opts.swapFrom, opts.swapState ? now : null, now, now,
   );
-}
-
-export function insertOutboundRow(
-  core: StoreCore,
-  agentId: string, connectionId: string, m: { kind: 'text' | 'brief'; body: string; links: string[]; isProbe: boolean; author: 'user' | 'local' },
-  now: string,
-): string {
-  const id = core.newId();
-  core.stmt(
-    `INSERT INTO persistent_agent_messages (id, agent_id, connection_id, direction, author, kind, body, links_json,
-       is_probe, send_state, send_attempts, content_hash, created_at, updated_at)
-     VALUES (?, ?, ?, 'out', ?, ?, ?, ?, ?, 'queued', 0, ?, ?, ?)`,
-  ).run(
-    id, agentId, connectionId, m.author, m.kind, m.body, JSON.stringify(m.links), m.isProbe ? 1 : 0,
-    contentHashOf(m.kind, m.body, m.links), now, now,
-  );
-  return id;
 }
 
 export function mergeRemoteJson(current: string | null, patch: Record<string, unknown> | undefined): string | null {

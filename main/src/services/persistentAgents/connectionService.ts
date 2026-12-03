@@ -342,7 +342,7 @@ export class ConnectionService {
     this.forgetPairing(n.id);
   }
 
-  /** Advances an awaiting_verify swap once its new connection verified (pump → becameVerified). */
+  /** Advances an awaiting_verify swap once its new connection verified (the read-only pull → becameVerified). */
   async onConnectionVerified(connectionId: string): Promise<void> {
     const n = this.deps.store.getConnectionRow(connectionId);
     if (!n || n.swap_state !== 'awaiting_verify') return;
@@ -374,7 +374,8 @@ export class ConnectionService {
     let state = row.swap_state;
 
     if (state === 'fencing') {
-      if (!(await store.fenceSwap(n))) return;
+      // No local outbox to fence any more: the step only moves the persisted state on.
+      if (!(await store.markSwapState(n, 'fencing', 'reconciling'))) return;
       state = 'reconciling';
     }
     if (state === 'reconciling') {
@@ -471,7 +472,7 @@ export class ConnectionService {
     await store.recordRemoteRevoke(connectionId, { ok: false, error: r.error.message, nextAt });
   }
 
-  /** Durable remote-revoke retries (the pump calls this every 30 s). */
+  /** Durable remote-revoke retries (the composition's maintenance tick calls this every 30 s). */
   async runRevokeRetries(): Promise<void> {
     if (this.revokeRetriesRunning) return;
     this.revokeRetriesRunning = true;
@@ -622,8 +623,8 @@ export class ConnectionService {
   }
 
   /**
-   * MUST run after store.requeueInFlightAsAmbiguous(). Aborts creates a crash interrupted and resumes
-   * swaps, acting only on rows of the snapshot that are still in the snapshotted state.
+   * Aborts creates a crash interrupted and resumes swaps, acting only on rows of the snapshot that are still in
+   * the snapshotted state (a directory-managed agent's swap is left to the directory's replace).
    */
   async recoverOnBoot(snapshot: BootSnapshot = this.captureBootState()): Promise<void> {
     const { store } = this.deps;

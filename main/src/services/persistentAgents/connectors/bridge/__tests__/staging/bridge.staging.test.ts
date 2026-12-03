@@ -157,16 +157,16 @@ describe.skipIf(!enabled)('Bridge against staging', () => {
     expect(again.inserted).toBe(0);
   });
 
-  it('send is idempotent', async () => {
-    const m = {
-      id: `stg-out-${RUN}`, kind: 'text' as const, body: 'hi from staging', links: [], contentHash: 'h', isProbe: false,
+  it('the pre-bind reconcile re-post is idempotent', async () => {
+    const item = {
+      messageId: `stg-out-${RUN}`, kind: 'text' as const, body: 'hi from staging', links: [], contentHash: 'h',
       createdAt: new Date().toISOString(),
     };
-    core.addOutbound(m.id, connectionId);
-    const first = await bridge.connector.send(core.handle(connectionId), m, opts(AbortSignal.timeout(30_000)));
-    const second = await bridge.connector.send(core.handle(connectionId), m, opts(AbortSignal.timeout(30_000)));
-    expect(second.duplicate).toBe(true);
-    expect(second.remoteOutSeq).toBe(first.remoteOutSeq);
+    core.addOutbound(item.messageId, connectionId);
+    const [first] = await bridge.connector.reconcile(core.handle(connectionId), [item], item.createdAt, opts(AbortSignal.timeout(30_000)));
+    const [second] = await bridge.connector.reconcile(core.handle(connectionId), [item], item.createdAt, opts(AbortSignal.timeout(30_000)));
+    expect(first.outcome).toBe('found');
+    expect(second.outcome === 'found' ? second.receipt.duplicate : null).toBe(true);
   });
 
   it('pickup receipt, then round trip after a vendor reply', async () => {

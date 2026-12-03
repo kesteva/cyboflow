@@ -1,8 +1,8 @@
 /**
  * PersistentAgentStore — the facade of the persistent-agents store: the SOLE writer of the persistent-agents
  * tables (migration 151: vendor_credentials, persistent_agents, persistent_agent_connections,
- * persistent_agent_messages, persistent_agent_events, persistent_agent_usage; migrations 154/155: the
- * agent-thread tables). It holds no SQL: every method
+ * persistent_agent_events, persistent_agent_usage; migrations 154-157: the agent-thread tables, into which 157
+ * copied the pre-thread message table before dropping it). It holds no SQL: every method
  * delegates to a domain module in ./store/, and only that directory may write those tables (enforced by
  * persistentAgentsSoleWriter.test.ts).
  *
@@ -46,23 +46,18 @@ import type {
 import type {
   ConnectOutcome,
   InboundBatch,
-  ReconcileResult,
   RepairOutcome,
   VerifyOutcome,
 } from '../../services/persistentAgents/connectorContract';
 import type {
   AgentRow,
   ApplyInboundResult,
-  ClaimedMessage,
   ConnectionPatch,
   ConnectionRow,
   CredentialRow,
   EventRow,
-  MessageRow,
   NewConnectionRow,
   PumpTargetRow,
-  SettleOutcome,
-  SettleResult,
   DeleteLedgerRow,
   DeliveryRow,
   FeedStateRow,
@@ -78,7 +73,6 @@ import * as agentWrites from './store/agentWrites';
 import * as connectionWrites from './store/connectionWrites';
 import * as credentialWrites from './store/credentialWrites';
 import * as eventWrites from './store/eventWrites';
-import * as legacyMessageWrites from './store/legacyMessageWrites';
 import * as reads from './store/reads';
 import * as swapWrites from './store/swapWrites';
 import * as feedWrites from './store/feedWrites';
@@ -151,56 +145,6 @@ export class PersistentAgentStore {
   }
 
   /**
-   * One pull's worth of inbound content, in ONE transaction (nothing is acked before it commits).
-   * With `expectedRelayEpoch` set and different from the row's relay_epoch, a repair committed while
-   * this pull was in flight: content is stored (dedupe-safe) but the connection row is left untouched.
-   */
-  applyInboundBatch(
-    connectionId: string,
-    batch: InboundBatch,
-    opts: { expectedRelayEpoch?: number | null } = {},
-  ): Promise<ApplyInboundResult> {
-    return legacyMessageWrites.applyInboundBatch(this.core, connectionId, batch, opts);
-  }
-
-  enqueueOutbound(
-    agentId: string,
-    m: { kind: 'text' | 'brief'; body: string; links: string[]; isProbe?: boolean; connectionId?: string; author?: 'user' | 'local' },
-  ): Promise<{ messageId: string }> {
-    return legacyMessageWrites.enqueueOutbound(this.core, agentId, m);
-  }
-
-  /** Single-statement claim of the oldest claimable queued row (plain `?` params). No emit. */
-  claimOutbound(agentId: string, nowDate: Date): Promise<ClaimedMessage | null> {
-    return legacyMessageWrites.claimOutbound(this.core, agentId, nowDate);
-  }
-
-  settleOutbound(
-    messageId: string,
-    claim: { connectionId: string; generation: number },
-    outcome: SettleOutcome,
-  ): Promise<SettleResult> {
-    return legacyMessageWrites.settleOutbound(this.core, messageId, claim, outcome);
-  }
-
-  /** Boot: every in-flight send may or may not have reached the server. */
-  requeueInFlightAsAmbiguous(): Promise<number> {
-    return legacyMessageWrites.requeueInFlightAsAmbiguous(this.core);
-  }
-
-  demoteInFlightToAmbiguous(connectionId: string): Promise<number> {
-    return legacyMessageWrites.demoteInFlightToAmbiguous(this.core, connectionId);
-  }
-
-  applyReconcile(
-    connectionId: string,
-    results: readonly ReconcileResult[],
-    nextAttemptAt: (attempts: number) => string,
-  ): Promise<void> {
-    return legacyMessageWrites.applyReconcile(this.core, connectionId, results, nextAttemptAt);
-  }
-
-  /**
    * Dynamic SET from the present patch keys only (fixed column whitelist; values bound). A swap target
    * that turns revoked/auth_failed before it verified fails its swap in the same transaction.
    */
@@ -234,11 +178,6 @@ export class PersistentAgentStore {
 
   markSwapState(n: string, from: SwapState, to: SwapState): Promise<boolean> {
     return swapWrites.markSwapState(this.core, n, from, to);
-  }
-
-  /** fencing → reconciling, bumping o's generation (settles of earlier claims become fenced). */
-  fenceSwap(n: string): Promise<boolean> {
-    return swapWrites.fenceSwap(this.core, n);
   }
 
   beginRemoteRevoke(connectionId: string, nextAt: string): Promise<void> {
@@ -281,10 +220,6 @@ export class PersistentAgentStore {
   /** Requires the current connection to be revoked (or absent); fails a pending reconnect. */
   archiveAgent(agentId: string): Promise<void> {
     return agentWrites.archiveAgent(this.core, agentId);
-  }
-
-  markThreadRead(agentId: string, upToMessageId?: string): Promise<{ unread: number }> {
-    return legacyMessageWrites.markThreadRead(this.core, agentId, upToMessageId);
   }
 
   insertCredential(
@@ -332,26 +267,13 @@ export class PersistentAgentStore {
     return reads.getSwapTarget(this.core, agentId);
   }
 
-  getMessageRow(id: string): MessageRow | null {
-    return reads.getMessageRow(this.core, id);
-  }
-
   listConnectionsForConnector(connectorId: string): ConnectionRow[] {
     return reads.listConnectionsForConnector(this.core, connectorId);
-  }
-
-  unreadCount(agentId: string): number {
-    return reads.unreadCount(this.core, agentId);
   }
 
   /** Everything listAgents needs, one query per table, joined in JS. */
   listAgentsWithConnections(includeArchived: boolean): AgentListData {
     return reads.listAgentsWithConnections(this.core, includeArchived);
-  }
-
-  /** Newest `limit` messages before `before` (a message id), returned oldest → newest. */
-  getThreadPage(agentId: string, before: string | null, limit: number): { rows: MessageRow[]; hasMore: boolean } {
-    return reads.getThreadPage(this.core, agentId, before, limit);
   }
 
   listActivity(agentId: string, scope: string | null, limit: number): EventRow[] {
@@ -360,45 +282,6 @@ export class PersistentAgentStore {
 
   listUsage(agentId: string): UsageRow[] {
     return reads.listUsage(this.core, agentId);
-  }
-
-  /**
-   * Connections the pump pulls: live current/swap-target rows, plus every Bridge row whose remote revoke
-   * is still pending (its relay mailbox is alive until the revoke lands, so it keeps being drained).
-   */
-  listPumpTargets(): PumpTargetRow[] {
-    return reads.listPumpTargets(this.core);
-  }
-
-  /** Agents with outbound rows a run can act on now (rows parked on a revoked/auth_failed connection excluded). */
-  listAgentsWithDueOutbound(nowIso: string): string[] {
-    return reads.listAgentsWithDueOutbound(this.core, nowIso);
-  }
-
-  /** Exactly the claim's predicates: would claimOutbound(agentId, now) return a row? */
-  hasClaimable(agentId: string, nowIso: string): boolean {
-    return reads.hasClaimable(this.core, agentId, nowIso);
-  }
-
-  /**
-   * The connection of the row claimOutbound(agentId, now) would claim next (null when none): a probe on a
-   * swap target is sent through that target, not through the current connection.
-   */
-  peekClaimableConnection(agentId: string, nowIso: string): string | null {
-    return reads.peekClaimableConnection(this.core, agentId, nowIso);
-  }
-
-  /** Ambiguous rows due for reconcile; `nowIso` null ignores their schedule (swap reconcile). */
-  listAmbiguous(connectionId: string, nowIso: string | null, limit: number): MessageRow[] {
-    return reads.listAmbiguous(this.core, connectionId, nowIso, limit);
-  }
-
-  countInFlight(connectionId: string): number {
-    return reads.countInFlight(this.core, connectionId);
-  }
-
-  hasQueuedProbe(connectionId: string): boolean {
-    return reads.hasQueuedProbe(this.core, connectionId);
   }
 
   listRevokeDue(nowIso: string): ConnectionRow[] {
@@ -415,10 +298,6 @@ export class PersistentAgentStore {
 
   findConnectionIdByRemoteId(connectorId: string, remoteId: string): string | null {
     return reads.findConnectionIdByRemoteId(this.core, connectorId, remoteId);
-  }
-
-  lastOutboundAtByAgent(): Map<string, string> {
-    return reads.lastOutboundAtByAgent(this.core);
   }
 
   /** The connector wiring's directory: live, non-revoked current or swap rows of one connector. */
