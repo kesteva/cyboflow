@@ -119,7 +119,10 @@ export interface DeleteThreadOutcome {
   opId: string;
   /** clear_thread for a home thread, delete_thread otherwise. */
   kind: Extract<ThreadsDeleteKind, 'clear_thread' | 'delete_thread'>;
-  /** unsent = recorded, not accepted yet (the delete runner keeps sending it); pending = accepted; done = finished. */
+  /**
+   * unsent = recorded, not accepted yet (the delete runner keeps sending it); pending = accepted; done = finished;
+   * refused = cyboflow cloud refused it, nothing was deleted.
+   */
   state: DeleteLedgerState;
 }
 

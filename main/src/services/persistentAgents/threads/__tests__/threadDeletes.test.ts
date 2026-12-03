@@ -2,12 +2,13 @@
  * ThreadDeletes against the in-memory thread store double: a delete issued here is sent once (the bound the
  * relay first accepts is kept, with the epoch it was accepted under), deletes go through while the entitlement
  * gate is closed and while threads are switched off, failures back off, a target already gone settles the delete,
+ * a delete refused as malformed is kept as refused (never as done, never re-sent on its own),
  * a running delete nobody heard of is asked again, a sign-in change stops a run, and after a server restore the
  * ledger is re-sent once with its original bounds.
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { FakeThreadsRelay } from '../../connectors/bridge/__tests__/fakeThreadsRelay';
-import { THREADS_ROUTE_NAMES as ROUTE } from '../../threadsContract';
+import { THREADS_ERROR_CODES as CODE, THREADS_ROUTE_NAMES as ROUTE } from '../../threadsContract';
 import { DELETE_LEDGER_COPY, DELETE_RECHECK_MS, deleteSendReason } from '../threadDeletes';
 import type { DeleteLedgerRow } from '../../../../orchestrator/persistentAgents/rows';
 import {
@@ -126,6 +127,27 @@ describe('ThreadDeletes', () => {
     clock.advance(DELETE_RECHECK_MS * 2);
     await m.deletes.runNow();
     expect(deleteCalls(from)).toEqual([]);
+  });
+
+  it('a delete refused as malformed is kept as refused, not done: never re-sent on its own, and a new delete goes out', async () => {
+    relay.inject({ route: ROUTE.deleteThread, times: 1 }, { kind: 'error', code: CODE.invalid_request, details: { field: 'throughSeq' } });
+    await m.store.recordThreadDeleteIssued(m.identity, { opId: 'bad', kind: 'delete_thread', threadId: GROUP });
+    expect(await m.deletes.runNow()).toEqual({ outcome: 'done', sent: 0, replayed: 0, failed: 1 });
+    expect(ledger('bad')).toMatchObject({ state: 'refused', last_error: DELETE_LEDGER_COPY.refused, sent_epoch: 1 });
+    // Nothing was deleted: the thread is still there, here and on the relay.
+    expect(relay.summary(GROUP)).not.toBeNull();
+    expect(m.store.getThreadRow(GROUP)).toMatchObject({ deleting: 0, deleted_at: null });
+    // Not re-sent on its own, after a long while or after a server restore.
+    const from = relay.requests.length;
+    clock.advance(DELETE_RECHECK_MS * 2);
+    await m.deletes.runNow();
+    expect(deleteSendReason(ledger('bad'), 2, clock.now())).toBeNull();
+    expect(deleteCalls(from)).toEqual([]);
+    // The user deletes again: a new opId, sent and accepted.
+    await m.store.recordThreadDeleteIssued(m.identity, { opId: 'again', kind: 'delete_thread', threadId: GROUP });
+    expect(await m.deletes.runNow()).toMatchObject({ sent: 1 });
+    expect(ledger('again').state).toBe('pending');
+    expect(ledger('bad').state).toBe('refused');
   });
 
   it('a delete still running that nothing was heard of for a while is asked again (and learns it finished)', async () => {

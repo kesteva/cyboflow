@@ -390,11 +390,13 @@ describe('thread actions through the router', () => {
 describe('the history option through the router', () => {
   const VIEW: AgentThreadsHistoryView = {
     known: true, enabled: true, keptBytes: 12, quotaBytes: 100, historyFull: false, storeFull: false, historyGeneration: 3,
-    deletePending: false, disclosureVersion: HISTORY_DISCLOSURE_VERSION,
+    deletePending: false, deleteRefused: false, disclosureVersion: HISTORY_DISCLOSURE_VERSION,
   };
 
   it('historyState answers unknown with no facade or a throwing one, else the facade view', async () => {
-    expect(await caller().historyState()).toMatchObject({ known: false, disclosureVersion: HISTORY_DISCLOSURE_VERSION });
+    expect(await caller().historyState()).toMatchObject({
+      known: false, deletePending: false, deleteRefused: false, disclosureVersion: HISTORY_DISCLOSURE_VERSION,
+    });
     const facade = new FakeFacade();
     setPersistentAgentsFacade(facade);
     expect(await caller().historyState()).toMatchObject({ known: false });
@@ -415,6 +417,9 @@ describe('the history option through the router', () => {
     expect(seen).toEqual([{ enabled: true, acknowledgedDisclosureVersion: HISTORY_DISCLOSURE_VERSION }, { enabled: false }]);
     expect(await pa.refreshHistoryState()).toEqual({ ok: true, history: VIEW });
     expect(await pa.deleteHistory()).toEqual({ ok: true, opId: 'hdel:1', state: 'pending' });
+    // A refused delete reaches the renderer as refused, never as done.
+    facade.deleteHistory = async () => ({ opId: 'hdel:2', state: 'refused' });
+    expect(await pa.deleteHistory()).toEqual({ ok: true, opId: 'hdel:2', state: 'refused' });
     expect(await codeOf(pa.setHistoryEnabled({ enabled: true, acknowledgedDisclosureVersion: 0 }))).toBe('BAD_REQUEST');
     expect(await codeOf(pa.setHistoryEnabled({ enabled: 'yes' } as never))).toBe('BAD_REQUEST');
     facade.setHistoryEnabled = async () => { throw named('InvalidAgentInputError', 'Confirm what keeping history means first.'); };

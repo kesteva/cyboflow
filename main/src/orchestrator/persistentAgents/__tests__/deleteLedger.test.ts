@@ -133,6 +133,16 @@ describe('delete ledger', () => {
     expect(await store.recordThreadDeleteMoot(IDENTITY, 'e-3', 'Already deleted', 1)).toBe(true);
     expect(ledger('e-3')).toMatchObject({ state: 'done', last_error: 'Already deleted', sent_epoch: 1, attempts: 1, through_seq: null });
     expect(await store.recordThreadDeleteMoot(OTHER_IDENTITY, 'e-3', 'x', 1)).toBe(false);
+    // Refused as malformed: refused, never done; a feed operation row for it (the relay holds it) moves it on.
+    await store.recordThreadDeleteIssued(IDENTITY, { opId: 'e-4', kind: 'delete_thread', threadId: G1 });
+    expect(await store.recordThreadDeleteRefused(IDENTITY, 'e-4', 'Refused', 1)).toBe(true);
+    expect(ledger('e-4')).toMatchObject({ state: 'refused', last_error: 'Refused', sent_epoch: 1, attempts: 1 });
+    expect(store.listThreadDeletesForReplay(IDENTITY, new Date(NOW_MS)).map((e) => e.opId)).not.toContain('e-4');
+    await store.applyThreadsFeedPage(IDENTITY, {
+      cursor: cursor(1, 3), more: false,
+      rows: [{ type: 'operation', changeSeq: 3, opId: 'e-4', bound: { kind: 'delete_thread', threadId: G1, through: { epoch: 1, seq: 2 } }, state: 'pending' }],
+    }, { cursor: cursor(1, 2) });
+    expect(ledger('e-4').state).toBe('pending');
   });
 
   it('an accepted bound is applied here: a clear removes the sequenced records at or below it, a thread delete marks deleting', async () => {

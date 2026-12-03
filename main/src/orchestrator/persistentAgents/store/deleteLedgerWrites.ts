@@ -12,8 +12,11 @@
  *   epoch, are re-sent once with their original bounds (the delete runner, services/persistentAgents/threads/
  *   threadDeletes.ts); the next acceptance carries the new epoch. A restore rolls the account back by at most
  *   DELETE_LEDGER_REPLAY_WINDOW_MS, so a done row older than that is pruned.
- * - A delete with nothing left to do on the relay (the thread is already gone, or the relay refused it as
- *   malformed) is settled done without a bound (recordDeleteMoot): it is never re-sent.
+ * - A delete with nothing left to do on the relay (the thread is already gone) is settled done without a bound
+ *   (recordDeleteMoot): it is never re-sent.
+ * - A delete the relay refuses as malformed is settled `refused` (recordDeleteRefused), never `done`: nothing was
+ *   deleted, and every surface must be able to say so. It is never re-sent on its own (it would be refused again);
+ *   the user issues the delete again. A feed `operation` row for it (the relay does hold it) still moves it on.
  *
  * Part of the persistent-agents store (storeCore.ts has the write discipline).
  */
@@ -41,7 +44,8 @@ import { getFeedStateRow, getThreadRow } from './threadReads';
 /** How far back a server restore can roll the account: a delete accepted within it may need replaying. */
 export const DELETE_LEDGER_REPLAY_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
 
-const STATE_RANK: Record<DeleteLedgerState, number> = { unsent: 0, pending: 1, done: 2 };
+/** Forward order. refused sits below pending: a feed operation row for the opId means the relay holds it after all. */
+const STATE_RANK: Record<DeleteLedgerState, number> = { unsent: 0, refused: 1, pending: 2, done: 3 };
 
 /** One ledger entry to re-send after an epoch change. */
 export interface DeleteReplayEntry {
@@ -219,8 +223,7 @@ export function recordDeleteAccepted(
 }
 
 /**
- * A delete with nothing left to do on the relay (the thread is already gone there, or the relay refused the
- * request as malformed): done, the reason kept, and `epoch` (the account epoch it was sent under) recorded as
+ * A delete with nothing left to do on the relay (the thread is already gone there): done, the reason kept, and `epoch` (the account epoch it was sent under) recorded as
  * sent_epoch, so it is not sent again in that epoch.
  */
 export function recordDeleteMoot(
@@ -232,6 +235,26 @@ export function recordDeleteMoot(
     const r = core.stmt(
       `UPDATE persistent_agent_delete_ledger
           SET state = 'done', attempts = attempts + 1, last_error = ?,
+              sent_epoch = CASE WHEN ? IS NULL THEN sent_epoch ELSE MAX(COALESCE(sent_epoch, 0), ?) END, updated_at = ?
+        WHERE op_id = ? AND origin = ? AND account_id = ?`,
+    ).run(cut(reason, MAX_ERROR_CHARS), e, e, now, opId, identity.origin, identity.accountId);
+    return { result: r.changes === 1, emits: [] };
+  });
+}
+
+/**
+ * The relay refused the delete as malformed: `refused`, the reason kept, `epoch` recorded as sent_epoch. Nothing was
+ * deleted; the row is never re-sent on its own and stays until pruned, so the UI can say the delete did not happen.
+ */
+export function recordDeleteRefused(
+  core: StoreCore, identity: ThreadsIdentity, opId: string, reason: string, epoch: number | null = null,
+): Promise<boolean> {
+  return core.write(THREADS_QUEUE, () => {
+    const now = core.iso();
+    const e = validEpoch(epoch);
+    const r = core.stmt(
+      `UPDATE persistent_agent_delete_ledger
+          SET state = 'refused', attempts = attempts + 1, last_error = ?,
               sent_epoch = CASE WHEN ? IS NULL THEN sent_epoch ELSE MAX(COALESCE(sent_epoch, 0), ?) END, updated_at = ?
         WHERE op_id = ? AND origin = ? AND account_id = ?`,
     ).run(cut(reason, MAX_ERROR_CHARS), e, e, now, opId, identity.origin, identity.accountId);
@@ -274,7 +297,7 @@ export function listDeletesForReplay(core: StoreCore, identity: ThreadsIdentity,
   const rows = core.stmt(
     `SELECT * FROM persistent_agent_delete_ledger
       WHERE origin = ? AND account_id = ?
-        AND (state != 'done' OR accepted_at IS NULL OR accepted_at >= ?)
+        AND state != 'refused' AND (state != 'done' OR accepted_at IS NULL OR accepted_at >= ?)
       ORDER BY created_at, rowid`,
   ).all(identity.origin, identity.accountId, cutoff) as DeleteLedgerRow[];
   const out: DeleteReplayEntry[] = [];
@@ -298,14 +321,18 @@ export function deleteReplayRequest(entry: DeleteReplayEntry): DeleteReplayReque
   return { kind: entry.kind, threadId: entry.threadId, query };
 }
 
-/** Prune done rows accepted before the replay window (a restore cannot reach them any more). */
+/**
+ * Prune done rows accepted before the replay window (a restore cannot reach them any more), and refused rows not
+ * touched within it (the refusal has been on show for that long).
+ */
 export function pruneDeleteLedger(core: StoreCore, identity: ThreadsIdentity, now: Date): Promise<number> {
   return core.write(THREADS_QUEUE, () => {
     const cutoff = new Date(now.getTime() - DELETE_LEDGER_REPLAY_WINDOW_MS).toISOString();
     const r = core.stmt(
       `DELETE FROM persistent_agent_delete_ledger
-        WHERE origin = ? AND account_id = ? AND state = 'done' AND accepted_at IS NOT NULL AND accepted_at < ?`,
-    ).run(identity.origin, identity.accountId, cutoff);
+        WHERE origin = ? AND account_id = ?
+          AND ((state = 'done' AND accepted_at IS NOT NULL AND accepted_at < ?) OR (state = 'refused' AND updated_at < ?))`,
+    ).run(identity.origin, identity.accountId, cutoff, cutoff);
     return { result: r.changes, emits: [] };
   });
 }

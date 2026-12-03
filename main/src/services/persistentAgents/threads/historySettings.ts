@@ -59,7 +59,7 @@ export interface HistorySettingsDeps {
 /** The view before this machine knows the account's state. */
 export const UNKNOWN_HISTORY_VIEW: AgentThreadsHistoryView = {
   known: false, enabled: false, keptBytes: 0, quotaBytes: 0, historyFull: false, storeFull: false, historyGeneration: null,
-  deletePending: false, disclosureVersion: HISTORY_DISCLOSURE_VERSION,
+  deletePending: false, deleteRefused: false, disclosureVersion: HISTORY_DISCLOSURE_VERSION,
 };
 
 export class HistorySettings {
@@ -83,9 +83,14 @@ export class HistorySettings {
   view(identity: ThreadsIdentity | null): AgentThreadsHistoryView {
     if (identity === null) return { ...UNKNOWN_HISTORY_VIEW };
     const fs = this.deps.store.getThreadsFeedState(identity);
-    const deletePending = this.deps.store.listThreadDeleteLedgerRows(identity)
-      .some((r) => r.kind === 'delete_history' && toDeleteLedgerState(r.state) !== 'done');
-    if (!fs || fs.history === null || fs.history_generation === null) return { ...UNKNOWN_HISTORY_VIEW, deletePending };
+    const deletes = this.deps.store.listThreadDeleteLedgerRows(identity).filter((r) => r.kind === 'delete_history');
+    const states = deletes.map((r) => toDeleteLedgerState(r.state));
+    const deletePending = states.some((s) => s === 'unsent' || s === 'pending');
+    // The newest one decides: a refused delete followed by one that went through is not shown as refused.
+    const deleteRefused = states.length > 0 && states[states.length - 1] === 'refused';
+    if (!fs || fs.history === null || fs.history_generation === null) {
+      return { ...UNKNOWN_HISTORY_VIEW, deletePending, deleteRefused };
+    }
     return {
       known: true,
       enabled: fs.history === HISTORY_ON,
@@ -95,6 +100,7 @@ export class HistorySettings {
       storeFull: fs.store_full === 1,
       historyGeneration: fs.history_generation,
       deletePending,
+      deleteRefused,
       disclosureVersion: HISTORY_DISCLOSURE_VERSION,
     };
   }
@@ -128,7 +134,10 @@ export class HistorySettings {
     return this.view(identity);
   }
 
-  /** "Delete history in my account": recorded in the delete ledger, then sent (see the module comment). */
+  /**
+   * "Delete history in my account": recorded in the delete ledger, then sent (see the module comment). The state
+   * is `refused` when cyboflow cloud refused it: nothing was deleted.
+   */
   async deleteHistory(): Promise<{ opId: string; state: DeleteLedgerState }> {
     const { identity } = this.pin(true);
     const opId = this.opId('hdel');

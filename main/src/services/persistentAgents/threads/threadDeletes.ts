@@ -11,8 +11,9 @@
  * - it is still running on the relay and nothing was heard of it for DELETE_RECHECK_MS (`recheck`): a repeat
  *   answers its current state (the feed may have pruned the row that said it finished).
  * Each answer records the bound (the first sticks), the state, and the epoch the request was sent under. A delete
- * whose target is already gone on the relay, or that the relay refuses as malformed, is settled done; other
- * failures are kept with their reason and retried with backoff.
+ * whose target is already gone on the relay is settled done. One the relay refuses as malformed is settled
+ * `refused`, never done (nothing was deleted, and the UI says so; it is not re-sent on its own, the user issues it
+ * again). Other failures are kept with their reason and retried with backoff.
  *
  * Deletes are admitted without the entitlement and while threads are switched off on the server, so the runner
  * checks the transport's lifecycle availability. Every call is pinned to the identity read when the run started;
@@ -54,7 +55,7 @@ export const DELETES_MAX_PER_RUN = 20;
 /** Fixed reasons a settled or failed ledger row keeps (never a server body). */
 export const DELETE_LEDGER_COPY = {
   alreadyGone: 'Already deleted in your account.',
-  refused: 'Refused by cyboflow cloud.',
+  refused: 'Refused by cyboflow cloud. Nothing was deleted.',
   waiting: 'Waiting to reach cyboflow cloud.',
 } as const;
 
@@ -73,6 +74,8 @@ export function deleteSendReason(row: DeleteLedgerRow, epoch: number | null, now
     return null;
   }
   const state = toDeleteLedgerState(row.state);
+  // Refused as malformed: it would be refused again. The user issues the delete again (a new opId).
+  if (state === 'refused') return null;
   if (state === 'unsent') return 'send';
   if (ledgerBound(row) === null) return null;
   const accepted = row.accepted_at === null ? Number.NaN : Date.parse(row.accepted_at);
@@ -85,7 +88,7 @@ export function deleteSendReason(row: DeleteLedgerRow, epoch: number | null, now
 export type ThreadDeletesStore = Pick<
   PersistentAgentStore,
   | 'getThreadsFeedState' | 'listThreadDeleteLedgerRows' | 'recordThreadDeleteAccepted' | 'recordThreadDeleteFailed'
-  | 'recordThreadDeleteMoot' | 'pruneThreadDeleteLedger'
+  | 'recordThreadDeleteMoot' | 'recordThreadDeleteRefused' | 'pruneThreadDeleteLedger'
 >;
 
 export interface ThreadDeletesDeps {
@@ -251,8 +254,9 @@ export class ThreadDeletes {
       return false;
     }
     if (err.kind === 'invalid') {
+      // Never settled done: a refusal (a bound the relay does not accept included) means nothing was deleted.
       this.deps.logger.warn('[persistent-agents] a delete was refused as malformed', { code: err.code });
-      await store.recordThreadDeleteMoot(identity, row.op_id, DELETE_LEDGER_COPY.refused, epoch);
+      await store.recordThreadDeleteRefused(identity, row.op_id, DELETE_LEDGER_COPY.refused, epoch);
       return false;
     }
     await store.recordThreadDeleteFailed(identity, row.op_id, err.code);

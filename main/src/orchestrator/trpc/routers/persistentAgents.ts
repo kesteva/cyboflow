@@ -521,7 +521,7 @@ export const persistentAgentsRouter = router({
   historyState: protectedProcedure.query((): AgentThreadsHistoryView => {
     const unknown: AgentThreadsHistoryView = {
       known: false, enabled: false, keptBytes: 0, quotaBytes: 0, historyFull: false, storeFull: false,
-      historyGeneration: null, deletePending: false, disclosureVersion: HISTORY_DISCLOSURE_VERSION,
+      historyGeneration: null, deletePending: false, deleteRefused: false, disclosureVersion: HISTORY_DISCLOSURE_VERSION,
     };
     const f = peekPersistentAgentsFacade();
     if (!f) return unknown;

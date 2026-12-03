@@ -6,7 +6,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { FakeThreadsRelay } from '../../connectors/bridge/__tests__/fakeThreadsRelay';
-import { THREADS_ROUTE_NAMES as ROUTE } from '../../threadsContract';
+import { THREADS_ERROR_CODES as CODE, THREADS_ROUTE_NAMES as ROUTE } from '../../threadsContract';
 import { ConnectorError } from '../../connectorErrors';
 import { InvalidAgentInputError } from '../../errors';
 import { HISTORY_DISCLOSURE_VERSION } from '../../../../../../shared/types/persistentAgents';
@@ -187,5 +187,25 @@ describe('Delete history in my account', () => {
     // B's post was written after the delete: it is sent (its stale generation is refreshed), not erased.
     await b.outbox.runNow();
     expect(relay.records(AGENT_A).map((r) => r.body)).toEqual(['waiting on b']);
+  });
+
+  it('a history delete cyboflow cloud refuses is reported as refused, never as finished, and can be issued again', async () => {
+    await a.history.setEnabled({ enabled: true, ...ACK });
+    relay.vendorPost(AGENT_A, { body: 'kept' });
+    await a.feed.runNow();
+    relay.inject({ route: ROUTE.deleteHistory, times: 1 }, { kind: 'error', code: CODE.invalid_request, details: { field: 'historyGeneration' } });
+    const out = await a.history.deleteHistory();
+    expect(out.state).toBe('refused');
+    expect(a.history.current()).toMatchObject({ deletePending: false, deleteRefused: true, historyGeneration: 1 });
+    await a.feed.runNow();
+    expect(bodies(a, AGENT_A)).toEqual(['kept']);
+    expect(relay.records(AGENT_A).map((r) => r.body)).toEqual(['kept']);
+    // Issued again: pending, then done; the refusal no longer shows.
+    expect(await a.history.deleteHistory()).toMatchObject({ state: 'pending' });
+    expect(a.history.current()).toMatchObject({ deletePending: true, deleteRefused: false });
+    relay.completeOperations();
+    await a.feed.runNow();
+    expect(a.history.current()).toMatchObject({ deletePending: false, deleteRefused: false, historyGeneration: 2 });
+    expect(bodies(a, AGENT_A)).toEqual([]);
   });
 });

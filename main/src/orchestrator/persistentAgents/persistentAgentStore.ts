@@ -572,9 +572,14 @@ export class PersistentAgentStore {
     return deleteLedgerWrites.recordDeleteAccepted(this.core, identity, accepted, sentEpoch);
   }
 
-  /** Nothing left to do on the relay (the thread is gone there, or the request was refused as malformed): done. */
+  /** Nothing left to do on the relay (the thread is gone there): done. */
   recordThreadDeleteMoot(identity: ThreadsIdentity, opId: string, reason: string, epoch: number | null = null): Promise<boolean> {
     return deleteLedgerWrites.recordDeleteMoot(this.core, identity, opId, reason, epoch);
+  }
+
+  /** The relay refused the delete as malformed: refused (nothing was deleted; never re-sent on its own). */
+  recordThreadDeleteRefused(identity: ThreadsIdentity, opId: string, reason: string, epoch: number | null = null): Promise<boolean> {
+    return deleteLedgerWrites.recordDeleteRefused(this.core, identity, opId, reason, epoch);
   }
 
   recordThreadDeleteFailed(identity: ThreadsIdentity, opId: string, error: string): Promise<boolean> {

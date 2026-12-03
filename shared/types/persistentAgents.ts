@@ -225,8 +225,11 @@ export type AgentDirectoryState = (typeof AGENT_DIRECTORY_STATES)[number];
 export const THREAD_RANGE_KINDS = ['held', 'gap'] as const;
 export type ThreadRangeKind = (typeof THREAD_RANGE_KINDS)[number];
 
-/** persistent_agent_delete_ledger.state: not yet accepted, accepted (bound known), or finished everywhere. */
-export const DELETE_LEDGER_STATES = ['unsent', 'pending', 'done'] as const;
+/**
+ * persistent_agent_delete_ledger.state: not yet accepted, accepted (bound known), finished everywhere, or refused by
+ * cyboflow cloud as malformed (the delete did NOT happen; it is never re-sent on its own, the user issues it again).
+ */
+export const DELETE_LEDGER_STATES = ['unsent', 'pending', 'done', 'refused'] as const;
 export type DeleteLedgerState = (typeof DELETE_LEDGER_STATES)[number];
 
 /** Narrow an unknown DB/wire value to a code-validated enum. */
@@ -663,7 +666,8 @@ export interface AgentThreadUpdateInput { threadId: string; title?: string; arch
 /**
  * "Delete thread everywhere" (action 'delete') or "Clear" for an agent's home thread (action 'clear'). state is the
  * delete ledger's: unsent = recorded here, not accepted yet (it keeps being sent); pending = accepted, running;
- * done = finished everywhere.
+ * done = finished everywhere; refused = cyboflow cloud refused it, nothing was deleted (the UI says so and offers
+ * to delete again).
  */
 export interface AgentThreadDeleteOutcome { opId: string; action: 'clear' | 'delete'; state: DeleteLedgerState }
 /**
@@ -688,6 +692,11 @@ export interface AgentThreadsHistoryView {
   historyGeneration: number | null;
   /** A "Delete history in my account" issued here has not finished yet. */
   deletePending: boolean;
+  /**
+   * The last "Delete history in my account" issued here was refused by cyboflow cloud: nothing was deleted. The UI
+   * says the delete did not happen and offers it again (a new delete).
+   */
+  deleteRefused: boolean;
   /** HISTORY_DISCLOSURE_VERSION, for the enable dialog to acknowledge. */
   disclosureVersion: number;
 }
