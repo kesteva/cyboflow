@@ -8,9 +8,12 @@
  * - Bounds and markers compare in WRITE order (compareWriteOrder: epoch first, then seq) and never lower.
  * - Pending posts (band 2) and pre-cut-over rows (band 0) are never deleted by a clear, a delete or a
  *   snapshot: only sequenced records (band 1) are.
- * - A record is matched on its client_op_id (this machine's own post, promoted in place under the same row
+ * - A user record is matched on its client_op_id (this machine's own post, promoted in place under the same row
  *   id), then on its record id, then a cut-over import on the pre-cut-over row it came from, or on the post
- *   that re-posted that envelope under its old id (clientOpId = the envelope id).
+ *   that re-posted that envelope under its old id (clientOpId = the envelope id). Only a user record's clientOpId
+ *   names that one record: the records cyboflow cloud writes for one act carry the act's id on every one of them
+ *   (a create's join record per member, a join digest after its join record, the parts of a Continue's digest),
+ *   so every other record is matched on its record id alone and stored without the id.
  * - A delivery moves forward only (THREAD_DELIVERY_STATE_RANK), except on_bridge → queued, the one backward
  *   move the relay itself makes (a replace or a restore re-queues it), mirrored as reported.
  * - Inbound text is untrusted: bodies and links are sanitised and stored as inert text.
@@ -578,9 +581,11 @@ export function applyRecordInTxn(
   core: StoreCore, identity: ThreadsIdentity, thread: ThreadRow, rec: ThreadRecordView, now: string,
 ): RecordApplyResult {
   if (!wellFormed(rec, thread.id)) return { kind: 'skipped', id: null, removedIds: [] };
-  const byOp = rec.clientOpId === null ? undefined : core.stmt(
+  // A post (or an import of one) is the only record its clientOpId names alone (see the module comment).
+  const opId = rec.sender.kind === 'user' ? rec.clientOpId : null;
+  const byOp = opId === null ? undefined : core.stmt(
     'SELECT * FROM persistent_agent_thread_messages WHERE thread_id = ? AND client_op_id = ?',
-  ).get(thread.id, rec.clientOpId) as ThreadMessageRow | undefined;
+  ).get(thread.id, opId) as ThreadMessageRow | undefined;
   const byRec = core.stmt('SELECT * FROM persistent_agent_thread_messages WHERE record_id = ?')
     .get(rec.recordId) as ThreadMessageRow | undefined;
   if (byRec && byRec.thread_id !== thread.id) return { kind: 'skipped', id: null, removedIds: [] };
@@ -646,7 +651,7 @@ export function applyRecordInTxn(
               frozen_after_epoch = NULL, frozen_after_seq = NULL, updated_at = ?
         WHERE id = ?`,
     ).run(
-      rec.seq, rec.recordId, rec.clientOpId, rec.epoch, rec.seq, c.record_kind, c.sender_kind, c.sender_agent_id,
+      rec.seq, rec.recordId, opId, rec.epoch, rec.seq, c.record_kind, c.sender_kind, c.sender_agent_id,
       c.addressed_all, c.addressed_json, c.body, c.links_json, c.system_json, c.delivery_json, c.moved_json,
       c.imported_from, c.quota_fallback, c.at, c.expires_at, c.not_in_account, now, target.id,
     );
@@ -661,7 +666,7 @@ export function applyRecordInTxn(
         moved_json, imported_from, quota_fallback, at, expires_at, not_in_account, created_at, updated_at)
      VALUES (?, ?, ?, ?, ${THREAD_BAND_SEQUENCED}, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
-    id, thread.id, identity.accountId, identity.origin, rec.seq, rec.recordId, rec.clientOpId, rec.epoch, rec.seq,
+    id, thread.id, identity.accountId, identity.origin, rec.seq, rec.recordId, opId, rec.epoch, rec.seq,
     c.record_kind, c.sender_kind, c.sender_agent_id, c.addressed_all, c.addressed_json, c.body, c.links_json,
     c.system_json, c.delivery_json, c.moved_json, c.imported_from, c.quota_fallback, c.at, c.expires_at,
     c.not_in_account, now, now,

@@ -2,7 +2,8 @@
  * Applying a thread sync page (new records forward, plus delivery changes) and a history page (older records
  * backward), each in ONE transaction.
  *
- * Records are matched on client_op_id, then record id (a pending post is promoted in place), deliveries are
+ * A user record is matched on client_op_id, then record id (a pending post is promoted in place); any other
+ * record on its record id alone (threadApply.ts says why). Deliveries are
  * keyed by record id, and the page's held runs and closed gaps are recorded in the thread's ranges under the
  * account epoch. A result is checked against the account, origin and epoch it was requested under, and a sync
  * page also against the positions it resumed from: anything else writes nothing and reports `fenced`.

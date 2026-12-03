@@ -198,6 +198,37 @@ describe('applyThreadSyncPage', () => {
       .toEqual({ applied: false, reason: 'unknown_thread' });
   });
 
+  it("records written for one act share the act's clientOpId: each is stored; only a user record is matched on it", async () => {
+    // A create's join record per member, then a post by this machine: the joins carry the create's id, and a pending
+    // post that happens to have been given the same id is still promoted by the user record alone.
+    insertPending('p1', G1, 1);
+    const joined = (seq: number, agentId: string): ReturnType<typeof recordView> => recordView(G1, seq, {
+      clientOpId: 'op-p1', kind: 'system', sender: { kind: 'system', agentId: null }, body: '',
+      system: { code: 'member_joined', agentId, shareLast: 0 },
+    });
+    const page = syncPage({
+      records: [
+        joined(1, AGENT_A),
+        joined(2, AGENT_B),
+        recordView(G1, 3, { clientOpId: 'op-p1', sender: { kind: 'user', agentId: null }, body: 'draft' }),
+      ],
+      recordsThroughSeq: 3, head: { epoch: 1, seq: 3 },
+    });
+    expect(await store.applyThreadSyncPage(IDENTITY, G1, page, { epoch: 1, afterSeq: 0, deliveriesSince: 0 }))
+      .toMatchObject({ applied: true });
+    expect(raw.prepare('SELECT id, seq, record_kind, client_op_id FROM persistent_agent_thread_messages ORDER BY seq').all()).toEqual([
+      { id: expect.any(String), seq: 1, record_kind: 'system', client_op_id: null },
+      { id: expect.any(String), seq: 2, record_kind: 'system', client_op_id: null },
+      { id: 'p1', seq: 3, record_kind: 'message', client_op_id: 'op-p1' },
+    ]);
+    expect(row('p1')).toMatchObject({ band: 1, record_id: recId(3), post_state: 'posted' });
+    // Re-applied (a history page over the same records), nothing is added.
+    await store.applyThreadHistoryPage(IDENTITY, G1, {
+      threadId: G1, epoch: 1, records: page.records, gaps: [], more: false, nextBeforeSeq: null,
+    }, { epoch: 1 });
+    expect(raw.prepare('SELECT COUNT(*) AS n FROM persistent_agent_thread_messages').get()).toEqual({ n: 3 });
+  });
+
   it('a record a restore left behind is stored marked', async () => {
     await store.applyThreadsFeedPage(IDENTITY, {
       cursor: '1:2', more: false, rows: [{ type: 'thread', changeSeq: 2, thread: summary(G1, { epochStarts: [{ epoch: 2, firstSeq: 3 }] }) }],
