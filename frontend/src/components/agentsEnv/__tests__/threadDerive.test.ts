@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import {
   THREAD_BAND_LEGACY,
   THREAD_BAND_PENDING,
+  THREAD_BAND_SEQUENCED,
   THREAD_DELIVERY_STATES,
   THREAD_SKIP_REASONS,
 } from '../../../../../shared/types/persistentAgents';
@@ -185,9 +186,12 @@ describe('isNotShared and the held marker', () => {
 });
 
 describe('deriveMessageMarkers', () => {
-  it('has none for a pre-cut-over row or a pending post', () => {
+  it('has none for a pre-cut-over row or a pending post, where a sequenced record has one', () => {
     expect(deriveMessageMarkers(makeMessage(), NOW)).toEqual([]);
     expect(deriveMessageMarkers(makeMessage({ band: THREAD_BAND_PENDING, recordId: 'rec_1' }), NOW)).toEqual([]);
+    // The same message once it is a sequenced record of the account does get a marker.
+    expect(deriveMessageMarkers(makeMessage({ band: THREAD_BAND_SEQUENCED, recordId: 'rec_1', expiresAt: null }), NOW).map((m) => m.id))
+      .toEqual(['kept']);
   });
 
   it('a record with no expiry is kept; one with an expiry counts down; an expired one says so', () => {
@@ -261,10 +265,10 @@ describe('sortThreadsByRecency / unreadBadgeText', () => {
     expect(sortThreadsByRecency(list).map((x) => x.id)).toEqual(['late', 'early']);
   });
 
-  it('leaves archived and deleted threads out and does not change its input', () => {
+  it('leaves archived threads out, keeps a deleted one main still lists, and does not change its input', () => {
     const list = [t('a'), t('b', { archived: true }), t('c', { deletedAt: '2026-12-01T00:00:00.000Z' })];
     const copy = [...list];
-    expect(sortThreadsByRecency(list).map((x) => x.id)).toEqual(['a']);
+    expect(sortThreadsByRecency(list).map((x) => x.id)).toEqual(['a', 'c']);
     expect(list).toEqual(copy);
   });
 

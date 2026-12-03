@@ -311,12 +311,14 @@ function recencyOf(thread: Pick<ThreadSummaryT, 'lastRecordAt'>): number {
 }
 
 /**
- * The threads the rail lists: newest record first, the id as the tie-break, with archived and deleted threads left
- * out. Pure; the input is not changed.
+ * The threads the rail lists: newest record first, the id as the tie-break, with archived threads left out. A thread
+ * deleted everywhere stays while main lists it (it holds an unsent post). Pure; the input is not changed.
  */
 export function sortThreadsByRecency(threads: readonly ThreadSummaryT[]): ThreadSummaryT[] {
   return threads
-    .filter((t) => !t.archived && t.deletedAt === null)
+    // A thread deleted everywhere is listed by main only while it still holds what only this computer has (an
+    // unsent post with its reason): it stays reachable until the user dismisses it.
+    .filter((t) => !t.archived)
     .sort((a, b) => {
       const ra = recencyOf(a);
       const rb = recencyOf(b);

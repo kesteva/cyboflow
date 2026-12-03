@@ -121,15 +121,26 @@ describe('PersistentAgentsRailSection', () => {
     expect(ids).toEqual(['rail-thread-row-th_g', 'rail-thread-row-a1', 'rail-thread-row-a3', 'rail-thread-row-a2']);
   });
 
-  it('archived and deleted threads are not listed', () => {
+  it('archived threads are not listed', () => {
     seed(
       [makeAgent({ id: 'a1' }), makeAgent({ id: 'a2', displayName: 'Two' })],
-      [home('a1'), home('a2', { archived: true }, 'Two'), group('th_g', 2, { deletedAt: '2026-12-01T10:00:00.000Z' })],
+      [home('a1'), home('a2', { archived: true }, 'Two')],
     );
     render(<PersistentAgentsRailSection />);
     expect(screen.getByTestId('rail-thread-row-a1')).toBeInTheDocument();
-    expect(screen.queryByTestId('rail-thread-row-a2')).toBeNull();
-    expect(screen.queryByTestId('rail-thread-row-th_g')).toBeNull();
+    expect(screen.getAllByTestId(/^rail-thread-row-/)).toHaveLength(1);
+  });
+
+  it('a thread deleted elsewhere that still holds a failed post stays reachable: listed, marked, and it opens', () => {
+    // Main lists a thread deleted everywhere only while it holds what only this computer has (an unsent post).
+    seed([makeAgent({ id: 'a1' })], [home('a1'), group('th_g', 2, { deletedAt: '2026-12-01T10:00:00.000Z' })]);
+    render(<PersistentAgentsRailSection />);
+    const row = screen.getByTestId('rail-thread-row-th_g');
+    expect(row).toHaveTextContent('Launch plan');
+    expect(row).toHaveTextContent('Deleted everywhere');
+    expect(screen.getByTestId('rail-thread-row-a1')).not.toHaveTextContent('Deleted everywhere');
+    fireEvent.click(row);
+    expect(useNavigationStore.getState().agentsEnvThreadId).toBe('th_g');
   });
 
   it('a group thread shows stacked avatars (three, then +N) and its title', () => {

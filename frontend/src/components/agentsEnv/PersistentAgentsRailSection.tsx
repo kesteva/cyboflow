@@ -82,6 +82,7 @@ export function PersistentAgentsRailSection(): React.JSX.Element | null {
                     )}
                     {t.otherAccount && <Chip>Other account</Chip>}
                     {t.notInAccount && <Chip>Not in your account</Chip>}
+                    {t.deletedAt !== null && <Chip>Deleted everywhere</Chip>}
                     {unread !== null && (
                       <span
                         data-testid={`rail-thread-unread-${t.id}`}
