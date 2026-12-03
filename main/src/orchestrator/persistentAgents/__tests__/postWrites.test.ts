@@ -137,6 +137,7 @@ describe('claimThreadPost / settleThreadPost', () => {
     const tried = await store.enqueueThreadPost(IDENTITY, G1, { body: 'tried' });
     await store.claimThreadPost(IDENTITY, { epoch: 1, now: now(), leaseMs: LEASE });
     const untried = await store.enqueueThreadPost(IDENTITY, G2, { body: 'untried' });
+    await store.applyThreadsSnapshot(IDENTITY, snapshot(2, 1, { threads: [summary(G1), summary(G2)] }), { cursor: cursor(1, 1) });
     const c = await store.claimThreadPost(IDENTITY, { epoch: 2, now: new Date(now().getTime() + LEASE + 1), leaseMs: LEASE });
     expect(c?.row.id).toBe(untried.messageId);
     expect(c?.row.attempted_epoch).toBe(2);
@@ -147,6 +148,30 @@ describe('claimThreadPost / settleThreadPost', () => {
     const again = await store.claimThreadPost(IDENTITY, { epoch: 2, now: new Date(now().getTime() + 10 * LEASE), leaseMs: LEASE });
     expect(again?.row.id).toBe(untried.messageId);
     expect(row(tried.messageId).post_state).toBe('outcome_unknown');
+  });
+
+  it('a claim under an epoch that is not the stored one (or before any snapshot) claims and writes nothing', async () => {
+    const tried = await store.enqueueThreadPost(IDENTITY, G1, { body: 'tried' });
+    expect(await store.claimThreadPost(IDENTITY, { epoch: 1, now: now(), leaseMs: LEASE })).toMatchObject({ row: { attempted_epoch: 1 } });
+    await store.applyThreadsSnapshot(IDENTITY, snapshot(2, 1, { threads: [summary(G1), summary(G2)] }), { cursor: cursor(1, 1) });
+    const before = row(tried.messageId);
+    // A service still holding epoch 1 after the lease ran out: the attempted post is not re-claimed or re-sent.
+    const later = new Date(now().getTime() + LEASE + 1);
+    expect(await store.claimThreadPost(IDENTITY, { epoch: 1, now: later, leaseMs: LEASE })).toBeNull();
+    expect(row(tried.messageId)).toEqual(before);
+    // A future epoch is fenced the same way.
+    expect(await store.claimThreadPost(IDENTITY, { epoch: 3, now: later, leaseMs: LEASE })).toBeNull();
+    expect(row(tried.messageId)).toEqual(before);
+    // Under the stored epoch it becomes outcome_unknown and is never claimed.
+    expect(await store.claimThreadPost(IDENTITY, { epoch: 2, now: later, leaseMs: LEASE })).toBeNull();
+    expect(row(tried.messageId)).toMatchObject({ post_state: 'outcome_unknown', post_attempts: 1, attempted_epoch: 1 });
+    // An account with no snapshot yet claims nothing, whatever epoch it names.
+    const other = makeThreadsStore();
+    try {
+      expect(await other.store.claimThreadPost(IDENTITY, { epoch: 1, now: now(), leaseMs: LEASE })).toBeNull();
+    } finally {
+      other.raw.close();
+    }
   });
 
   it('a pending post in a deleted thread fails with that reason and keeps its text', async () => {

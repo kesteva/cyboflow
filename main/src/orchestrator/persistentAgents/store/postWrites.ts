@@ -167,14 +167,19 @@ export async function enqueuePost(
 }
 
 /**
- * Claim the next post to send under `identity` at account epoch `epoch`, as a lease of `leaseMs`. First, in
- * the same transaction: attempted posts from another epoch become outcome_unknown, and pending posts in a
- * deleted thread fail with that reason (both frozen where they were).
+ * Claim the next post to send under `identity` at account epoch `epoch`, as a lease of `leaseMs`. Fenced on
+ * the stored account epoch: with no feed state for the account yet, or when `epoch` is not the stored one (a
+ * caller holding an epoch from before a snapshot), nothing is written and nothing is claimed, so an attempted
+ * post can never be re-sent across an epoch change on a stale epoch. Otherwise, first, in the same
+ * transaction: attempted posts from another epoch become outcome_unknown, and pending posts in a deleted
+ * thread fail with that reason (both frozen where they were).
  */
 export function claimPost(
   core: StoreCore, identity: ThreadsIdentity, opts: { epoch: number; now: Date; leaseMs: number },
 ): Promise<ClaimedPost | null> {
   return core.write<ClaimedPost | null>(THREADS_QUEUE, () => {
+    const fs = getFeedStateRow(core, identity);
+    if (!fs || fs.epoch !== opts.epoch) return { result: null, emits: [] };
     const now = core.iso();
     const nowIso = opts.now.toISOString();
     const touches = new ThreadTouches();

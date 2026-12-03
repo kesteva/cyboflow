@@ -480,7 +480,10 @@ export class PersistentAgentStore {
     return postWrites.enqueuePost(this.core, identity, threadId, input);
   }
 
-  /** The next post to send under this account at this epoch, leased for leaseMs (stops stale ones first). */
+  /**
+   * The next post to send under this account at this epoch, leased for leaseMs (stops stale ones first).
+   * Nothing is claimed or written when the epoch is not the account's stored one.
+   */
   claimThreadPost(
     identity: ThreadsIdentity, opts: { epoch: number; now: Date; leaseMs: number },
   ): Promise<postWrites.ClaimedPost | null> {
