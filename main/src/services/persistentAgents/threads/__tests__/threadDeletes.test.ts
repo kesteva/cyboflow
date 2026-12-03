@@ -59,7 +59,8 @@ describe('ThreadDeletes', () => {
     await m.store.recordThreadDeleteIssued(m.identity, { opId: 'clr-1', kind: 'clear_thread', threadId: AGENT_A });
     const from = relay.requests.length;
     expect(await m.deletes.runNow()).toEqual({ outcome: 'done', sent: 1, replayed: 0, failed: 0 });
-    expect(ledger('clr-1')).toMatchObject({ state: 'pending', through_epoch: 1, through_seq: 2, sent_epoch: 1 });
+    // The bound is the head: the agent's join record, then the two messages.
+    expect(ledger('clr-1')).toMatchObject({ state: 'pending', through_epoch: 1, through_seq: 3, sent_epoch: 1 });
     expect(relay.records(AGENT_A)).toEqual([]);
     // Nothing more to send until something changes.
     expect(await m.deletes.runNow()).toEqual({ outcome: 'done', sent: 0, replayed: 0, failed: 0 });
@@ -118,7 +119,7 @@ describe('ThreadDeletes', () => {
     relay.vendorPost(AGENT_A, { body: 'after' });
     clock.advance(5_000);
     await m.deletes.runNow();
-    expect(ledger('clr-l')).toMatchObject({ state: 'pending', through_seq: 1 });
+    expect(ledger('clr-l')).toMatchObject({ state: 'pending', through_seq: 2 });
     expect(relay.records(AGENT_A).map((r) => r.body)).toEqual(['after']);
   });
 

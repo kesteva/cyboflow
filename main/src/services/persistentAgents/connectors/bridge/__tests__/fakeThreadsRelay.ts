@@ -265,7 +265,7 @@ interface AgentState {
 
 interface MemberState {
   agentId: string;
-  /** The position of the member_joined record that made it a member (seq 0: a home thread's own agent). */
+  /** The position of the member_joined record that made it a member. */
   joinedEpoch: number;
   joinedSeq: number;
   leftSeq: number | null;
@@ -1368,10 +1368,10 @@ export class FakeThreadsRelay {
     };
     this.s.agents.set(a.agentId, a);
     this.fences.agentGenerations.set(a.agentId, a.generation);
-    // The service also writes the agent's member_joined record in its home thread here; this double starts a home
-    // thread empty with its agent a member at seq 0 (the home-thread tests count seqs from 1). Group threads are
-    // faithful: their members join by records (createThread).
-    const home = this.newThread(a.agentId, true, null, [a.agentId], TURN_LIMIT_DEFAULT);
+    // As the service does, the home thread starts with its agent's member_joined record (seq 1, sharing nothing,
+    // carrying the registration's clientOpId): the first message of a home thread is at seq 2.
+    const home = this.newThread(a.agentId, true, null, [], TURN_LIMIT_DEFAULT);
+    this.joinMember(home, a.agentId, 0, body.clientOpId);
     this.rememberOp(body.clientOpId, ROUTE.registerAgent, null, null);
     return { agent: this.agentView(a), homeThread: this.summaryOf(home), duplicate: false };
   }

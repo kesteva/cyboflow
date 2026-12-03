@@ -294,6 +294,15 @@ export function systemNoteText(message: ThreadMessage, nameOf: (agentId: string)
   }
 }
 
+/**
+ * The record every agent's own thread starts with: its agent joining it. The thread view leaves it out, as there is
+ * nobody else in a 1:1 thread to tell (an empty thread then reads "No messages yet"); in a group thread every join
+ * is shown.
+ */
+export function isHomeThreadOwnJoin(message: ThreadMessage, thread: Pick<ThreadSummaryT, 'id' | 'kind'>): boolean {
+  return thread.kind === 'home' && message.system?.code === 'member_joined' && message.system.agentId === thread.id;
+}
+
 /** Time of a thread's newest record as milliseconds; a thread with none (or an unreadable time) sorts as oldest. */
 function recencyOf(thread: Pick<ThreadSummaryT, 'lastRecordAt'>): number {
   if (thread.lastRecordAt === null) return Number.NEGATIVE_INFINITY;

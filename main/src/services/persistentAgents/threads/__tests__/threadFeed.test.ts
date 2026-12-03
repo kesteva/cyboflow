@@ -67,15 +67,16 @@ describe('ThreadFeed: bootstrap and feed', () => {
     const fs = m2.store.getThreadsFeedState(m2.identity);
     expect(fs?.epoch).toBe(relay.epoch);
     expect(fs?.cursor).toBe(encodeFeedCursor({ epoch: relay.epoch, changeSeq: relay.changeSeq }));
-    // Summaries only: a thread never opened here costs nothing but its summary.
-    expect(m2.store.getThreadRow(AGENT_A)?.head_seq).toBe(2);
+    // Summaries only: a thread never opened here costs nothing but its summary (the agent's join record, then
+    // the two messages).
+    expect(m2.store.getThreadRow(AGENT_A)?.head_seq).toBe(3);
     expect(localRows(m2, AGENT_A)).toEqual([]);
 
     await m2.feed.noteThreadOpen(AGENT_A);
     await m2.feed.runNow();
     expect(bodies(m2, AGENT_A)).toEqual(['hello', 'hi back']);
     const rows = localRows(m2, AGENT_A);
-    expect(rows.map((x) => [x.epoch, x.seq])).toEqual([[1, 1], [1, 2]]);
+    expect(rows.map((x) => [x.epoch, x.seq])).toEqual([[1, 2], [1, 3]]);
     // The user record's delivery came through thread sync.
     expect(m2.store.listThreadDeliveryRows([rows[0].record_id ?? '']).map((d) => d.agent_id)).toEqual([AGENT_A]);
     expect(threadNeedsSync(m2.store.getThreadRow(AGENT_A)!)).toBe(false);
@@ -180,7 +181,7 @@ describe('ThreadFeed: bootstrap and feed', () => {
     m2.feed.start();
     await m2.feed.runNow();
     expect(bodies(m2, AGENT_A)).toEqual(['after the clear']);
-    expect(m2.store.getThreadRow(AGENT_A)?.cleared_through_seq).toBe(3);
+    expect(m2.store.getThreadRow(AGENT_A)?.cleared_through_seq).toBe(4);
     expect(m2.store.getThreadRow(GROUP)?.deleted_at).not.toBeNull();
     expect(localRows(m2, GROUP)).toEqual([]);
   });
@@ -205,9 +206,9 @@ describe('ThreadFeed: bootstrap and feed', () => {
     expect(m2.store.getThreadsFeedState(m2.identity)?.epoch).toBe(relay.epoch);
     const rows = localRows(m2, AGENT_A);
     expect(rows.map((x) => [x.body, x.epoch, x.seq, x.not_in_account])).toEqual([
-      ['kept', 1, 1, 0],
-      ['after the restore point', 1, 2, 1],
-      ['new epoch', 2, 2, 0],
+      ['kept', 1, 2, 0],
+      ['after the restore point', 1, 3, 1],
+      ['new epoch', 2, 3, 0],
     ]);
   });
 });
@@ -309,13 +310,16 @@ describe('ThreadFeed: identity, epoch and pauses', () => {
     from = relay.requests.length;
     expect((await m2.feed.runNow()).outcome).toBe('synced');
     expect(routesSince(relay, m2.device.deviceId, from)).toEqual([ROUTE.getState, ROUTE.getEvents]);
-    expect(m2.store.getThreadRow(AGENT_A)?.head_seq).toBe(1);
+    expect(m2.store.getThreadRow(AGENT_A)?.head_seq).toBe(2);
   });
 
   it('a sync answer that arrives after the epoch changed writes nothing', async () => {
     m2.feed.start();
     await m2.feed.runNow();
     await m2.feed.noteThreadOpen(AGENT_A);
+    // The agent's join record is synced first; only the later sync is held.
+    await m2.feed.runNow();
+    const syncedJoin = m2.store.getThreadRow(AGENT_A)?.synced_seq;
     relay.vendorPost(AGENT_A, { body: 'x' });
     let release: () => void = () => undefined;
     let held = 0;
@@ -346,7 +350,7 @@ describe('ThreadFeed: identity, epoch and pauses', () => {
     release();
     await run;
     expect(localRows(m2, AGENT_A)).toEqual([]);
-    expect(m2.store.getThreadRow(AGENT_A)?.synced_seq).toBe(0);
+    expect(m2.store.getThreadRow(AGENT_A)?.synced_seq).toBeLessThanOrEqual(syncedJoin ?? 0);
   });
 
   it('an unexpected failure is reported once and backs off', async () => {
@@ -458,7 +462,7 @@ describe('ThreadFeed: conditional commit of feed pages and snapshots', () => {
     // No second snapshot: the next iteration read the feed from the cursor the direct apply stored.
     expect(h.asked).toEqual([null, c1]);
     expect(m2.store.getThreadsFeedState(m2.identity)?.cursor).toBe(encodeFeedCursor({ epoch: relay.epoch, changeSeq: relay.changeSeq }));
-    expect(m2.store.listThreadRows(m2.identity).filter((t) => t.id === AGENT_A).map((t) => t.head_seq)).toEqual([2]);
+    expect(m2.store.listThreadRows(m2.identity).filter((t) => t.id === AGENT_A).map((t) => t.head_seq)).toEqual([3]);
   });
 });
 

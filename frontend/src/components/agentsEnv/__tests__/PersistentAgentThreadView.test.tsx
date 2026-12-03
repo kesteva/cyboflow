@@ -188,6 +188,59 @@ describe('PersistentAgentThreadView', () => {
     );
   });
 
+  describe("an agent's own join record", () => {
+    const joined = (i: number, agentId: string, threadId = 'a1') =>
+      mk(i, {
+        id: `join-${agentId}`,
+        threadId,
+        direction: 'in',
+        author: 'relay',
+        kind: 'system',
+        body: '',
+        sender: { kind: 'system', agentId: null, handle: null, displayName: null },
+        systemCode: 'member_joined',
+        system: { code: 'member_joined', agentId, shareLast: 0 },
+      });
+
+    it('is left out of the agent\'s own thread: with nothing else the thread reads as empty, with messages only they show', async () => {
+      getThreadQuery.mockResolvedValue(page([joined(1, 'a1')]));
+      const { unmount } = await mount();
+      expect(await screen.findByTestId('thread-empty')).toHaveTextContent('No messages yet.');
+      expect(screen.queryByText(/joined the thread/)).toBeNull();
+      expect(screen.queryByTestId('message-join-a1')).toBeNull();
+      unmount();
+      teardown?.();
+      teardown = null;
+
+      usePersistentAgentsStore.setState({ threads: {}, threadList: [], threadListStatus: 'idle', agents: [], agentsStatus: 'idle' });
+      getThreadQuery.mockResolvedValue(page([joined(1, 'a1'), mk(2)]));
+      await mount();
+      expect(await screen.findByText('body 2')).toBeInTheDocument();
+      expect(screen.queryByTestId('thread-empty')).toBeNull();
+      expect(screen.queryByText(/joined the thread/)).toBeNull();
+      expect(screen.getByTestId('persistent-agent-thread').querySelectorAll('[data-message-id]')).toHaveLength(1);
+    });
+
+    it('in a group thread every member\'s join line is shown', async () => {
+      listThreads(
+        makeThread({
+          id: 'th_g',
+          kind: 'group',
+          title: 'Launch plan',
+          homeAgentId: null,
+          members: [makeMember(), makeMember({ agentId: 'a2', handle: 'muse', displayName: 'Muse', vendor: 'meta-muse' })],
+        }),
+      );
+      getThreadQuery.mockResolvedValue(
+        page([joined(1, 'a1', 'th_g'), joined(2, 'a2', 'th_g'), mk(3, { threadId: 'th_g' })], { threadId: 'th_g', agentId: 'th_g' }),
+      );
+      await mount('th_g');
+      expect(await screen.findByTestId('message-join-a1')).toHaveTextContent('My dot joined the thread');
+      expect(screen.getByTestId('message-join-a2')).toHaveTextContent('Muse joined the thread');
+      expect(screen.getByText('body 3')).toBeInTheDocument();
+    });
+  });
+
   it('shows an alert with Retry when the first load fails', async () => {
     getThreadQuery.mockRejectedValue(new Error('boom'));
     await mount();

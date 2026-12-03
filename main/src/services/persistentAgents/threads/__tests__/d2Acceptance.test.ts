@@ -219,7 +219,7 @@ describe('D2 acceptance, two machines', () => {
     relay.vendorPost(AGENT_A, { body: 'm3' });
     relay.vendorPost(AGENT_A, { body: 'm4' });
     await sync(a, b);
-    // A clears the home thread (bound: epoch 1, seq 4); B follows.
+    // A clears the home thread (bound: epoch 1, seq 5: the agent's join record, then m1 to m4); B follows.
     const clear = await a.management.remove({ threadId: AGENT_A });
     relay.vendorPost(AGENT_A, { body: 'm5 after the clear' });
     await sync(a, b);
@@ -242,10 +242,10 @@ describe('D2 acceptance, two machines', () => {
       post_state: 'outcome_unknown', last_error: OUTCOME_UNKNOWN_POST_ERROR,
     });
     expect(a.store.listThreadDeleteLedgerRows(a.identity).find((r) => r.op_id === clear.opId)).toMatchObject({
-      through_epoch: 1, through_seq: 4, sent_epoch: 2,
+      through_epoch: 1, through_seq: 5, sent_epoch: 2,
     });
-    // The replay erased the restored m1 and m2 and nothing written after the clear, though n1 reuses seq 3.
-    expect(relay.records(AGENT_A).map((r) => [r.body, r.epoch, r.seq])).toEqual([['n1 after the restore', 2, 3]]);
+    // The replay erased the restored join record, m1 and m2, and nothing written after the clear, though n1 reuses seq 4.
+    expect(relay.records(AGENT_A).map((r) => [r.body, r.epoch, r.seq])).toEqual([['n1 after the restore', 2, 4]]);
     expect(onRelay(threadId)).toEqual([]);
     // The group's member join record (written at the create, before the checkpoint) survived the restore.
     expect(relay.records(threadId).map((r) => r.system?.code)).toEqual(['member_joined']);

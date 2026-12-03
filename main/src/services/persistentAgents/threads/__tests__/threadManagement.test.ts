@@ -198,10 +198,10 @@ describe('Delete thread everywhere', () => {
     }
     const out = await a.management.remove({ threadId: AGENT_A });
     expect(out).toMatchObject({ kind: 'clear_thread', state: 'pending' });
-    expect(ledger(a)[0]).toMatchObject({ kind: 'clear_thread', through_epoch: 1, through_seq: 2 });
+    expect(ledger(a)[0]).toMatchObject({ kind: 'clear_thread', through_epoch: 1, through_seq: 3 });
     // Cleared here at once; the thread stays.
     expect(bodies(a, AGENT_A)).toEqual([]);
-    expect(a.store.getThreadRow(AGENT_A)).toMatchObject({ deleted_at: null, cleared_through_seq: 2 });
+    expect(a.store.getThreadRow(AGENT_A)).toMatchObject({ deleted_at: null, cleared_through_seq: 3 });
     relay.vendorPost(AGENT_A, { body: 'new' });
     relay.completeOperations();
     for (const m of [a, b]) await m.feed.runNow();

@@ -56,7 +56,8 @@ const seqs = (m: Machine): number[] => localRows(m, AGENT_A).map((r) => r.seq ??
 
 describe('HistoryPager', () => {
   it('opening a long thread fetches the newest page only; older pages come on demand', async () => {
-    vendorPosts(120);
+    // The agent's join record (seq 1) and 119 messages (seqs 2 to 120).
+    vendorPosts(119);
     const from = relay.requests.length;
     await openOnTwo();
     // Opening kicks a run (newest page, then sync above it); the explicit run after it reads the feed again.
@@ -75,7 +76,7 @@ describe('HistoryPager', () => {
     expect(first).toMatchObject({ outcome: 'loaded', added: 50, view: { hasMore: true } });
     const second = await m2.pager.loadOlder(AGENT_A);
     expect(second).toMatchObject({ outcome: 'loaded', added: 20, view: { hasMore: false, earlierNotKept: false } });
-    expect(seqs(m2)).toEqual(Array.from({ length: 122 }, (_, i) => i + 1));
+    expect(seqs(m2)).toEqual(Array.from({ length: 121 }, (_, i) => i + 2));
     expect(m2.pager.view(AGENT_A).ranges).toEqual([{ fromSeq: 1, toSeq: 122, kind: 'held', reason: null }]);
     const from2 = relay.requests.length;
     expect((await m2.pager.loadOlder(AGENT_A)).outcome).toBe('complete');
@@ -83,7 +84,8 @@ describe('HistoryPager', () => {
   });
 
   it('reports closed gaps with their reasons: expired and unreadable (not kept), deleted (a clear)', async () => {
-    vendorPosts(3, 'old');
+    // The agent's join record and two old messages (seqs 1 to 3) expire.
+    vendorPosts(2, 'old');
     clock.advance(THREAD_RECORD_TTL_MS + 1);
     relay.sweep();
     vendorPosts(3, 'fresh');
@@ -131,7 +133,8 @@ describe('HistoryPager', () => {
   });
 
   it('asks below the held block that reaches the newest record, whatever else is held', async () => {
-    vendorPosts(150);
+    // The agent's join record (seq 1) and 149 messages.
+    vendorPosts(149);
     await openOnTwo();
     // A stray older page this machine holds, not joined to the newest block.
     const epoch = relay.epoch;
@@ -157,7 +160,7 @@ describe('HistoryPager', () => {
     expect(asked[1]).toEqual({ beforeSeq: 51, limit: 50 });
     expect((await m2.pager.loadOlder(AGENT_A)).outcome).toBe('complete');
     expect(asked).toHaveLength(2);
-    expect(seqs(m2)).toEqual(Array.from({ length: 150 }, (_, i) => i + 1));
+    expect(seqs(m2)).toEqual(Array.from({ length: 149 }, (_, i) => i + 2));
   });
 
   it('paused with no request while signed out or killed; nothing applied after another account signed in', async () => {
@@ -245,7 +248,7 @@ describe('ThreadFeed with the pager: the newest page first', () => {
   }
 
   it('when the newest page fails, the thread is left for the next run instead of synced from its first record', async () => {
-    vendorPosts(120);
+    vendorPosts(119);
     m2.feed.start();
     await m2.feed.runNow();
     const asked = recordSyncs();
@@ -267,7 +270,7 @@ describe('ThreadFeed with the pager: the newest page first', () => {
   });
 
   it('a newest page fenced by an epoch change is not followed by a sync from the first record', async () => {
-    vendorPosts(120);
+    vendorPosts(119);
     m2.feed.start();
     await m2.feed.runNow();
     expect(await m2.store.markThreadOpened(AGENT_A)).toBe(true);

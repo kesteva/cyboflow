@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ArrowDown, Info, Loader2 } from 'lucide-react';
 import { Button } from '../ui/Button';
 import { EmptyStrip, GhostButton } from '../landing/QueuePrimitives';
@@ -14,7 +14,7 @@ import { ThreadPausedStrip } from './ThreadPausedStrip';
 import { EARLIER_NOT_KEPT_NOTE, failureCopyAndUnlock, gapRowText } from './agentsVocabulary';
 import type { ConnectionState } from '../../../../shared/types/persistentAgents';
 import { buildTimeline, computeRenderWindow, gapSize } from './threadWindow';
-import { threadLabel } from './threadDerive';
+import { isHomeThreadOwnJoin, threadLabel } from './threadDerive';
 import { composerLockReason, deriveThreadNotices } from './threadNotices';
 import type { AgentViewT, ThreadMessage } from './types';
 
@@ -81,7 +81,15 @@ export function PersistentAgentThreadView({
     [resendPost],
   );
 
-  const messages = thread?.messages ?? NO_MESSAGES;
+  const allMessages = thread?.messages ?? NO_MESSAGES;
+  const homeKind = summary?.kind === 'home';
+  // An agent's own thread leaves out the record of its agent joining it (see isHomeThreadOwnJoin).
+  const visible = useCallback(
+    (list: ThreadMessage[]): ThreadMessage[] =>
+      homeKind ? list.filter((m) => !isHomeThreadOwnJoin(m, { id: threadId, kind: 'home' })) : list,
+    [homeKind, threadId],
+  );
+  const messages = useMemo(() => visible(allMessages), [visible, allMessages]);
   const anchorIndex = historyAnchorId === null ? -1 : messages.findIndex((m) => m.id === historyAnchorId);
   const inHistory = anchorIndex >= 0;
   const win = computeRenderWindow(messages, inHistory ? { mode: 'history', startIndex: anchorIndex } : { mode: 'latest' });
@@ -148,10 +156,10 @@ export function PersistentAgentThreadView({
     if (auto && thread.earlierError !== null) return;
     const oldestShown = firstId;
     await loadEarlier(threadId);
-    const held = usePersistentAgentsStore.getState().threads[threadId]?.messages ?? [];
+    const held = visible(usePersistentAgentsStore.getState().threads[threadId]?.messages ?? []);
     const at = held.findIndex((m) => m.id === oldestShown);
     if (at > 0) setHistoryAnchorId(held[Math.max(0, at - THREAD_PAGE_SIZE)]?.id ?? null);
-  }, [win.hiddenAbove, win.start, messages, thread?.hasMore, thread?.loadingEarlier, thread?.earlierError, firstId, loadEarlier, threadId]);
+  }, [win.hiddenAbove, win.start, messages, thread?.hasMore, thread?.loadingEarlier, thread?.earlierError, firstId, loadEarlier, threadId, visible]);
 
   const onScroll = useCallback((): void => {
     const el = listRef.current;

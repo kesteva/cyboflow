@@ -63,11 +63,11 @@ async function enqueue(m: Machine, body: string, threadId = AGENT_A): Promise<st
 describe('PostOutbox: posting', () => {
   it('sends a pending post once and promotes it in place; the other machine gets it through sync', async () => {
     const id = await enqueue(m1, 'hello');
-    expect(m1.store.getThreadMessagePage(AGENT_A, null, 10).rows[0].row).toMatchObject({ id, band: THREAD_BAND_PENDING, post_state: 'pending' });
+    expect(localRows(m1, AGENT_A)[0]).toMatchObject({ id, band: THREAD_BAND_PENDING, post_state: 'pending' });
     const r = await m1.outbox.runNow();
     expect(r).toEqual({ outcome: 'idle', sent: 1 });
     const row = localRows(m1, AGENT_A)[0];
-    expect(row).toMatchObject({ id, band: THREAD_BAND_SEQUENCED, post_state: 'posted', seq: 1, epoch: 1 });
+    expect(row).toMatchObject({ id, band: THREAD_BAND_SEQUENCED, post_state: 'posted', seq: 2, epoch: 1 });
     expect(userRecords(AGENT_A)).toEqual(['hello']);
     await m2.feed.runNow();
     expect(bodies(m2, AGENT_A)).toEqual(['hello']);
@@ -145,7 +145,8 @@ describe('PostOutbox: posting', () => {
     const states = [byId.get(deleted), byId.get(invalid)].map((r) => [r?.post_state, r?.last_error, r?.body]);
     expect(states).toContainEqual(['failed', POST_FAILURE_COPY.invalid, 'refused']);
     expect(states).toContainEqual(['failed', POST_FAILURE_COPY.deleted, 'to a thread deleted elsewhere']);
-    expect(byId.get(invalid)?.frozen_after_seq).toBe(0);
+    // Frozen right after the newest record this machine held then: the agent's join record.
+    expect(byId.get(invalid)?.frozen_after_seq).toBe(1);
     // Resend makes it pending again with the same clientOpId.
     await m1.outbox.resend(invalid);
     await m1.outbox.runNow();

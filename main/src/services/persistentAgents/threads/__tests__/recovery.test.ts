@@ -24,6 +24,7 @@ import {
   registerAgents,
   routesSince,
   type Machine,
+  relayRecords,
 } from './threadsHarness';
 
 let relay: FakeThreadsRelay;
@@ -86,13 +87,13 @@ describe('a server restore, on one machine', () => {
     relay.vendorPost(AGENT_A, { body: 'm3' });
     relay.vendorPost(AGENT_A, { body: 'm4' });
     await m.feed.runNow();
-    // The user clears the home thread: accepted with the bound (epoch 1, seq 4).
+    // The user clears the home thread: accepted with the bound (epoch 1, seq 5: the agent's join record, m1 to m4).
     await m.store.recordThreadDeleteIssued(m.identity, { opId: 'clr-1', kind: 'clear_thread', threadId: AGENT_A });
     await m.deletes.runNow();
     // A reply written after the clear, fetched here.
     relay.vendorPost(AGENT_A, { body: 'm5' });
     await m.feed.runNow();
-    expect(shown(AGENT_A)).toEqual([['m5', 1, 5, 0]]);
+    expect(shown(AGENT_A)).toEqual([['m5', 1, 6, 0]]);
     // A post whose answer is lost: the relay has it, this machine does not know.
     const post = await m.store.enqueueThreadPost(m.identity, GROUP, { body: 'did it land?' });
     relay.inject({ route: ROUTE.postMessage }, { kind: 'lost_response' });
@@ -116,11 +117,11 @@ describe('a server restore, on one machine', () => {
     expect(groupContent()).toEqual(['member_joined']);
 
     // The ledger replay carries the original bound: it erases the restored m1, m2 (written before the clear)
-    // and nothing written in the new epoch, although n1 and n2 reuse seqs 3 and 4.
+    // and nothing written in the new epoch, although n1 and n2 reuse seqs 4 and 5.
     expect(await m.deletes.runNow()).toEqual({ outcome: 'done', sent: 0, replayed: 1, failed: 0 });
-    expect(relay.records(AGENT_A).map((r) => [r.body, r.epoch, r.seq])).toEqual([['n1', 2, 3], ['n2', 2, 4]]);
+    expect(relayRecords(relay, AGENT_A).map((r) => [r.body, r.epoch, r.seq])).toEqual([['n1', 2, 4], ['n2', 2, 5]]);
     const ledger = m.store.listThreadDeleteLedgerRows(m.identity)[0];
-    expect(ledger).toMatchObject({ op_id: 'clr-1', through_epoch: 1, through_seq: 4, sent_epoch: 2 });
+    expect(ledger).toMatchObject({ op_id: 'clr-1', through_epoch: 1, through_seq: 5, sent_epoch: 2 });
     // Replayed once: a second run sends nothing.
     const before = relay.requests.length;
     await m.deletes.runNow();
@@ -128,9 +129,9 @@ describe('a server restore, on one machine', () => {
 
     await m.feed.runNow();
     // m5 was written after the clear and lost by the restore: it stays here, marked "not in your account".
-    expect(shown(AGENT_A)).toEqual([['n1', 2, 3, 0], ['n2', 2, 4, 0], ['m5', 1, 5, 1]]);
+    expect(shown(AGENT_A)).toEqual([['n1', 2, 4, 0], ['n2', 2, 5, 0], ['m5', 1, 6, 1]]);
     // Nothing was re-uploaded: the relay holds only what was written after the restore.
-    expect(relay.records(AGENT_A).map((r) => r.body)).toEqual(['n1', 'n2']);
+    expect(relayRecords(relay, AGENT_A).map((r) => r.body)).toEqual(['n1', 'n2']);
     await m.outbox.runNow();
     expect(groupContent()).toEqual(['member_joined']);
 
@@ -149,9 +150,9 @@ describe('a server restore, on one machine', () => {
     relay.restore(cp);
     relay.vendorPost(AGENT_A, { body: 'after restore' });
     await m.feed.runNow();
-    expect(relay.records(AGENT_A).map((r) => r.body)).toEqual(['after restore']);
+    expect(relayRecords(relay, AGENT_A).map((r) => r.body)).toEqual(['after restore']);
     expect(await m.deletes.runNow()).toMatchObject({ replayed: 1 });
-    expect(relay.records(AGENT_A).map((r) => r.body)).toEqual(['after restore']);
+    expect(relayRecords(relay, AGENT_A).map((r) => r.body)).toEqual(['after restore']);
     await m.feed.runNow();
     expect(shown(AGENT_A).map(([b]) => b)).toEqual(['after restore']);
   });
@@ -182,7 +183,7 @@ describe('a server restore, on one machine', () => {
     relay.vendorPost(AGENT_A, { body: 'after 1' });
     relay.vendorPost(AGENT_A, { body: 'after 2' });
     await m.feed.runNow();
-    expect(shown(AGENT_A)).toEqual([['after 1', 1, 3, 0], ['after 2', 1, 4, 0]]);
+    expect(shown(AGENT_A)).toEqual([['after 1', 1, 4, 0], ['after 2', 1, 5, 0]]);
 
     // Restored to before the delete, with the fences: the account holds m1 and m2 again, at generation 1.
     relay.restore(cp, { fencesLost: true });
@@ -196,7 +197,7 @@ describe('a server restore, on one machine', () => {
     expect(seen).toEqual([{ opId: 'hdel-1', historyGeneration: 2 }]);
     expect(ledgerRow('hdel-1')).toMatchObject({ history_generation: 2, sent_epoch: 2 });
     // On the relay: what predates the delete is erased again; what was written after the restore stays.
-    expect(relay.records(AGENT_A).map((r) => [r.body, r.epoch, r.seq])).toEqual([['n1', 2, 3]]);
+    expect(relayRecords(relay, AGENT_A).map((r) => [r.body, r.epoch, r.seq])).toEqual([['n1', 2, 4]]);
     expect(relay.accountState().historyGeneration).toBe(2);
     // Replayed once: a second run sends nothing.
     await m.deletes.runNow();
@@ -206,10 +207,10 @@ describe('a server restore, on one machine', () => {
     expect(m.store.getThreadsFeedState(m.identity)?.history_generation).toBe(2);
     // Here: m1 and m2 are gone; what was written after the original delete stays, marked "not in your account",
     // although the replay raised the thread's clearedThrough.
-    expect(m.store.getThreadRow(AGENT_A)).toMatchObject({ cleared_through_epoch: 1, cleared_through_seq: 2 });
-    expect(byBody(shown(AGENT_A))).toEqual([['after 1', 1, 3, 1], ['after 2', 1, 4, 1], ['n1', 2, 3, 0]]);
+    expect(m.store.getThreadRow(AGENT_A)).toMatchObject({ cleared_through_epoch: 1, cleared_through_seq: 3 });
+    expect(byBody(shown(AGENT_A))).toEqual([['after 1', 1, 4, 1], ['after 2', 1, 5, 1], ['n1', 2, 4, 0]]);
     // Nothing was re-uploaded.
-    expect(relay.records(AGENT_A).map((r) => r.body)).toEqual(['n1']);
+    expect(relayRecords(relay, AGENT_A).map((r) => r.body)).toEqual(['n1']);
   });
 
   it('a thread delete whose tombstone the restore lost is re-sent with its bound and deletes the thread again', async () => {
@@ -292,16 +293,16 @@ describe('a server restore, on one machine', () => {
     restoreHook();
     expect(m.store.getThreadsFeedState(m.identity)?.epoch).toBe(2);
     // The answer is recorded with the epoch it was sent under: the restored account may have lost it.
-    expect(ledgerRow('clr-3')).toMatchObject({ through_epoch: 1, through_seq: 2, sent_epoch: 1 });
-    expect(relay.records(AGENT_A).map((r) => r.body)).toEqual(['m1', 'm2', 'n1']);
+    expect(ledgerRow('clr-3')).toMatchObject({ through_epoch: 1, through_seq: 3, sent_epoch: 1 });
+    expect(relayRecords(relay, AGENT_A).map((r) => r.body)).toEqual(['m1', 'm2', 'n1']);
 
     const seen = spyDeletes();
     expect(await m.deletes.runNow()).toEqual({ outcome: 'done', sent: 0, replayed: 1, failed: 0 });
-    expect(seen).toEqual([{ opId: 'clr-3', throughEpoch: 1, throughSeq: 2 }]);
-    expect(relay.records(AGENT_A).map((r) => [r.body, r.epoch, r.seq])).toEqual([['n1', 2, 3]]);
+    expect(seen).toEqual([{ opId: 'clr-3', throughEpoch: 1, throughSeq: 3 }]);
+    expect(relayRecords(relay, AGENT_A).map((r) => [r.body, r.epoch, r.seq])).toEqual([['n1', 2, 4]]);
     expect(ledgerRow('clr-3')).toMatchObject({ sent_epoch: 2 });
     await m.feed.runNow();
-    expect(shown(AGENT_A)).toEqual([['n1', 2, 3, 0]]);
+    expect(shown(AGENT_A)).toEqual([['n1', 2, 4, 0]]);
     await m.deletes.runNow();
     expect(seen).toHaveLength(1);
   });

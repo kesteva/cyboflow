@@ -21,6 +21,7 @@ import {
   registerAgents,
   routesSince,
   type Machine,
+  relayRecords,
 } from './threadsHarness';
 
 let relay: FakeThreadsRelay;
@@ -88,7 +89,7 @@ describe('the history option', () => {
     // Switching never changes a record already written.
     expect(rowOf(a, 'kept')?.expires_at).toBeNull();
     expect(rowOf(a, 'after')?.expires_at).not.toBeNull();
-    expect(relay.records(AGENT_A).map((r) => [r.body, r.expiresAt === null])).toEqual([['before', false], ['kept', true], ['after', false]]);
+    expect(relayRecords(relay, AGENT_A).map((r) => [r.body, r.expiresAt === null])).toEqual([['before', false], ['kept', true], ['after', false]]);
   });
 
   it('off, refresh and delete work while the entitlement gate is closed; on does not', async () => {
@@ -150,7 +151,7 @@ describe('the history option', () => {
     // Posting is not blocked by the kept quota.
     await a.store.enqueueThreadPost(a.identity, AGENT_A, { body: 'still posting' });
     await a.outbox.runNow();
-    expect(relay.records(AGENT_A).map((r) => r.body)).toContain('still posting');
+    expect(relayRecords(relay, AGENT_A).map((r) => r.body)).toContain('still posting');
   });
 });
 
@@ -190,7 +191,7 @@ describe('Delete history in my account', () => {
     await b.outbox.runNow();
     expect(relay.requests.slice(from).filter((r) => r.route === ROUTE.postMessage).map((r) => r.outcome))
       .toEqual([CODE.stale_generation, 'ok']);
-    expect(relay.records(AGENT_A).map((r) => r.body)).toEqual(['waiting on b']);
+    expect(relayRecords(relay, AGENT_A).map((r) => r.body)).toEqual(['waiting on b']);
     await b.feed.runNow();
     expect(b.history.current()).toMatchObject({ historyGeneration: 2 });
     expect(bodies(b, AGENT_A)).toEqual(['waiting on b']);
@@ -206,7 +207,7 @@ describe('Delete history in my account', () => {
     expect(a.history.current()).toMatchObject({ deletePending: false, deleteRefused: true, historyGeneration: 1 });
     await a.feed.runNow();
     expect(bodies(a, AGENT_A)).toEqual(['kept']);
-    expect(relay.records(AGENT_A).map((r) => r.body)).toEqual(['kept']);
+    expect(relayRecords(relay, AGENT_A).map((r) => r.body)).toEqual(['kept']);
     // Issued again: pending, then done; the refusal no longer shows.
     expect(await a.history.deleteHistory()).toMatchObject({ state: 'pending' });
     expect(a.history.current()).toMatchObject({ deletePending: true, deleteRefused: false });

@@ -154,7 +154,7 @@ describe('AgentLifecycle: replace', () => {
     expect(m.store.getAgentRow(agent.agentId)?.relay_generation).toBe(2);
     expect((await relayAgent(other, agent.agentId)).connection?.connectionId).toBe(relayConnectionId);
     // No local note: the directory writes the system record into the home thread.
-    expect(relay.records(agent.agentId).map((r) => r.system?.code)).toEqual(['connection_replaced']);
+    expect(relay.records(agent.agentId).map((r) => r.system?.code)).toEqual(['member_joined', 'connection_replaced']);
   });
 
   it('on a stale generation the loser revokes the connection it had just created, with no other side effect', async () => {
@@ -311,7 +311,7 @@ describe('AgentLifecycle: replace', () => {
     await m.feed.runNow();
     expect({ rows: rows(), agent: agentRow() }).toEqual(promoted);
     expect(relay.connectionInfo(relayConnectionId)?.active).toBe(true);
-    expect(relay.records(agent.agentId).map((r) => r.system?.code)).toEqual(['connection_replaced']);
+    expect(relay.records(agent.agentId).map((r) => r.system?.code)).toEqual(['member_joined', 'connection_replaced']);
     m.feed.stop();
   });
 

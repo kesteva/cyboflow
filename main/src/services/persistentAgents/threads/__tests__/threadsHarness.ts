@@ -4,7 +4,7 @@
  * signed-in device a test can switch, and helpers to set up an account with registered, bound agents.
  */
 import type Database from 'better-sqlite3';
-import type { ThreadsWriteExpectation } from '../../../../../../shared/types/relayProtocol';
+import { isHomeThreadId, type ThreadsWriteExpectation } from '../../../../../../shared/types/relayProtocol';
 import { PersistentAgentStore } from '../../../../orchestrator/persistentAgents/persistentAgentStore';
 import type { ThreadMessageRow, ThreadsIdentity } from '../../../../orchestrator/persistentAgents/rows';
 import type { LoggerLike } from '../../../../orchestrator/types';
@@ -263,9 +263,28 @@ export function expectation(relay: FakeThreadsRelay): ThreadsWriteExpectation {
   return { expectHistoryGeneration: relay.accountState().historyGeneration, expectEpoch: relay.epoch };
 }
 
-/** The machine's local rows of a thread in display order, with what a test usually asserts. */
+/** A home thread's own member_joined record: every home thread starts with it, at seq 1. */
+export function isHomeJoinRow(row: ThreadMessageRow): boolean {
+  if (row.record_kind !== 'system' || !isHomeThreadId(row.thread_id) || row.system_json === null) return false;
+  try {
+    const sys = JSON.parse(row.system_json) as { code?: unknown; agentId?: unknown };
+    return sys.code === 'member_joined' && sys.agentId === row.thread_id;
+  } catch {
+    return false;
+  }
+}
+
+/** The double's records of a thread, without a home thread's own join record (see isHomeJoinRow). */
+export function relayRecords(relay: FakeThreadsRelay, threadId: string): ReturnType<FakeThreadsRelay['records']> {
+  return relay.records(threadId).filter((r) => !(isHomeThreadId(threadId) && r.system?.code === 'member_joined' && r.system.agentId === threadId));
+}
+
+/**
+ * The machine's local rows of a thread in display order, with what a test usually asserts. A home thread's own
+ * join record is left out (see isHomeJoinRow): the tests list what was written after it.
+ */
 export function localRows(m: Machine, threadId: string): ThreadMessageRow[] {
-  return m.store.getThreadMessagePage(threadId, null, 1000).rows.map((r) => r.row);
+  return m.store.getThreadMessagePage(threadId, null, 1000).rows.map((r) => r.row).filter((r) => !isHomeJoinRow(r));
 }
 
 export function bodies(m: Machine, threadId: string): string[] {

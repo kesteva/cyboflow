@@ -52,6 +52,11 @@ function checked(t: ThreadsTransport): ThreadsTransport {
   });
 }
 
+/** A home thread's records after its agent's join record (every home thread starts with it, at seq 1). */
+function homeRecords(relay: FakeThreadsRelay, agentId: string): ThreadRecordView[] {
+  return relay.records(agentId).filter((r) => !(r.system?.code === 'member_joined' && r.system.agentId === agentId));
+}
+
 async function failure(p: Promise<unknown>): Promise<ThreadsTransportError> {
   try {
     await p;
@@ -162,11 +167,27 @@ describe('fake thread store: shapes', () => {
     const acc = await account();
     const rec = await post(acc, A, 'original');
     rec.body = 'tampered';
-    expect(acc.relay.records(A)[0].body).toBe('original');
+    expect(homeRecords(acc.relay, A)[0].body).toBe('original');
   });
 });
 
 describe('fake thread store: posts and devices', () => {
+  it("registering an agent writes its member_joined record first in its home thread, carrying the registration's clientOpId", async () => {
+    const relay = new FakeThreadsRelay();
+    const d = checked(relay.device());
+    const conn = relay.createConnection();
+    const reg = await d.registerAgent({ agentId: A, clientOpId: 'reg-home', handle: 'duet', name: 'Duet', vendor: 'v', connectionId: conn });
+    expect(reg.homeThread.head).toEqual({ epoch: 1, seq: 1 });
+    expect(reg.homeThread.members).toEqual([{ agentId: A, joinedSeq: 1 }]);
+    expect(relay.records(A).map((r) => [r.seq, r.kind, r.clientOpId, r.system])).toEqual([
+      [1, 'system', 'reg-home', { code: 'member_joined', agentId: A, shareLast: 0 }],
+    ]);
+    expect(relay.deliveries(relay.records(A)[0].recordId)).toEqual([]);
+    // A repeat writes nothing more.
+    await d.registerAgent({ agentId: A, clientOpId: 'reg-home', handle: 'duet', name: 'Duet', vendor: 'v', connectionId: conn });
+    expect(relay.records(A)).toHaveLength(1);
+  });
+
   it('a post repeated with the same clientOpId returns the same record and seq', async () => {
     const acc = await account();
     const first = await acc.d1.postMessage(A, { clientOpId: 'same-op', body: 'hi', mentions: [], ...acc.w() });
@@ -175,7 +196,7 @@ describe('fake thread store: posts and devices', () => {
     expect(again.duplicate).toBe(true);
     expect(again.record.recordId).toBe(first.record.recordId);
     expect(again.record.seq).toBe(first.record.seq);
-    expect(acc.relay.records(A)).toHaveLength(1);
+    expect(homeRecords(acc.relay, A)).toHaveLength(1);
     const next = await post(acc, A, 'two');
     expect(next.seq).toBe(first.record.seq + 1);
     expect(next.epoch).toBe(1);
@@ -191,7 +212,8 @@ describe('fake thread store: posts and devices', () => {
     const row = feed.rows.find((r): r is Extract<ThreadsFeedRow, { type: 'thread' }> => r.type === 'thread' && r.thread.threadId === A);
     expect(row?.thread.head).toEqual({ epoch: 1, seq: rec.seq });
     expect(JSON.stringify(feed.rows)).not.toContain('from device one');
-    const sync = await acc.d2.syncThread(A, { afterSeq: 0, deliveriesSince: 0 });
+    // After the agent's join record (seq 1).
+    const sync = await acc.d2.syncThread(A, { afterSeq: 1, deliveriesSince: 0 });
     expect(sync.records.map((r) => [r.clientOpId, r.body])).toEqual([['op-one', 'from device one']]);
     expect(sync.deliveries.map((d) => d.state)).toEqual(['queued']);
     expect(sync.more).toBe(false);
@@ -212,7 +234,7 @@ describe('fake thread store: posts and devices', () => {
     expect(e3.detailsOf(CODE.invalid_mention)).toEqual({ agentIds: [B] });
     const e4 = await failure(acc.d1.postMessage(A, { clientOpId: op('p'), body: 'x'.repeat(70_000), mentions: [], ...acc.w() }));
     expect(e4.hasCode(CODE.message_too_large)).toBe(true);
-    expect(acc.relay.records(A)).toHaveLength(0);
+    expect(homeRecords(acc.relay, A)).toHaveLength(0);
   });
 
   it('a lost response after commit: the retry with the same clientOpId gets the original record', async () => {
@@ -223,7 +245,7 @@ describe('fake thread store: posts and devices', () => {
     expect(lost.maybeReachedServer).toBe(true);
     const retry = await acc.d1.postMessage(A, { clientOpId: 'op-lost', body: 'x', mentions: [], ...acc.w() });
     expect(retry.duplicate).toBe(true);
-    expect(acc.relay.records(A)).toHaveLength(1);
+    expect(homeRecords(acc.relay, A)).toHaveLength(1);
     expect(acc.relay.requests.slice(-2).map((r) => r.outcome)).toEqual(['lost_response', 'ok']);
   });
 
@@ -231,7 +253,7 @@ describe('fake thread store: posts and devices', () => {
     const acc = await account();
     acc.relay.inject({ route: ROUTE.postMessage }, { kind: 'lost_response' });
     await failure(acc.d1.postMessage(A, { clientOpId: 'op-arch', body: 'x', mentions: [], ...acc.w() }));
-    const committed = acc.relay.records(A)[0];
+    const committed = homeRecords(acc.relay, A)[0];
     await acc.d2.patchThread(A, { clientOpId: op('pt'), archived: true, ...acc.w() });
     const retry = await acc.d1.postMessage(A, { clientOpId: 'op-arch', body: 'x', mentions: [], ...acc.w() });
     expect([retry.duplicate, retry.record.recordId, retry.record.seq]).toEqual([true, committed.recordId, committed.seq]);
@@ -265,7 +287,7 @@ describe('fake thread store: posts and devices', () => {
   it('a repeat whose record is no longer served is refused 400 invalid_request naming clientOpId', async () => {
     const acc = await account([A, B]);
     await post(acc, A, 'kept a week');
-    const committed = acc.relay.records(A).find((r) => r.sender.kind === 'user')!;
+    const committed = homeRecords(acc.relay, A).find((r) => r.sender.kind === 'user')!;
     expect((await acc.d1.postMessage(A, { clientOpId: committed.clientOpId!, body: 'kept a week', mentions: [], ...acc.w() })).duplicate)
       .toBe(true);
     acc.relay.advance(8 * 24 * 60 * 60_000);
@@ -281,9 +303,9 @@ describe('fake thread store: posts and devices', () => {
     const rl = await failure(post(acc, A, 'x'));
     expect(rl.kind).toBe('rate_limited');
     expect(rl.retryAfterMs).toBe(2000);
-    expect(acc.relay.records(A)).toHaveLength(0);
+    expect(homeRecords(acc.relay, A)).toHaveLength(0);
     await post(acc, A, 'x');
-    expect(acc.relay.records(A)).toHaveLength(1);
+    expect(homeRecords(acc.relay, A)).toHaveLength(1);
   });
 });
 
@@ -348,38 +370,40 @@ describe('fake thread store: history, sync and read markers', () => {
     await post(acc, A, 'p4');
     acc.relay.markUnreadable(p3.recordId);
     const full = await acc.d1.getMessages(A, {});
+    // The agent's join record (seq 1) expired with p1 (seq 2).
     expect(full.records.map((r) => r.body)).toEqual(['p2', 'p4']);
-    expect(full.gaps).toEqual([{ fromSeq: 1, toSeq: 1, reason: 'expired' }, { fromSeq: 3, toSeq: 3, reason: 'unreadable' }]);
+    expect(full.gaps).toEqual([{ fromSeq: 1, toSeq: 2, reason: 'expired' }, { fromSeq: 4, toSeq: 4, reason: 'unreadable' }]);
     expect(full.more).toBe(false);
 
     const page1 = await acc.d1.getMessages(A, { limit: 1 });
-    expect([page1.records.map((r) => r.seq), page1.more]).toEqual([[4], true]);
-    const page2 = await acc.d1.getMessages(A, { beforeSeq: 4, limit: 1 });
-    expect([page2.records.map((r) => r.seq), page2.gaps, page2.more]).toEqual([[2], [{ fromSeq: 3, toSeq: 3, reason: 'unreadable' }], true]);
-    const page3 = await acc.d1.getMessages(A, { beforeSeq: 2, limit: 1 });
-    expect([page3.records, page3.gaps, page3.more]).toEqual([[], [{ fromSeq: 1, toSeq: 1, reason: 'expired' }], false]);
+    expect([page1.records.map((r) => r.seq), page1.more]).toEqual([[5], true]);
+    const page2 = await acc.d1.getMessages(A, { beforeSeq: 5, limit: 1 });
+    expect([page2.records.map((r) => r.seq), page2.gaps, page2.more]).toEqual([[3], [{ fromSeq: 4, toSeq: 4, reason: 'unreadable' }], true]);
+    const page3 = await acc.d1.getMessages(A, { beforeSeq: 3, limit: 1 });
+    expect([page3.records, page3.gaps, page3.more]).toEqual([[], [{ fromSeq: 1, toSeq: 2, reason: 'expired' }], false]);
 
     const clear = await acc.d1.deleteThread(A, { opId: op('clr') });
-    expect(clear.bound).toEqual({ kind: 'clear_thread', threadId: A, through: { epoch: 1, seq: 4 } });
+    expect(clear.bound).toEqual({ kind: 'clear_thread', threadId: A, through: { epoch: 1, seq: 5 } });
     await post(acc, A, 'p5');
     const after = await acc.d1.getMessages(A, {});
     expect(after.records.map((r) => r.body)).toEqual(['p5']);
-    expect(after.gaps).toEqual([{ fromSeq: 1, toSeq: 4, reason: 'deleted' }]);
-    expect(acc.relay.summary(A)?.clearedThrough).toEqual({ epoch: 1, seq: 4 });
+    expect(after.gaps).toEqual([{ fromSeq: 1, toSeq: 5, reason: 'deleted' }]);
+    expect(acc.relay.summary(A)?.clearedThrough).toEqual({ epoch: 1, seq: 5 });
   });
 
   it('thread sync pages forward with resume positions', async () => {
     const acc = await account();
     for (const b of ['a', 'b', 'c']) await post(acc, A, b);
-    const first = await acc.d1.syncThread(A, { afterSeq: 0, deliveriesSince: 0, limit: 2 });
+    // After the agent's join record (seq 1).
+    const first = await acc.d1.syncThread(A, { afterSeq: 1, deliveriesSince: 0, limit: 2 });
     expect(first.records.map((r) => r.body)).toEqual(['a', 'b']);
-    expect(first.recordsThroughSeq).toBe(2);
+    expect(first.recordsThroughSeq).toBe(3);
     expect(first.more).toBe(true);
     const second = await acc.d1.syncThread(A, { afterSeq: first.recordsThroughSeq, deliveriesSince: first.deliveriesThrough, limit: 2 });
     expect(second.records.map((r) => r.body)).toEqual(['c']);
-    expect(second.recordsThroughSeq).toBe(3);
+    expect(second.recordsThroughSeq).toBe(4);
     expect(second.more).toBe(false);
-    expect(second.head).toEqual({ epoch: 1, seq: 3 });
+    expect(second.head).toEqual({ epoch: 1, seq: 4 });
   });
 
   it('read markers clamp to the head and keep the maximum in write order', async () => {
@@ -387,12 +411,12 @@ describe('fake thread store: history, sync and read markers', () => {
     acc.relay.vendorPost(A, { body: 'one' });
     acc.relay.vendorPost(A, { body: 'two' });
     expect(acc.relay.summary(A)?.unread).toBe(2);
-    expect(await acc.d1.markRead(A, { epoch: 1, seq: 99 })).toEqual({ readThrough: { epoch: 1, seq: 2 }, unread: 0 });
-    expect(await acc.d2.markRead(A, { epoch: 1, seq: 1 })).toEqual({ readThrough: { epoch: 1, seq: 2 }, unread: 0 });
+    expect(await acc.d1.markRead(A, { epoch: 1, seq: 99 })).toEqual({ readThrough: { epoch: 1, seq: 3 }, unread: 0 });
+    expect(await acc.d2.markRead(A, { epoch: 1, seq: 1 })).toEqual({ readThrough: { epoch: 1, seq: 3 }, unread: 0 });
     acc.relay.vendorPost(A, { body: 'three' });
     expect(acc.relay.summary(A)?.unread).toBe(1);
     const snap = await acc.d1.getSnapshot();
-    expect(snap.threads.find((t) => t.threadId === A)?.readThrough).toEqual({ epoch: 1, seq: 2 });
+    expect(snap.threads.find((t) => t.threadId === A)?.readThrough).toEqual({ epoch: 1, seq: 3 });
   });
 });
 
@@ -434,9 +458,9 @@ describe('fake thread store: deletes', () => {
     const stale = acc.w();
     const accepted = await acc.d1.deleteHistory({ opId: 'op-hist' });
     expect(accepted).toEqual({ opId: 'op-hist', bound: { kind: 'delete_history', historyGeneration: 2 }, state: 'done', repeat: false });
-    expect(acc.relay.records(A)).toEqual([]);
-    expect(acc.relay.records(B)).toEqual([]);
-    expect(acc.relay.summary(B)?.clearedThrough).toEqual({ epoch: 1, seq: 1 });
+    expect(homeRecords(acc.relay, A)).toEqual([]);
+    expect(homeRecords(acc.relay, B)).toEqual([]);
+    expect(acc.relay.summary(B)?.clearedThrough).toEqual({ epoch: 1, seq: 2 });
     const e = await failure(acc.d1.postMessage(A, { clientOpId: op('p'), body: 'x', mentions: [], ...stale }));
     expect(e.detailsOf(CODE.stale_generation)).toEqual({ historyGeneration: 2 });
     expect((await acc.d2.deleteHistory({ opId: 'op-hist', historyGeneration: 2 })).repeat).toBe(true);
@@ -448,15 +472,15 @@ describe('fake thread store: deletes', () => {
     await post(acc, A, 'two');
     const cp = acc.relay.checkpoint();
     const accepted = await acc.d1.deleteThread(A, { opId: 'op-clear' });
-    expect(accepted.bound).toEqual({ kind: 'clear_thread', threadId: A, through: { epoch: 1, seq: 2 } });
+    expect(accepted.bound).toEqual({ kind: 'clear_thread', threadId: A, through: { epoch: 1, seq: 3 } });
     acc.relay.restore(cp);
     // the restore fence re-applied the clear the checkpoint predates, before any re-send
-    expect(acc.relay.records(A)).toEqual([]);
+    expect(homeRecords(acc.relay, A)).toEqual([]);
     const newer = await post(acc, A, 'three');
-    expect([newer.epoch, newer.seq]).toEqual([2, 3]);
-    const resent = await acc.d1.deleteThread(A, { opId: 'op-clear', throughEpoch: 1, throughSeq: 2 });
+    expect([newer.epoch, newer.seq]).toEqual([2, 4]);
+    const resent = await acc.d1.deleteThread(A, { opId: 'op-clear', throughEpoch: 1, throughSeq: 3 });
     expect(resent.bound).toEqual(accepted.bound);
-    expect(acc.relay.records(A).map((r) => r.body)).toEqual(['three']);
+    expect(homeRecords(acc.relay, A).map((r) => r.body)).toEqual(['three']);
   });
 
   describe('a restore that also lost the fences: only the re-sent ledger erases', () => {
@@ -467,14 +491,14 @@ describe('fake thread store: deletes', () => {
       const cp = acc.relay.checkpoint();
       const accepted = await acc.d1.deleteThread(A, { opId: 'op-clear' });
       acc.relay.restore(cp, { fencesLost: true });
-      expect(acc.relay.records(A).map((r) => r.body)).toEqual(['one', 'two']);
+      expect(homeRecords(acc.relay, A).map((r) => r.body)).toEqual(['one', 'two']);
       expect(acc.relay.summary(A)?.clearedThrough).toBeNull();
       const newer = await post(acc, A, 'three');
-      expect([newer.epoch, newer.seq]).toEqual([2, 3]);
-      const resent = await acc.d2.deleteThread(A, { opId: 'op-clear', throughEpoch: 1, throughSeq: 2 });
+      expect([newer.epoch, newer.seq]).toEqual([2, 4]);
+      const resent = await acc.d2.deleteThread(A, { opId: 'op-clear', throughEpoch: 1, throughSeq: 3 });
       expect([resent.bound, resent.repeat]).toEqual([accepted.bound, false]);
-      expect(acc.relay.records(A).map((r) => r.body)).toEqual(['three']);
-      expect(acc.relay.summary(A)?.clearedThrough).toEqual({ epoch: 1, seq: 2 });
+      expect(homeRecords(acc.relay, A).map((r) => r.body)).toEqual(['three']);
+      expect(acc.relay.summary(A)?.clearedThrough).toEqual({ epoch: 1, seq: 3 });
     });
 
     it('a thread delete re-sent with a bound below the head erases up to it and keeps the thread', async () => {
@@ -506,12 +530,12 @@ describe('fake thread store: deletes', () => {
       await acc.d1.deleteHistory({ opId: 'op-hist' });
       acc.relay.restore(cp, { fencesLost: true });
       expect(acc.relay.accountState().historyGeneration).toBe(1);
-      expect([acc.relay.records(A).length, acc.relay.records(B).length]).toEqual([1, 1]);
+      expect([homeRecords(acc.relay, A).length, homeRecords(acc.relay, B).length]).toEqual([1, 1]);
       await post(acc, A, 'written after the restore');
       const resent = await acc.d2.deleteHistory({ opId: 'op-hist', historyGeneration: 2 });
       expect(resent.bound).toEqual({ kind: 'delete_history', historyGeneration: 2 });
-      expect(acc.relay.records(A).map((r) => r.body)).toEqual(['written after the restore']);
-      expect(acc.relay.records(B)).toEqual([]);
+      expect(homeRecords(acc.relay, A).map((r) => r.body)).toEqual(['written after the restore']);
+      expect(homeRecords(acc.relay, B)).toEqual([]);
       expect(acc.relay.accountState().historyGeneration).toBe(2);
     });
   });
@@ -534,7 +558,7 @@ describe('fake thread store: history option and expiry', () => {
     await acc.d1.putSettings({ clientOpId: op('on'), history: 'on' });
     const kept = await post(acc, A, 'kept');
     expect(kept.expiresAt).toBeNull();
-    expect(acc.relay.records(A)[0].expiresAt).toBe(off.expiresAt);
+    expect(homeRecords(acc.relay, A)[0].expiresAt).toBe(off.expiresAt);
     expect(acc.relay.accountState().keptBytes).toBe(4);
     acc.relay.setQuota(5);
     const fallback = await post(acc, A, 'more');
@@ -546,7 +570,7 @@ describe('fake thread store: history option and expiry', () => {
     acc.relay.entitled = false;
     acc.relay.threadsEnabled = false;
     expect((await acc.d1.putSettings({ clientOpId: op('off'), history: 'off' })).history).toBe('off');
-    expect(acc.relay.records(A)[1].expiresAt).toBeNull();
+    expect(homeRecords(acc.relay, A)[1].expiresAt).toBeNull();
   });
 
   it('expiry is an admission check; the sweep erases expired records with their deliveries and expires undelivered copies', async () => {
@@ -554,9 +578,9 @@ describe('fake thread store: history option and expiry', () => {
     const rec = await post(acc, A, 'soon gone');
     acc.relay.advance(THREAD_RECORD_TTL_MS);
     expect((await acc.d1.getMessages(A, {})).records).toEqual([]);
-    expect(acc.relay.records(A)).toHaveLength(1);
+    expect(homeRecords(acc.relay, A)).toHaveLength(1);
     acc.relay.sweep();
-    expect(acc.relay.records(A)).toHaveLength(0);
+    expect(homeRecords(acc.relay, A)).toHaveLength(0);
     expect(acc.relay.deliveries(rec.recordId)).toEqual([]);
 
     // A kept record's undelivered copy expires on the sweep, and a late pickup report still wins over it.
@@ -636,15 +660,15 @@ describe('fake thread store: restore', () => {
     expect(await acc.d2.getEvents({ cursor })).toEqual({ reset: true, epoch: 2 });
     const snap = await acc.d2.getSnapshot();
     const home = snap.threads.find((t) => t.threadId === A)!;
-    expect(home.head).toEqual({ epoch: 1, seq: 2 });
-    expect(home.epochStarts).toEqual([{ epoch: 2, firstSeq: 3 }]);
+    expect(home.head).toEqual({ epoch: 1, seq: 3 });
+    expect(home.epochStarts).toEqual([{ epoch: 2, firstSeq: 4 }]);
     // a record this desktop fetched before the restore is no longer in the account
-    expect(isLeftBehindByRestore({ epoch: 1, seq: 3 }, home.epochStarts)).toBe(true);
-    expect(isLeftBehindByRestore({ epoch: 1, seq: 2 }, home.epochStarts)).toBe(false);
+    expect(isLeftBehindByRestore({ epoch: 1, seq: 4 }, home.epochStarts)).toBe(true);
+    expect(isLeftBehindByRestore({ epoch: 1, seq: 3 }, home.epochStarts)).toBe(false);
     const newer = await post(acc, A, 'after restore', { device: acc.d2, clientOpId: 'op-after' });
-    expect([newer.epoch, newer.seq]).toEqual([2, 3]);
+    expect([newer.epoch, newer.seq]).toEqual([2, 4]);
     // copies the mailbox held go back to queued for a new hand-off
-    expect(acc.relay.records(A).flatMap((r) => acc.relay.deliveries(r.recordId).map((d) => d.state))).toEqual(['queued', 'queued', 'queued']);
+    expect(homeRecords(acc.relay, A).flatMap((r) => acc.relay.deliveries(r.recordId).map((d) => d.state))).toEqual(['queued', 'queued', 'queued']);
     // agent generations moved past both values
     expect(snap.agents[0].generation).toBe(2);
   });
@@ -700,7 +724,7 @@ describe('fake thread store: admission', () => {
     await post(acc, A, 'x');
     acc.relay.threadsEnabled = false;
     acc.relay.handOff();
-    expect(acc.relay.deliveries(acc.relay.records(A)[0].recordId)[0].state).toBe('queued');
+    expect(acc.relay.deliveries(homeRecords(acc.relay, A)[0].recordId)[0].state).toBe('queued');
   });
 
   it('without the entitlement only state, switch-off and deletes answer', async () => {
@@ -774,9 +798,9 @@ describe('fake thread store: directory and connections', () => {
     const replaced = await acc.d2.replaceAgent(A, { clientOpId: op('re'), expectGeneration: 2, newConnectionId: next });
     expect(replaced).toMatchObject({ operation: 'replace', state: 'done', generation: 3 });
     // the copy the old mailbox held goes back to queued for the new connection
-    const rec = acc.relay.records(A).find((r) => r.sender.kind === 'user')!;
+    const rec = homeRecords(acc.relay, A).find((r) => r.sender.kind === 'user')!;
     expect(acc.relay.deliveries(rec.recordId)[0].state).toBe('queued');
-    expect(acc.relay.records(A).filter((r) => r.kind === 'system').map((r) => r.system?.code)).toEqual(['connection_repaired', 'connection_replaced']);
+    expect(homeRecords(acc.relay, A).filter((r) => r.kind === 'system').map((r) => r.system?.code)).toEqual(['connection_repaired', 'connection_replaced']);
     const snap = await acc.d1.getSnapshot();
     expect(snap.agents[0].connection?.connectionId).toBe(next);
     expect(vendorFailure(() => acc.relay.vendorPost(A, { body: 'stale credential', generation: 2 })).hasCode(CODE.unauthorized)).toBe(true);
@@ -832,12 +856,12 @@ describe('fake thread store: directory and connections', () => {
     expect((await acc.d1.getSnapshot()).agents[0]).toMatchObject({
       operation: 'replace', generation: 1, connection: { connectionId: acc.conns[A] },
     });
-    expect(acc.relay.records(A).filter((r) => r.kind === 'system')).toEqual([]);
+    expect(homeRecords(acc.relay, A).filter((r) => r.kind === 'system')).toEqual([]);
     expect(acc.relay.connectionInfo(next)).toEqual({ active: true, agentId: null });
     acc.relay.completeAgentOperations();
     expect((await acc.d1.getSnapshot()).agents[0]).toMatchObject({ operation: null, generation: 2, connection: { connectionId: next } });
     expect(acc.relay.connectionInfo(acc.conns[A])?.active).toBe(false);
-    expect(acc.relay.records(A).filter((r) => r.kind === 'system').map((r) => r.system?.code)).toEqual(['connection_replaced']);
+    expect(homeRecords(acc.relay, A).filter((r) => r.kind === 'system').map((r) => r.system?.code)).toEqual(['connection_replaced']);
     expect((await acc.d1.replaceAgent(A, { clientOpId: 'op-defer', expectGeneration: 1, newConnectionId: next })))
       .toMatchObject({ state: 'done', generation: 2, duplicate: true });
   });
@@ -890,7 +914,7 @@ describe('fake thread store: group threads', () => {
     expect(acc.relay.vendorPost(A, { body: 'by record', inReplyTo: userRec.recordId }).thread_id).toBe(G);
     const unknown = acc.relay.vendorPost(A, { body: 'unknown ref', inReplyTo: 'nope' });
     expect([unknown.thread_id, unknown.stored_in_home_thread]).toEqual([A, true]);
-    const homeRec = acc.relay.records(A).find((r) => r.sender.kind === 'agent')!;
+    const homeRec = homeRecords(acc.relay, A).find((r) => r.sender.kind === 'agent')!;
     expect(vendorFailure(() => acc.relay.vendorPost(A, { body: 'x', threadId: G, inReplyTo: homeRec.recordId })).detailsOf(CODE.conflicting_thread))
       .toEqual({ threadId: G, inReplyToThreadId: A });
     expect(vendorFailure(() => acc.relay.vendorPost(C, { body: 'x', threadId: G })).hasCode(CODE.not_a_member)).toBe(true);
@@ -1060,7 +1084,7 @@ describe('fake thread store: group threads', () => {
     });
     expect(acc.relay.deliveries(moved.record.recordId).map((d) => d.agentId)).toEqual([B]);
     // The source stays where it was; nothing is written to the home thread.
-    expect(acc.relay.records(A).map((r) => r.recordId)).toEqual([priv.message_id]);
+    expect(homeRecords(acc.relay, A).map((r) => r.recordId)).toEqual([priv.message_id]);
     // Moving is a user act: it opens a round, addressing only the members named (B has a free reply, A has none).
     expect(acc.relay.summary(G)?.round).toMatchObject({ autoUsed: 0 });
     acc.relay.vendorPost(B, { body: 'free for B', threadId: G });
