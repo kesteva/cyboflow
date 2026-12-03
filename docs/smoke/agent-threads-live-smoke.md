@@ -12,11 +12,26 @@ What the service does behind these steps (storage, scheduling, the operator tool
 its limits or bumps its recovery generation) is described only in the private operations runbook. The steps
 that need an operator action say so; they are not reproduced here.
 
+**Blocked steps.** The staging operator tooling some steps need (reading a record's stored expiry, lowering the
+kept quota, running the expiry pass with the service clock moved ahead) is not built yet. Those steps are marked
+**Blocked: operator tooling not built**. Until it exists they cannot be run, and a pass of this matrix counts only
+the steps that are not blocked; say so when you record the run. Their automated tests still run.
+
+## Deploy order
+
+This build no longer sends over protocol 1: a post to an agent whose connection has not moved onto agent threads
+waits for the move, and the move needs agent threads switched on in the service. Against a service where agent
+threads are off (or not deployed), users of this build can read their agents' replies but cannot send anything to
+any agent; the thread shows "Threads are paused" and each post "Waiting · threads paused". So switch agent threads
+on in an environment before a build with this change reaches the users of that environment (dev builds point at
+staging), and know that switching them off again stops every send the same way.
+
 ## Setup
 
-1. **Two devices on one account.** Ask the operator for two test devices of one staging account that has the
-   Bridge entitlement (the private runbook describes how they are minted). You get one device credential per
-   instance.
+1. **Two devices on one account.** Use one staging account that has the Bridge entitlement and sign each instance
+   in to it through the app's cyboflow cloud sign-in: each sign-in is its own device. For an unattended run, the
+   operator can instead mint one device credential per instance (step 4); until that operator tooling exists, sign
+   in through the app.
 2. **Two data directories**, short on purpose (a long path breaks the control socket, whose limit is about 104
    characters): `~/.cyboflow_th_a` and `~/.cyboflow_th_b`. If a directory was copied from another run, remove
    `<dir>/electron/Singleton*` and `<dir>/sockets/orch.sock` first. Each gets a `config.json` of
@@ -24,7 +39,7 @@ that need an operator action say so; they are not reproduced here.
 3. **Launch each**, from this checkout after `pnpm build:main` once:
    - A: `CYBOFLOW_DIR=~/.cyboflow_th_a CYBOFLOW_CDP_PORT=9241 CYBOFLOW_VITE_PORT=4531 CYBOFLOW_INSPECT_PORT=9251 pnpm dev`
    - B: `CYBOFLOW_DIR=~/.cyboflow_th_b CYBOFLOW_CDP_PORT=9242 CYBOFLOW_VITE_PORT=4532 CYBOFLOW_INSPECT_PORT=9252 pnpm dev`
-4. **Sign each instance in without a browser.** Encrypt that instance's device credential with its own
+4. **Unattended only: sign each instance in without a browser.** Encrypt that instance's device credential with its own
    `safeStorage` through its inspector port, insert the `cloud_account` row, and relaunch. Use a fresh data
    directory: it never shows an unlock prompt, while a directory with saved tracker secrets can freeze the main
    thread on a keychain prompt.
@@ -100,8 +115,9 @@ that need an operator action say so; they are not reproduced here.
 
 ### M9. The history option
 
-- [ ] With the option off (the default), a new record expires 7 days after it was written (the operator reads
-  the stored expiry with the private runbook's inspection step). Turn it on in Settings, Integrations: the
+- [ ] **Blocked: operator tooling not built** (reading a record's stored expiry). With the option off (the
+  default), a new record expires 7 days after it was written. Until the expiry can be read, check the parts below
+  that the screen shows. Turn it on in Settings, Integrations: the
   dialog shows the pinned text and the switch flips only after "Keep history". -> a new record has no expiry and
   older ones keep theirs. Turn it off: new records expire again and kept ones stay. B shows the switch state
   within one tick.
@@ -137,7 +153,8 @@ that need an operator action say so; they are not reproduced here.
 
 ### M13. The kept quota
 
-- [ ] The operator lowers the kept quota to 4 KB and A posts 5 KB. -> the message is stored with a 7-day
+- [ ] **Blocked: operator tooling not built** (a kept-quota override). The operator lowers the kept quota to 4 KB
+  and A posts 5 KB. -> the message is stored with a 7-day
   expiry, the thread and Settings show "History full", delivery still happens; after the quota is raised the
   next message is kept.
 - Automated: `threads/__tests__/d2Acceptance.test.ts` (the quota fallback), `HistorySyncSection.test.tsx`.
@@ -153,8 +170,10 @@ that need an operator action say so; they are not reproduced here.
 
 ### M15. The upgrade from a build without threads
 
-- [ ] Start from a copy of a data directory made by the previous build (the private runbook says how to make
-  the golden copy). -> the migration runs once and renames the old table; every agent has its home thread; the
+- [ ] Start from a copy of a data directory made by the previous build. To make that golden copy, run the
+  previous release with a fresh `CYBOFLOW_DIR`, connect a Bridge agent, exchange a few messages, leave one send
+  queued (sent while the network is off), quit, and copy the directory (removing `electron/Singleton*` from the copy). -> the
+  migration runs once and renames the old table; every agent has its home thread; the
   3 vendor messages not yet pulled are imported in order; queued and ambiguous sends are re-posted under their
   old ids and the vendor sees each once; a second copy whose handle clashes shows "Rename to use"; an old build
   pointed at the service is told to update and changes no data; relaunching changes nothing.
@@ -165,7 +184,8 @@ that need an operator action say so; they are not reproduced here.
 
 ### M16. Expiry
 
-- [ ] The operator runs the service's expiry pass with its clock moved 8 days ahead. -> records written with
+- [ ] **Blocked: operator tooling not built** (moving the service clock ahead). The operator runs the service's
+  expiry pass with its clock moved 8 days ahead. -> records written with
   the option off, and the deliveries of messages nobody picked up, are gone; an unpicked envelope shows
   "Expired"; kept records stay. B shows the gap for the range it no longer has anywhere.
 - Automated: `threads/__tests__/d2Acceptance.test.ts` (a machine offline for 8 days),
@@ -193,6 +213,6 @@ that need an operator action say so; they are not reproduced here.
 ## Recording the run
 
 For each pass note the build (`git rev-parse --short HEAD` of this checkout), the service's version, the date,
-and the ticked steps. Run the whole matrix twice, once starting from each machine, before agent threads are
+the ticked steps, and the blocked steps that were left out. Run the whole matrix twice, once starting from each machine, before agent threads are
 announced beyond the dev accounts. The staging test suite that exercises the same routes without the UI is
 opt-in: `connectors/bridge/__tests__/staging/threads.staging.test.ts` (it needs a device file, never runs in CI).
