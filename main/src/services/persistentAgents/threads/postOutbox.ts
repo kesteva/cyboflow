@@ -276,12 +276,17 @@ export class PostOutbox {
         const settled = await this.deps.store.settleThreadPost(identity, row.id, { attempt }, {
           kind: 'posted', record: res.record, epoch,
         });
-        if (settled === 'applied') {
-          try {
-            this.deps.onPosted?.({ identity, threadId: row.thread_id, record: res.record });
-          } catch (err) {
-            this.deps.logger.warn('[persistent-agents] post listener threw', { error: errorName(err) });
-          }
+        if (settled !== 'applied') {
+          // fenced: the account epoch changed while the post was on its way (a server restore this machine has
+          // taken in meanwhile). Nothing was written: the row stays pending with the epoch of its first attempt,
+          // so the next claim turns it into outcome_unknown and it is never re-sent on its own. stale: the claim
+          // was lost (lease) or the answer could not be applied; thread sync brings the record.
+          return { next: true, sent: false };
+        }
+        try {
+          this.deps.onPosted?.({ identity, threadId: row.thread_id, record: res.record });
+        } catch (err) {
+          this.deps.logger.warn('[persistent-agents] post listener threw', { error: errorName(err) });
         }
         return { next: true, sent: true };
       } catch (err) {

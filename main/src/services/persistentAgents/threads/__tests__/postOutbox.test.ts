@@ -265,6 +265,55 @@ describe('PostOutbox: server restore', () => {
     expect(localRows(m1, AGENT_A).find((r) => r.id === id)).toMatchObject({ band: THREAD_BAND_SEQUENCED, epoch: relay.epoch });
   });
 
+  it('a post answer that arrives after the epoch changed is not applied; the post becomes outcome unknown and is not re-sent', async () => {
+    const id = await enqueue(m1, 'answered across a restore');
+    const cp = relay.checkpoint();
+    const original = m1.device;
+    m1.switcher.use(new Proxy(checked(original), {
+      get(target, prop, receiver) {
+        const v: unknown = Reflect.get(target, prop, receiver);
+        if (prop === 'postMessage') {
+          return async (...args: unknown[]) => {
+            const out: unknown = await (v as (...a: unknown[]) => Promise<unknown>)(...args);
+            // While the answer is on its way: a server restore, and this machine takes in its snapshot.
+            relay.restore(cp);
+            const stored = m1.store.getThreadsFeedState(m1.identity)!.cursor;
+            expect((await m1.store.applyThreadsSnapshot(m1.identity, await original.getSnapshot(), { cursor: stored })).applied).toBe(true);
+            return out;
+          };
+        }
+        return v;
+      },
+    }));
+    // What each claim found: the fenced answer left the row pending under the epoch of its first attempt.
+    const atClaim: Array<{ state: string | null; attemptedEpoch: number | null; storedEpoch: number | null }> = [];
+    const claim = m1.store.claimThreadPost.bind(m1.store);
+    vi.spyOn(m1.store, 'claimThreadPost').mockImplementation((identity, opts) => {
+      const row = localRows(m1, AGENT_A).find((r) => r.id === id);
+      atClaim.push({
+        state: row?.post_state ?? null, attemptedEpoch: row?.attempted_epoch ?? null,
+        storedEpoch: m1.store.getThreadsFeedState(m1.identity)?.epoch ?? null,
+      });
+      return claim(identity, opts);
+    });
+    const settles = vi.spyOn(m1.store, 'settleThreadPost');
+
+    expect(await m1.outbox.runNow()).toEqual({ outcome: 'idle', sent: 0 });
+    expect(await settles.mock.results[0].value).toBe('fenced');
+    expect(atClaim).toEqual([
+      { state: 'pending', attemptedEpoch: null, storedEpoch: 1 },
+      { state: 'pending', attemptedEpoch: 1, storedEpoch: relay.epoch },
+    ]);
+    expect(relay.epoch).toBe(2);
+    expect(localRows(m1, AGENT_A).find((r) => r.id === id)).toMatchObject({
+      band: THREAD_BAND_PENDING, post_state: 'outcome_unknown', last_error: OUTCOME_UNKNOWN_POST_ERROR,
+    });
+    clock.advance(POST_LEASE_MS);
+    await m1.outbox.runNow();
+    expect(relay.requests.filter((r) => r.route === ROUTE.postMessage)).toHaveLength(1);
+    expect(userRecords(AGENT_A)).toEqual([]);
+  });
+
   it('a 409 stale_epoch: the post waits for the feed and is not re-sent across the epoch', async () => {
     const id = await enqueue(m1, 'during a restore');
     relay.restore(relay.checkpoint());
