@@ -345,7 +345,7 @@ describe('AgentLifecycle: repair, disconnect, probe', () => {
     expect(spy.calls.filter((c) => c.route === 'disconnectAgent').map((c) => (c.args[1] as { expectGeneration: number }).expectGeneration))
       .toEqual([1, 2]);
     expect((await relayAgent(other, agent.agentId)).connection).toBeNull();
-    expect(m.store.getAgentRow(agent.agentId)?.relay_generation).toBe(2);
+    expect(m.store.getAgentRow(agent.agentId)?.relay_generation).toBe(3);
   });
 
   it('a disconnect after another machine replaced the connection leaves the new one alone and says so', async () => {

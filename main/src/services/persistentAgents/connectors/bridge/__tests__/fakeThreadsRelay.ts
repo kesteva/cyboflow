@@ -965,9 +965,12 @@ export class FakeThreadsRelay {
     this.expect(body);
     if (typeof body.title !== 'string' || body.title.length > THREAD_TITLE_MAX_CHARS) invalid('title');
     const members = body.memberAgentIds;
-    if (!Array.isArray(members) || members.length === 0 || new Set(members).size !== members.length
-      || !members.every((m) => this.s.agents.has(m))) {
+    if (!Array.isArray(members) || members.length === 0 || new Set(members).size !== members.length) {
       invalid('memberAgentIds');
+    }
+    for (const m of members) {
+      const agent = this.s.agents.get(m);
+      if (!agent || agent.archived) fail(CODE.agent_unavailable, { agentId: m });
     }
     if (members.length > THREAD_MEMBERS_MAX) fail(CODE.member_limit, { max: THREAD_MEMBERS_MAX });
     if (this.s.threads.size >= THREADS_PER_ACCOUNT_MAX) fail(CODE.thread_limit, { max: THREADS_PER_ACCOUNT_MAX });
@@ -1039,7 +1042,8 @@ export class FakeThreadsRelay {
     this.admitWrite(t);
     if (t.isHome) fail(CODE.home_thread, { threadId });
     this.expect(body);
-    if (!this.s.agents.has(body.agentId)) invalid('agentId');
+    const member = this.s.agents.get(body.agentId);
+    if (!member || member.archived) fail(CODE.agent_unavailable, { agentId: body.agentId });
     if (!(SHARE_LAST_OPTIONS as readonly number[]).includes(body.shareLast)) invalid('shareLast');
     const current = this.currentMembers(t);
     if (current.includes(body.agentId)) fail(CODE.already_member, { agentId: body.agentId });
@@ -1060,6 +1064,7 @@ export class FakeThreadsRelay {
     const prior = this.priorOp(q.clientOpId, ROUTE.removeMember);
     if (prior) return { ...(prior.response as MembershipResponse), thread: this.summaryOf(t), duplicate: true };
     this.admitWrite(t, { allowArchived: true });
+    this.expect(q);
     if (t.isHome) fail(CODE.home_thread, { threadId });
     const current = this.currentMembers(t);
     if (!current.includes(q.agentId)) fail(CODE.not_member, { agentId: q.agentId });
@@ -1131,7 +1136,7 @@ export class FakeThreadsRelay {
       }
     }
     records.reverse();
-    return { threadId, epoch: this.s.epoch, records, gaps: toGaps(missing), more: lowest > 1 };
+    return { threadId, epoch: this.s.epoch, records, gaps: toGaps(missing), more: lowest > 1, nextBeforeSeq: lowest > 1 ? lowest : null };
   }
 
   /** @internal */ syncThread(threadId: string, q: SyncThreadQuery): ThreadSyncPage {
@@ -1335,7 +1340,8 @@ export class FakeThreadsRelay {
   }
 
   /** @internal */ disconnectAgent(agentId: string, body: DisconnectAgentRequest): AgentOperationAccepted {
-    return this.agentOperation(agentId, body, ROUTE.disconnectAgent, 'disconnect', false, (a) => () => {
+    return this.agentOperation(agentId, body, ROUTE.disconnectAgent, 'disconnect', true, (a) => () => {
+      a.generation += 1;
       const id = a.connection?.connectionId ?? null;
       if (id) {
         const row = this.s.connections.get(id);
@@ -1466,7 +1472,7 @@ export class FakeThreadsRelay {
   private priorOp(clientOpId: string, route: ThreadsHttpRouteName): OpRecord | null {
     const prior = this.s.ops.get(clientOpId);
     if (!prior) return null;
-    if (prior.route !== route) invalid('clientOpId');
+    if (prior.route !== route) fail(CODE.client_op_conflict, { clientOpId });
     return prior;
   }
 
@@ -1920,6 +1926,7 @@ export class FakeThreadsRelay {
       handleConflict: a.handleConflict ? { ...a.handleConflict } : null, generation: a.generation,
       connection: a.connection ? {
         connectionId: a.connection.connectionId, state: a.connection.state, transport: a.connection.transport,
+        endpoints: this.endpointsOf(a.connection.connectionId, a.connection.state),
         pairedClient: a.connection.pairedClient ? { ...a.connection.pairedClient } : null, pairCalledAt: a.connection.pairCalledAt,
         pairedAt: a.connection.pairedAt, lastVendorCallAt: a.connection.lastVendorCallAt, lastPickupAt: a.connection.lastPickupAt,
         verifiedAt: a.connection.verifiedAt, generation: a.generation, bindState: a.connection.bindState,
@@ -1929,13 +1936,19 @@ export class FakeThreadsRelay {
     };
   }
 
+  /** Both URLs are null once the connection is revoked (the relay's rule). */
+  private endpointsOf(connectionId: string, state: string): { mcpUrl: string | null; httpBase: string | null } {
+    if (state === 'revoked') return { mcpUrl: null, httpBase: null };
+    return { mcpUrl: `https://relay.example.test/mcp/${connectionId}`, httpBase: `https://relay.example.test/http/${connectionId}` };
+  }
+
   private roundView(t: ThreadState): ThreadSummaryView['round'] {
     return { round: t.round.round, autoUsed: t.round.autoUsed, limit: t.turnLimit, paused: t.round.paused, heldCount: t.held.length };
   }
 
   private summaryOf(t: ThreadState): ThreadSummaryView {
     return {
-      threadId: t.threadId, isHome: t.isHome, title: t.title, archived: t.archived, deleting: t.deleting,
+      threadId: t.threadId, isHome: t.isHome, title: t.title, titleUnreadable: false, archived: t.archived, deleting: t.deleting,
       head: this.headOf(t), headAt: t.headAt, deliveriesHead: t.deliveriesHead, clearedThrough: clone(t.clearedThrough),
       epochStarts: clone(t.epochStarts),
       members: t.members.filter((m) => m.leftSeq === null).map((m) => ({ agentId: m.agentId, joinedSeq: m.joinedSeq })),

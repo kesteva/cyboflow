@@ -225,6 +225,10 @@ export const THREADS_CODE_FAILURE_KIND = {
   rate_limited: 'rate_limited',
   accounts_unavailable: 'unavailable',
   relay_disabled: 'unavailable',
+  account_deleted: 'gone',
+  websocket_required: 'invalid',
+  agent_unavailable: 'conflict',
+  client_op_conflict: 'conflict',
 } as const satisfies Record<ThreadsErrorCode, ThreadsFailureKind>;
 
 const RETRYABLE_FAILURES: ReadonlySet<ThreadsFailureKind> = new Set<ThreadsFailureKind>([

@@ -180,7 +180,7 @@ describe('applyThreadSyncPage', () => {
       cursor: '1:2', more: false, rows: [{ type: 'thread', changeSeq: 2, thread: summary(G1, { epochStarts: [{ epoch: 2, firstSeq: 3 }] }) }],
     }, { cursor: '1:1' });
     await store.applyThreadHistoryPage(IDENTITY, G1, {
-      threadId: G1, epoch: 1, records: [recordView(G1, 2), recordView(G1, 3)], gaps: [], more: false,
+      threadId: G1, epoch: 1, records: [recordView(G1, 2), recordView(G1, 3)], gaps: [], more: false, nextBeforeSeq: null,
     }, { epoch: 1 });
     expect(raw.prepare('SELECT seq, not_in_account FROM persistent_agent_thread_messages ORDER BY seq').all())
       .toEqual([{ seq: 2, not_in_account: 0 }, { seq: 3, not_in_account: 1 }]);
@@ -190,11 +190,11 @@ describe('applyThreadSyncPage', () => {
 describe('applyThreadHistoryPage', () => {
   it('stores older records and gaps, checked against the epoch only', async () => {
     const r = await store.applyThreadHistoryPage(IDENTITY, G1, {
-      threadId: G1, epoch: 1, records: [recordView(G1, 3), recordView(G1, 4)], gaps: [{ fromSeq: 1, toSeq: 2, reason: 'deleted' }], more: false,
+      threadId: G1, epoch: 1, records: [recordView(G1, 3), recordView(G1, 4)], gaps: [{ fromSeq: 1, toSeq: 2, reason: 'deleted' }], more: false, nextBeforeSeq: null,
     }, { epoch: 1 });
     expect(r).toMatchObject({ applied: true, more: false });
     expect(store.listThreadRangeRows(G1, 1).map((x) => [x.from_seq, x.to_seq, x.kind])).toEqual([[1, 2, 'gap'], [3, 4, 'held']]);
-    expect(await store.applyThreadHistoryPage(IDENTITY, G1, { threadId: G1, epoch: 2, records: [], gaps: [], more: false }, { epoch: 2 }))
+    expect(await store.applyThreadHistoryPage(IDENTITY, G1, { threadId: G1, epoch: 2, records: [], gaps: [], more: false, nextBeforeSeq: null }, { epoch: 2 }))
       .toEqual({ applied: false, reason: 'fenced' });
   });
 });
@@ -202,15 +202,15 @@ describe('applyThreadHistoryPage', () => {
 describe('applyThreadHistoryPage with seedSync', () => {
   it('starts thread sync above a first page from the head, only while nothing was synced', async () => {
     await store.applyThreadHistoryPage(IDENTITY, G1, {
-      threadId: G1, epoch: 1, records: [recordView(G1, 9), recordView(G1, 10)], gaps: [{ fromSeq: 11, toSeq: 11, reason: 'expired' }], more: true,
+      threadId: G1, epoch: 1, records: [recordView(G1, 9), recordView(G1, 10)], gaps: [{ fromSeq: 11, toSeq: 11, reason: 'expired' }], more: true, nextBeforeSeq: 9,
     }, { epoch: 1, seedSync: true });
     expect(store.getThreadRow(G1)?.synced_seq).toBe(11);
     await store.applyThreadHistoryPage(IDENTITY, G1, {
-      threadId: G1, epoch: 1, records: [recordView(G1, 20)], gaps: [], more: true,
+      threadId: G1, epoch: 1, records: [recordView(G1, 20)], gaps: [], more: true, nextBeforeSeq: 20,
     }, { epoch: 1, seedSync: true });
     expect(store.getThreadRow(G1)?.synced_seq).toBe(11);
     await store.applyThreadHistoryPage(IDENTITY, AGENT_A, {
-      threadId: AGENT_A, epoch: 1, records: [recordView(AGENT_A, 4)], gaps: [], more: true,
+      threadId: AGENT_A, epoch: 1, records: [recordView(AGENT_A, 4)], gaps: [], more: true, nextBeforeSeq: 4,
     }, { epoch: 1 });
     expect(store.getThreadRow(AGENT_A)?.synced_seq).toBe(0);
   });
@@ -224,7 +224,7 @@ describe('getThreadMessagePage: the order key is decided in the read', () => {
     insertPending('p-early', G1, 1);
     insertPending('f1', G1, 2, { state: 'failed', frozen: [1, 2] });
     await store.applyThreadHistoryPage(IDENTITY, G1, {
-      threadId: G1, epoch: 1, records: [1, 2, 3].map((s) => recordView(G1, s)), gaps: [], more: false,
+      threadId: G1, epoch: 1, records: [1, 2, 3].map((s) => recordView(G1, s)), gaps: [], more: false, nextBeforeSeq: null,
     }, { epoch: 1 });
     const page = store.getThreadMessagePage(G1, null, 50);
     const seqOrId = page.rows.map((m) => m.row.seq ?? m.row.id);
@@ -239,7 +239,7 @@ describe('getThreadMessagePage: the order key is decided in the read', () => {
     insertLegacy('l1', G1, 1);
     insertPending('p1', G1, 1);
     await store.applyThreadHistoryPage(IDENTITY, G1, {
-      threadId: G1, epoch: 1, records: [1, 2, 3].map((s) => recordView(G1, s)), gaps: [], more: false,
+      threadId: G1, epoch: 1, records: [1, 2, 3].map((s) => recordView(G1, s)), gaps: [], more: false, nextBeforeSeq: null,
     }, { epoch: 1 });
     const newest = store.getThreadMessagePage(G1, null, 2);
     expect(newest.rows.map((m) => m.row.seq ?? m.row.id)).toEqual([3, 'p1']);

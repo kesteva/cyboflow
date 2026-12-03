@@ -141,7 +141,7 @@ describe('fake thread store: shapes', () => {
     await d1.syncThread(G, { afterSeq: 0, deliveriesSince: 0 });
     await d1.markRead(G, { epoch: rec.epoch, seq: rec.seq });
     await d1.continueRound(G, { clientOpId: op('cr'), expectRound: relay.summary(G)!.round.round, ...acc.w() });
-    await d1.removeMember(G, { agentId: B, clientOpId: op('rm') });
+    await d1.removeMember(G, { agentId: B, clientOpId: op('rm'), ...acc.w() });
     await d1.patchAgent(A, { clientOpId: op('pa'), name: 'Duet 2' });
     await d1.probeAgent(A, { clientOpId: op('pr') });
     await d1.repairAgent(A, { clientOpId: op('rp'), expectGeneration: 1 });
@@ -243,7 +243,7 @@ describe('fake thread store: posts and devices', () => {
     acc.relay.inject({ route: ROUTE.postMessage }, { kind: 'lost_response' });
     await failure(acc.d1.postMessage(G, { clientOpId: 'op-del', body: 'x', mentions: [], ...acc.w() }));
     acc.relay.inject({ route: ROUTE.addMember }, { kind: 'lost_response' });
-    await acc.d1.removeMember(G, { agentId: B, clientOpId: op('rm') });
+    await acc.d1.removeMember(G, { agentId: B, clientOpId: op('rm'), ...acc.w() });
     await failure(acc.d1.addMember(G, { clientOpId: 'op-add', agentId: B, shareLast: 0, ...acc.w() }));
     const committed = acc.relay.records(G).find((r) => r.clientOpId === 'op-del')!;
     await acc.d2.deleteThread(G, { opId: op('del') });
@@ -843,7 +843,7 @@ describe('fake thread store: group threads', () => {
     const first = acc.relay.vendorPost(B, { body: 'retry me', threadId: G, idempotencyKey: 'k1' });
     const retry = acc.relay.vendorPost(B, { body: 'retry me', threadId: G, idempotencyKey: 'k1' });
     expect([retry.duplicate, retry.message_id]).toEqual([true, first.message_id]);
-    await acc.d1.removeMember(G, { agentId: A, clientOpId: op('rm') });
+    await acc.d1.removeMember(G, { agentId: A, clientOpId: op('rm'), ...acc.w() });
     expect(vendorFailure(() => acc.relay.vendorPost(A, { body: 'after leaving', threadId: G })).hasCode(CODE.not_a_member)).toBe(true);
     // C is in no group: its private reply carries no note
     expect(acc.relay.vendorPost(C, { body: 'solo' }).stored_in_home_thread).toBe(false);
@@ -910,9 +910,23 @@ describe('fake thread store: group threads', () => {
     expect(acc.relay.deliveries(digest.recordId).map((d) => d.agentId)).toEqual([C]);
     expect((await failure(acc.d1.addMember(G, { clientOpId: op('am'), agentId: C, shareLast: 0, ...acc.w() }))).hasCode(CODE.already_member)).toBe(true);
     expect((await failure(acc.d1.addMember(A, { clientOpId: op('am'), agentId: B, shareLast: 0, ...acc.w() }))).hasCode(CODE.home_thread)).toBe(true);
-    await acc.d1.removeMember(G, { agentId: A, clientOpId: op('rm') });
-    await acc.d1.removeMember(G, { agentId: B, clientOpId: op('rm') });
-    expect((await failure(acc.d1.removeMember(G, { agentId: C, clientOpId: op('rm') }))).hasCode(CODE.last_member)).toBe(true);
+    await acc.d1.removeMember(G, { agentId: A, clientOpId: op('rm'), ...acc.w() });
+    await acc.d1.removeMember(G, { agentId: B, clientOpId: op('rm'), ...acc.w() });
+    expect((await failure(acc.d1.removeMember(G, { agentId: C, clientOpId: op('rm'), ...acc.w() }))).hasCode(CODE.last_member)).toBe(true);
+  });
+
+  it('removing a member checks the write expectations, after answering a repeat of the same clientOpId', async () => {
+    const acc = await group();
+    const w = acc.w();
+    const stale = await failure(acc.d1.removeMember(G, { agentId: B, clientOpId: 'op-rm-stale', ...w, expectEpoch: w.expectEpoch + 1 }));
+    expect(stale.hasCode(CODE.stale_epoch)).toBe(true);
+    const staleGen = await failure(acc.d1.removeMember(G, { agentId: B, clientOpId: 'op-rm-stale', ...w, expectHistoryGeneration: w.expectHistoryGeneration + 1 }));
+    expect(staleGen.hasCode(CODE.stale_generation)).toBe(true);
+    expect(acc.relay.records(G).some((r) => r.system?.code === 'member_left')).toBe(false);
+    const done = await acc.d1.removeMember(G, { agentId: B, clientOpId: 'op-rm-ok', ...w });
+    expect(done.duplicate).toBe(false);
+    const again = await acc.d1.removeMember(G, { agentId: B, clientOpId: 'op-rm-ok', ...w, expectEpoch: w.expectEpoch + 5 });
+    expect(again.duplicate).toBe(true);
   });
 
   it('removing a member fences its copies through the remove record; a re-add receives only later records', async () => {
@@ -920,7 +934,7 @@ describe('fake thread store: group threads', () => {
     const first = await post(acc, G, 'before the removal');
     acc.relay.handOff();
     expect(acc.relay.deliveries(first.recordId).map((d) => [d.agentId, d.state])).toEqual([[A, 'on_bridge'], [B, 'on_bridge']]);
-    await acc.d1.removeMember(G, { agentId: B, clientOpId: op('rm') });
+    await acc.d1.removeMember(G, { agentId: B, clientOpId: op('rm'), ...acc.w() });
     expect(acc.relay.vendorRead(B)).toEqual([]);
     expect(acc.relay.deliveries(first.recordId).find((d) => d.agentId === B)).toMatchObject({ state: 'skipped', reason: 'removed' });
     // the remaining member still reads its copy
@@ -936,7 +950,7 @@ describe('fake thread store: group threads', () => {
     const acc = await group();
     const rec = await post(acc, G, 'handed off before the removal');
     acc.relay.handOff(B);
-    await acc.d1.removeMember(G, { agentId: B, clientOpId: op('rm') });
+    await acc.d1.removeMember(G, { agentId: B, clientOpId: op('rm'), ...acc.w() });
     // the replace sets every non-terminal delivery of B back to queued for its new connection
     await acc.d1.replaceAgent(B, { clientOpId: op('re'), expectGeneration: 1, newConnectionId: acc.relay.createConnection() });
     expect(acc.relay.deliveries(rec.recordId).find((d) => d.agentId === B)?.state).toBe('queued');
@@ -969,7 +983,7 @@ describe('fake thread store: group threads', () => {
     expect((await failure(acc.d1.createThread({ threadId: 'th_bad', clientOpId: op('ct'), title: 'x', memberAgentIds: [A], ...acc.w() })))
       .hasCode(CODE.invalid_request)).toBe(true);
     expect((await failure(acc.d1.createThread({ threadId: G, clientOpId: op('ct'), title: 'x', memberAgentIds: [B], ...acc.w() })))
-      .hasCode(CODE.invalid_request)).toBe(true);
+      .hasCode(CODE.agent_unavailable)).toBe(true);
     const created = await acc.d1.createThread({ threadId: G, clientOpId: 'op-create', title: 'x', memberAgentIds: [A], ...acc.w() });
     expect(created.isHome).toBe(false);
     // idempotent on the id and on the clientOpId

@@ -7,8 +7,8 @@
  * Response bodies, parse errors, URLs and headers never reach a message, a cause or `details`.
  */
 import {
-  THREADS_AGENT_OPERATIONS,
-  THREADS_DELETE_KINDS,
+  CONNECTION_UNAVAILABLE_REASONS,
+  THREADS_OPERATION_KINDS,
   THREADS_ERRORS,
   isAgentHandle,
   isAgentId,
@@ -267,7 +267,7 @@ type ThreadsErrorField = (typeof THREADS_ERRORS)[ThreadsErrorCode]['fields'][num
 const FIELD_NAME_RE = /^[A-Za-z][A-Za-z0-9_.]{0,47}$/;
 const OPAQUE_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
 const isCount = (v: unknown): boolean => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
-const OPERATION_NAMES: ReadonlySet<string> = new Set<string>([...THREADS_AGENT_OPERATIONS, ...THREADS_DELETE_KINDS]);
+const OPERATION_NAMES: ReadonlySet<string> = new Set<string>(THREADS_OPERATION_KINDS);
 
 /** One validator per `details` field the protocol's error table names; a field that fails is dropped. */
 const THREADS_DETAIL_FIELDS: Record<ThreadsErrorField, (v: unknown) => boolean> = {
@@ -282,6 +282,8 @@ const THREADS_DETAIL_FIELDS: Record<ThreadsErrorField, (v: unknown) => boolean> 
   threadId: isThreadId,
   inReplyToThreadId: isThreadId,
   agentId: isAgentId,
+  clientOpId: (v) => typeof v === 'string' && OPAQUE_ID_RE.test(v),
+  reason: (v) => typeof v === 'string' && (CONNECTION_UNAVAILABLE_REASONS as readonly string[]).includes(v),
   agentIds: (v) => Array.isArray(v) && v.length <= 64 && v.every(isAgentId),
   handle: isAgentHandle,
   recordId: isRecordId,

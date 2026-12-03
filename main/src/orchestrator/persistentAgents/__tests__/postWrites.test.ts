@@ -49,7 +49,7 @@ function row(id: string): Record<string, unknown> {
 
 async function history(threadId: string, seqs: number[]): Promise<void> {
   await store.applyThreadHistoryPage(IDENTITY, threadId, {
-    threadId, epoch: 1, records: seqs.map((s) => recordView(threadId, s)), gaps: [], more: false,
+    threadId, epoch: 1, records: seqs.map((s) => recordView(threadId, s)), gaps: [], more: false, nextBeforeSeq: null,
   }, { epoch: 1 });
 }
 
@@ -284,11 +284,11 @@ describe('getThreadHistoryState', () => {
     await history(G1, [3, 4]);
     expect(store.getThreadHistoryState(G1, 1)).toEqual({ next: { beforeSeq: 25 }, earlierNotKept: false });
     await store.applyThreadHistoryPage(IDENTITY, G1, {
-      threadId: G1, epoch: 1, records: [recordView(G1, 24)], gaps: [{ fromSeq: 5, toSeq: 23, reason: 'expired' }], more: true,
+      threadId: G1, epoch: 1, records: [recordView(G1, 24)], gaps: [{ fromSeq: 5, toSeq: 23, reason: 'expired' }], more: true, nextBeforeSeq: 5,
     }, { epoch: 1 });
     expect(store.getThreadHistoryState(G1, 1)).toEqual({ next: { beforeSeq: 3 }, earlierNotKept: true });
     await store.applyThreadHistoryPage(IDENTITY, G1, {
-      threadId: G1, epoch: 1, records: [recordView(G1, 1), recordView(G1, 2)], gaps: [], more: false,
+      threadId: G1, epoch: 1, records: [recordView(G1, 1), recordView(G1, 2)], gaps: [], more: false, nextBeforeSeq: null,
     }, { epoch: 1 });
     expect(store.getThreadHistoryState(G1, 1)).toEqual({ next: null, earlierNotKept: true });
   });

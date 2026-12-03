@@ -225,7 +225,7 @@ describe('applyThreadsSnapshot', () => {
         directoryAgent(AGENT_A, {
           generation: 7, handleConflict: { requested: 'duet' },
           connection: {
-            connectionId: 'rc-1', state: 'verified', transport: 'relay-mcp', pairedClient: null, pairCalledAt: null,
+            connectionId: 'rc-1', state: 'verified', transport: 'relay-mcp', endpoints: { mcpUrl: null, httpBase: null }, pairedClient: null, pairCalledAt: null,
             pairedAt: null, lastVendorCallAt: null, lastPickupAt: null, verifiedAt: null, generation: 7,
             bindState: 'bound', deliveryStalled: false,
           },

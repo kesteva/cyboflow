@@ -203,7 +203,10 @@ export class ThreadsRelayClient implements ThreadsTransport {
 
   removeMember(threadId: string, query: RemoveMemberQuery, o?: ThreadsCallOptions): Promise<MembershipResponse> {
     return this.call(THREADS_ROUTE_NAMES.removeMember, {
-      params: { threadId }, query: { agentId: query.agentId, clientOpId: query.clientOpId },
+      params: { threadId }, query: {
+        agentId: query.agentId, clientOpId: query.clientOpId,
+        expectEpoch: query.expectEpoch, expectHistoryGeneration: query.expectHistoryGeneration,
+      },
     }, o);
   }
 

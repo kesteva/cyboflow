@@ -32,7 +32,7 @@ afterEach(() => raw.close());
 
 function conn(over: Partial<ThreadsConnectionSummaryView> = {}): ThreadsConnectionSummaryView {
   return {
-    connectionId: RELAY_CONN, state: 'pending', transport: 'relay-mcp', pairedClient: null, pairCalledAt: null, pairedAt: null,
+    connectionId: RELAY_CONN, state: 'pending', transport: 'relay-mcp', endpoints: { mcpUrl: null, httpBase: null }, pairedClient: null, pairCalledAt: null, pairedAt: null,
     lastVendorCallAt: null, lastPickupAt: null, verifiedAt: null, generation: 1, bindState: 'unbound', deliveryStalled: false,
     ...over,
   };

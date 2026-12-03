@@ -72,7 +72,7 @@ const VALID: { [N in ThreadsHttpRouteName]: unknown } = {
   addMember: { thread: summary(TH), record: systemRecord, duplicate: false },
   removeMember: { thread: summary(TH), record: systemRecord, duplicate: false },
   postMessage: { record: recordView(TH, 5, { sender: { kind: 'user', agentId: null }, clientOpId: 'op-post' }), duplicate: false },
-  getMessages: { threadId: TH, epoch: 1, records: [recordView(TH, 2)], gaps: [{ fromSeq: 1, toSeq: 1, reason: 'expired' }], more: false },
+  getMessages: { threadId: TH, epoch: 1, records: [recordView(TH, 2)], gaps: [{ fromSeq: 1, toSeq: 1, reason: 'expired' }], more: false, nextBeforeSeq: null },
   syncThread: {
     threadId: TH, epoch: 1, records: [], gaps: [], deliveries: [deliveryView(recId(2))], recordsThroughSeq: 2,
     deliveriesThrough: 3, head: { epoch: 1, seq: 2 }, deliveriesHead: 3, more: false,
@@ -102,7 +102,7 @@ const CALLS: { [N in ThreadsHttpRouteName]: (c: ThreadsTransport) => Promise<unk
   patchThread: (c) => c.patchThread(TH, { clientOpId: 'op-p', title: 'Renamed', expectHistoryGeneration: 1, expectEpoch: 1 }),
   deleteThread: (c) => c.deleteThread(TH, { opId: 'op-2', throughEpoch: 1, throughSeq: 3 }),
   addMember: (c) => c.addMember(TH, { clientOpId: 'op-a', agentId: AGENT_B, shareLast: 0, expectHistoryGeneration: 1, expectEpoch: 1 }),
-  removeMember: (c) => c.removeMember(TH, { agentId: AGENT_B, clientOpId: 'op-r' }),
+  removeMember: (c) => c.removeMember(TH, { agentId: AGENT_B, clientOpId: 'op-r', expectHistoryGeneration: 1, expectEpoch: 1 }),
   postMessage: (c) => c.postMessage(TH, { clientOpId: 'op-post', body: 'hi', mentions: [], expectHistoryGeneration: 1, expectEpoch: 1 }),
   getMessages: (c) => c.getMessages(TH, { beforeSeq: 3, limit: 50 }),
   syncThread: (c) => c.syncThread(TH, { afterSeq: 1, deliveriesSince: 0 }),
@@ -234,7 +234,7 @@ describe('ThreadsRelayClient routes', () => {
     await client.getEvents({ cursor: cursor(2, 41), limit: 100 });
     await client.deleteThread(AGENT_A, { opId: 'op-9', throughEpoch: 2, throughSeq: 0 });
     await client.deleteHistory({ opId: 'op-h' });
-    await client.removeMember(TH, { agentId: AGENT_B, clientOpId: 'op-r' });
+    await client.removeMember(TH, { agentId: AGENT_B, clientOpId: 'op-r', expectHistoryGeneration: 1, expectEpoch: 1 });
     await client.syncThread(TH, { afterSeq: 4, deliveriesSince: 12, limit: 50 });
     await client.getMessages(TH, {});
     const post = { clientOpId: 'op-post', body: 'hi @duet', mentions: [AGENT_A], expectHistoryGeneration: 2, expectEpoch: 3 };
@@ -244,7 +244,7 @@ describe('ThreadsRelayClient routes', () => {
     expect(del.path).toBe(`${THREADS_API_BASE}/threads/${AGENT_A}`);
     expect(del.query).toEqual({ opId: 'op-9', throughEpoch: '2', throughSeq: '0' });
     expect(hist.query).toEqual({ opId: 'op-h' });
-    expect(rm.query).toEqual({ agentId: AGENT_B, clientOpId: 'op-r' });
+    expect(rm.query).toEqual({ agentId: AGENT_B, clientOpId: 'op-r', expectEpoch: '1', expectHistoryGeneration: '1' });
     expect(sync.query).toEqual({ afterSeq: '4', deliveriesSince: '12', limit: '50' });
     expect(page.query).toEqual({});
     expect(posted.path).toBe(`${THREADS_API_BASE}/threads/${TH}/messages`);
@@ -421,6 +421,7 @@ const SAMPLE: Record<Field, unknown> = {
   historyGeneration: 4, epoch: 2, generation: 5, connectionId: 'c_abc', round: 3, operation: 'replace', threadId: TH,
   max: 8, agentId: AGENT_A, agentIds: [AGENT_B], handle: 'duet', recordId: recId(9), retryAfter: 7,
   inReplyToThreadId: groupId(2), field: 'clientOpId', required: 'bridge', min: 2,
+  clientOpId: 'op-conflict', reason: 'revoked',
 };
 
 function detailsFor(code: ThreadsErrorCode): Record<string, unknown> {

@@ -57,7 +57,7 @@ export function account(over: Partial<ThreadsAccountState> = {}): ThreadsAccount
 export function summary(threadId: string, over: Partial<ThreadSummaryView> = {}): ThreadSummaryView {
   const isHome = !threadId.startsWith('th_');
   return {
-    threadId, isHome, title: isHome ? null : 'Plan', archived: false, deleting: false,
+    threadId, isHome, title: isHome ? null : 'Plan', titleUnreadable: false, archived: false, deleting: false,
     head: null, headAt: null, deliveriesHead: 0, clearedThrough: null, epochStarts: [],
     members: isHome ? [{ agentId: threadId, joinedSeq: 0 }] : [{ agentId: AGENT_A, joinedSeq: 0 }],
     readThrough: null, unread: 0,

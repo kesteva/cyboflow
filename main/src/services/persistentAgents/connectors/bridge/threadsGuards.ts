@@ -164,7 +164,8 @@ function isRoundView(v: unknown): boolean {
 }
 
 export function isThreadSummaryView(v: unknown): v is ThreadSummaryView {
-  return isObj(v) && isThreadId(v.threadId) && isBool(v.isHome) && isStrOrNull(v.title) && isBool(v.archived)
+  return isObj(v) && isThreadId(v.threadId) && isBool(v.isHome) && isStrOrNull(v.title) && isBool(v.titleUnreadable)
+    && isBool(v.archived)
     && isBool(v.deleting) && isPositionOrNull(v.head) && isCountOrNull(v.headAt) && isCount(v.deliveriesHead)
     && isPositionOrNull(v.clearedThrough) && Array.isArray(v.epochStarts) && v.epochStarts.every(isEpochStart)
     && Array.isArray(v.members) && v.members.every((m) => isObj(m) && isAgentId(m.agentId) && isCount(m.joinedSeq))
@@ -175,8 +176,13 @@ function isPairedClient(v: unknown): boolean {
   return isObj(v) && isStrOrNull(v.name) && isStr(v.redirectHost) && isCount(v.pairedAt);
 }
 
+function isConnectionEndpoints(v: unknown): boolean {
+  return isObj(v) && isStrOrNull(v.mcpUrl) && isStrOrNull(v.httpBase);
+}
+
 function isConnectionSummary(v: unknown): boolean {
   return isObj(v) && isStr(v.connectionId) && isConnectionState(v.state) && isTransport(v.transport)
+    && isConnectionEndpoints(v.endpoints)
     && (v.pairedClient === null || isPairedClient(v.pairedClient))
     && isCountOrNull(v.pairCalledAt) && isCountOrNull(v.pairedAt) && isCountOrNull(v.lastVendorCallAt)
     && isCountOrNull(v.lastPickupAt) && isCountOrNull(v.verifiedAt) && isCount(v.generation)
@@ -251,7 +257,8 @@ function isGap(v: unknown): boolean {
 
 export function isThreadHistoryPage(v: unknown): v is ThreadHistoryPage {
   return isObj(v) && isThreadId(v.threadId) && isCount(v.epoch) && arrayOf(isThreadRecordView)(v.records)
-    && Array.isArray(v.gaps) && v.gaps.every(isGap) && isBool(v.more);
+    && Array.isArray(v.gaps) && v.gaps.every(isGap) && isBool(v.more)
+    && isCountOrNull(v.nextBeforeSeq) && (v.more ? v.nextBeforeSeq !== null : v.nextBeforeSeq === null);
 }
 
 export function isThreadSyncPage(v: unknown): v is ThreadSyncPage {
