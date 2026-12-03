@@ -31,7 +31,7 @@ vi.mock('../../../trpc/client', () => ({
   },
 }));
 
-import { AgentCard } from '../AgentCard';
+import { AgentCard, ARCHIVE_ACCOUNT_MESSAGE, archiveMessage } from '../AgentCard';
 import { AgentsTab } from '../AgentsTab';
 import { useNavigationStore } from '../../../stores/navigationStore';
 import { useCloudAccountStore } from '../../../stores/cloudAccountStore';
@@ -205,6 +205,18 @@ describe('AgentCard', () => {
     } finally {
       teardown();
     }
+  });
+
+  it('archiving an agent of the account says the disconnect reaches every computer and the vendor', () => {
+    const adopted = makeAgent({ adopted: true, accountHandle: 'dot' });
+    const { unmount } = render(<AgentCard agent={adopted} {...handlers()} />);
+    fireEvent.click(screen.getByTestId('agent-archive'));
+    expect(screen.getByText(ARCHIVE_ACCOUNT_MESSAGE)).toBeInTheDocument();
+    unmount();
+    // Already disconnected, or only on this computer: nothing is disconnected anywhere else.
+    expect(archiveMessage(makeAgent({ accountHandle: 'dot', connection: makeConnection({ state: 'revoked' }) }))).not.toBe(ARCHIVE_ACCOUNT_MESSAGE);
+    expect(archiveMessage(makeAgent())).not.toBe(ARCHIVE_ACCOUNT_MESSAGE);
+    expect(archiveMessage(makeAgent({ accountHandle: 'dot' }))).toBe(ARCHIVE_ACCOUNT_MESSAGE);
   });
 
   it('archiving the open agent clears the selection', async () => {
