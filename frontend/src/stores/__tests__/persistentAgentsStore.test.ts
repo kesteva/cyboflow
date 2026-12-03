@@ -36,6 +36,7 @@ let markReadMutate: ReturnType<typeof vi.fn>;
 let switchMutate: ReturnType<typeof vi.fn>;
 let cancelSwitchMutate: ReturnType<typeof vi.fn>;
 let archiveMutate: ReturnType<typeof vi.fn>;
+let renameAgentMutate: ReturnType<typeof vi.fn>;
 let agentsSubscribe: ReturnType<typeof vi.fn>;
 let threadSubscribe: ReturnType<typeof vi.fn>;
 let agentsUnsub: ReturnType<typeof vi.fn>;
@@ -65,6 +66,7 @@ vi.mock('../../trpc/client', () => ({
         switchConnection: { get mutate() { return switchMutate; } },
         cancelSwitch: { get mutate() { return cancelSwitchMutate; } },
         archiveAgent: { get mutate() { return archiveMutate; } },
+        renameAgent: { get mutate() { return renameAgentMutate; } },
         onAgentsChanged: { get subscribe() { return agentsSubscribe; } },
         onThreadEvent: { get subscribe() { return threadSubscribe; } },
       },
@@ -172,6 +174,7 @@ beforeEach(() => {
   switchMutate = vi.fn().mockResolvedValue({ ok: true, agentId: 'a1', connectionId: 'c2', pairing: null });
   cancelSwitchMutate = vi.fn().mockResolvedValue({ ok: true });
   archiveMutate = vi.fn().mockResolvedValue({ ok: true });
+  renameAgentMutate = vi.fn().mockResolvedValue({ ok: true });
   agentsSubscribe = vi.fn().mockImplementation((_i: undefined, h: Handlers<AgentsChangedEvent>) => {
     order.push('subscribe');
     agentsHandlers = h;
@@ -760,6 +763,21 @@ describe('persistentAgentsStore: mutations', () => {
     expect(archiveMutate).toHaveBeenCalledWith({ agentId: 'a1' });
     await advance(0);
     expect(listAgentsQuery.mock.calls.length).toBe(before + 3);
+  });
+
+  it('renameAgent sends the handle for the agent and refreshes agents and threads on ok, not on a refusal', async () => {
+    const before = listAgentsQuery.mock.calls.length;
+    expect(await store.getState().renameAgent('a1', { handle: 'fresh' })).toEqual({ ok: true });
+    expect(renameAgentMutate).toHaveBeenCalledWith({ agentId: 'a1', handle: 'fresh' });
+    await advance(0);
+    expect(listAgentsQuery.mock.calls.length).toBe(before + 1);
+    renameAgentMutate.mockResolvedValue({ ok: false, error: 'handle_taken', message: 'x', field: 'handle' });
+    const res = await store.getState().renameAgent('a1', { handle: 'taken' });
+    expect(res).toMatchObject({ ok: false, error: 'handle_taken' });
+    await advance(0);
+    expect(listAgentsQuery.mock.calls.length).toBe(before + 1);
+    renameAgentMutate.mockRejectedValue(new Error('down'));
+    expect(await store.getState().renameAgent('a1', { handle: 'x' })).toMatchObject({ ok: false, error: 'unknown', message: 'down' });
   });
 
   it('does not refresh agents when the mutation reports a non-not_found failure', async () => {

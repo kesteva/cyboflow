@@ -8,6 +8,8 @@ import { useNavigationStore } from '../../stores/navigationStore';
 import { usePersistentAgentsStore } from '../../stores/persistentAgentsStore';
 import { useCloudAccountStore } from '../../stores/cloudAccountStore';
 import { CapabilityChips } from './CapabilityChips';
+import { RenameToUseForm } from './RenameToUseForm';
+import { requestedHandle } from './agentsEnvFormat';
 import { HealthDot } from './HealthDot';
 import { VendorAvatar } from './VendorAvatar';
 import { failureCopyAndUnlock, kindChipLabel } from './agentsVocabulary';
@@ -110,6 +112,7 @@ export function AgentCard({
   // The thread list is the single source of unread: a home thread's id is its agent's id.
   const unread = usePersistentAgentsStore((s) => s.threadList.find((t) => t.id === agent.id)?.unreadCount ?? 0);
   const [confirm, setConfirm] = useState<'disconnect' | 'archive' | null>(null);
+  const [renaming, setRenaming] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -176,6 +179,23 @@ export function AgentCard({
           {health?.copy ?? 'Not connected'}
         </span>
       </div>
+
+      {agent.registration === 'handle_conflict' && (
+        <div role="status" data-testid="agent-handle-conflict" className="flex flex-col gap-1.5 text-[11px] text-status-warning">
+          <span className="break-words">
+            {`Another computer already uses cf/${requestedHandle(agent.handle)}/. This agent works as cf/${agent.handle}/ until you rename it.`}
+          </span>
+          {renaming ? (
+            <RenameToUseForm agent={agent} onClose={() => setRenaming(false)} />
+          ) : (
+            <span>
+              <Button size="sm" variant="secondary" data-testid="agent-rename-to-use" onClick={() => setRenaming(true)}>
+                Rename to use
+              </Button>
+            </span>
+          )}
+        </div>
+      )}
 
       <RetiredRevokeWarnings retired={agent.retiredConnections} />
 

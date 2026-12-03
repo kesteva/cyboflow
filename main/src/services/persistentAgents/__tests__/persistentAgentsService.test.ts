@@ -30,7 +30,10 @@ function stubThreads(identity: ThreadsTransportIdentity | null = IDENTITY): Pers
       view: vi.fn(() => ({ hasMore: false, earlierNotKept: false, ranges: [] })),
       loadOlder: vi.fn(async () => ({ outcome: 'loaded' as const, added: 3, view: { hasMore: true, earlierNotKept: true, ranges: [] } })),
     },
-    directory: { registerPending: vi.fn(async () => ({ outcome: 'done' as const, registered: [], conflicts: [], refused: [] })) },
+    directory: {
+      registerPending: vi.fn(async () => ({ outcome: 'done' as const, registered: [], conflicts: [], refused: [] })),
+      renameAgent: vi.fn(async (_agentId: string, handle: string) => ({ handle, relayHandle: handle })),
+    },
     lifecycle: {
       disconnect: vi.fn(async () => ({ connectionId: 'c', remoteRevoke: 'done' as const, offerForgetCredentialId: null, supersededBy: null })),
       repair: vi.fn(),
@@ -258,6 +261,15 @@ describe('PersistentAgentsService', () => {
     h.clock.advance(1_000);
     await svc.send({ agentId: a.agentId, text: 'bump' });
     expect(svc.listAgents({ includeArchived: false }).map((v) => v.id)).toEqual([a.agentId, c.agentId, b.agentId]);
+  });
+
+  it('renameAgent hands the new handle to the directory, and needs cyboflow cloud', async () => {
+    h = makeHarness({ connectors: [createFakeConnector()], cutover: true });
+    const threads = stubThreads();
+    const svc = makeService(ON, threads);
+    expect(await svc.renameAgent({ agentId: 'a1', handle: 'fresh' })).toEqual({ handle: 'fresh', relayHandle: 'fresh' });
+    expect(threads.directory.renameAgent).toHaveBeenCalledWith('a1', 'fresh');
+    await expect(makeService(ON, null).renameAgent({ agentId: 'a1', handle: 'fresh' })).rejects.toMatchObject({ name: 'ConnectorError' });
   });
 
   it('getThread carries the thread\'s closed gaps, and not the ranges it holds', async () => {

@@ -462,6 +462,13 @@ export interface AgentView {
   /** Non-current connections with remote_revoke_state 'gave_up', or 'pending' with
    *  remote_revoke_attempts >= REVOKE_SURFACE_AFTER; oldest first. [] normally. */
   retiredConnections: RetiredConnectionView[];
+  /**
+   * 'handle_conflict': another agent in the account already holds the handle this agent asked for, so it works under
+   * a stand-in handle until the user renames it ("Rename to use"). Never renamed automatically.
+   */
+  registration: 'ok' | 'handle_conflict';
+  /** Adopted from another computer of the account: no pairing here, its connection is a read-only mirror. */
+  adopted: boolean;
 }
 
 export interface LinkView { url: string; domain: string }
@@ -714,6 +721,8 @@ export interface ConnectorView { definition: ConnectorDefinition; availability: 
 
 // ==== Router inputs that are also facade inputs ============================================
 
+/** "Rename to use": the handle an agent uses for its `cf/<handle>/` branch prefix. */
+export interface RenameAgentInput { agentId: string; handle: string }
 /** A thread is named by threadId; agentId names an agent's home thread (its id is the agent id). One is required. */
 export interface ThreadRef { threadId?: string; agentId?: string }
 export interface GetThreadInput extends ThreadRef { before?: string; limit: number }

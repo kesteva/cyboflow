@@ -28,6 +28,7 @@
  *   cancelSwitch          : mutation     -> OkResult
  *   disconnect            : mutation     -> DisconnectResult
  *   archiveAgent          : mutation     -> OkResult
+ *   renameAgent           : mutation     -> OkResult                 ("Rename to use": a new handle; handle_taken names the field)
  *   control               : mutation     -> OkResult
  *   markRead              : mutation     -> { unread }               (throws a mapped TRPCError; {threadId} or {agentId})
  *   listCredentials       : query        -> CredentialView[]         (unset -> [])
@@ -612,6 +613,13 @@ export const persistentAgentsRouter = router({
     .input(z.object({ agentId: id }).strict())
     .mutation(({ input }): Promise<OkResult> => run(async (f) => {
       await f.archiveAgent(input);
+      return EMPTY;
+    })),
+
+  renameAgent: protectedProcedure
+    .input(z.object({ agentId: id, handle: z.string().min(1).max(64) }).strict())
+    .mutation(({ input }): Promise<OkResult> => run(async (f) => {
+      await f.renameAgent(input);
       return EMPTY;
     })),
 

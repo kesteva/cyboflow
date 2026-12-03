@@ -92,6 +92,7 @@ class FakeFacade implements PersistentAgentsFacade {
   async cancelSwitch(_input: { agentId: string }): Promise<void> { return unexpected(); }
   async disconnect(_input: { agentId: string }): Promise<DisconnectOutcome> { return unexpected(); }
   async archiveAgent(_input: { agentId: string }): Promise<void> { return unexpected(); }
+  async renameAgent(_input: { agentId: string; handle: string }): Promise<{ handle: string; relayHandle: string | null }> { return unexpected(); }
   async control(): Promise<void> { return unexpected(); }
   async markRead(_input: MarkReadInput): Promise<{ unread: number }> { return unexpected(); }
   listCredentials(): CredentialView[] { return unexpected(); }
@@ -177,6 +178,7 @@ describe('unset facade', () => {
       pa.disconnect({ agentId: 'a1' }),
       pa.archiveAgent({ agentId: 'a1' }),
       pa.control({ agentId: 'a1', verb: 'interrupt' }),
+      pa.renameAgent({ agentId: 'a1', handle: 'new-handle' }),
       pa.addCredential({ vendor: 'anthropic', label: 'Key', secret: 'sk-ant-12345678' }),
       pa.rotateCredential({ id: 'k1', secret: 'sk-ant-12345678' }),
       pa.forgetCredential({ id: 'k1' }),
@@ -563,6 +565,22 @@ describe('mutations through the router', () => {
     expect(await pa.cancelSwitch({ agentId: 'a1' })).toEqual({ ok: true });
     expect(await pa.archiveAgent({ agentId: 'a1' })).toEqual({ ok: true });
     expect(await pa.control({ agentId: 'a1', verb: 'end' })).toEqual({ ok: true });
+  });
+
+  it('renameAgent passes the agent and handle to the facade and returns {ok:true}; a taken handle names the field', async () => {
+    const facade = new FakeFacade();
+    const seen: Array<{ agentId: string; handle: string }> = [];
+    facade.renameAgent = async (input) => {
+      seen.push(input);
+      if (input.handle === 'taken') throw named('HandleTakenError', 'taken');
+      return { handle: input.handle, relayHandle: input.handle };
+    };
+    setPersistentAgentsFacade(facade);
+    const pa = caller();
+    expect(await pa.renameAgent({ agentId: 'a1', handle: 'fresh' })).toEqual({ ok: true });
+    expect(await pa.renameAgent({ agentId: 'a1', handle: 'taken' }))
+      .toEqual({ error: 'handle_taken', message: 'Another agent already uses this handle.', field: 'handle', ok: false });
+    expect(seen).toEqual([{ agentId: 'a1', handle: 'fresh' }, { agentId: 'a1', handle: 'taken' }]);
   });
 
   it('forgetCredential converts the outcome and defaults detach to false', async () => {

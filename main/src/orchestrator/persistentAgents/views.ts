@@ -69,6 +69,7 @@ import {
   toPostStateOrNull,
   toRecordKind,
   toSenderKind,
+  agentHandleConflict,
   toSkipReason,
   toThreadBand,
   type AgentRow,
@@ -248,6 +249,8 @@ export function buildAgentView(input: AgentViewInput, lookup: ConnectorLookup): 
     pendingSwitch,
     lastSwitchError: input.connections.lastSwitchError,
     retiredConnections,
+    registration: agentHandleConflict(input.agent) ? 'handle_conflict' : 'ok',
+    adopted: input.agent.directory_state === 'adopted',
   };
 }
 

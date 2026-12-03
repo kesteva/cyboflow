@@ -84,3 +84,11 @@ export function validateDisplayName(name: string): string | null {
   if (CONTROL_CHARS_RE.test(t)) return "The name can't contain control characters.";
   return null;
 }
+
+/**
+ * The handle a conflicted agent asked for: the account directory (and this computer) store it under the requested
+ * handle plus `-` and four hex digits while another agent holds the requested one.
+ */
+export function requestedHandle(standIn: string): string {
+  return standIn.replace(/-[0-9a-f]{4}$/, '');
+}

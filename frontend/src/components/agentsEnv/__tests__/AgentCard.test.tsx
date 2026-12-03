@@ -4,6 +4,7 @@ import { makeAgent, makeCloudStatus, makeConnection, makeStatus, makeThread } fr
 
 let disconnectMutate: ReturnType<typeof vi.fn>;
 let archiveMutate: ReturnType<typeof vi.fn>;
+let renameMutate: ReturnType<typeof vi.fn>;
 let listAgentsQuery: ReturnType<typeof vi.fn>;
 let openDevicesMutate: ReturnType<typeof vi.fn>;
 let cloudStatusQuery: ReturnType<typeof vi.fn>;
@@ -16,6 +17,7 @@ vi.mock('../../../trpc/client', () => ({
         listAgents: { get query() { return listAgentsQuery; } },
         disconnect: { get mutate() { return disconnectMutate; } },
         archiveAgent: { get mutate() { return archiveMutate; } },
+        renameAgent: { get mutate() { return renameMutate; } },
         onAgentsChanged: { subscribe: vi.fn().mockReturnValue({ unsubscribe: vi.fn() }) },
       },
       cloud: {
@@ -40,6 +42,7 @@ const handlers = () => ({ onOpen: vi.fn(), onOpenPairing: vi.fn(), onReconnect: 
 beforeEach(() => {
   disconnectMutate = vi.fn().mockResolvedValue({ ok: true, connectionId: 'conn-1', remoteRevoke: 'done', offerForgetCredentialId: null });
   archiveMutate = vi.fn().mockResolvedValue({ ok: true });
+  renameMutate = vi.fn().mockResolvedValue({ ok: true });
   listAgentsQuery = vi.fn().mockResolvedValue([]);
   openDevicesMutate = vi.fn().mockResolvedValue({ opened: true });
   cloudStatusQuery = vi.fn().mockResolvedValue(makeCloudStatus('signed_out'));
@@ -228,6 +231,44 @@ describe('AgentCard', () => {
     );
     fireEvent.click(screen.getByRole('button', { name: 'Manage devices…' }));
     expect(openDevicesMutate).toHaveBeenCalledTimes(1);
+  });
+
+  describe('a handle conflict and an adopted agent', () => {
+    const conflicted = () => makeAgent({ handle: 'my-dot-1a2b', registration: 'handle_conflict' });
+
+    it('a conflicted agent shows the warning with the handle it asked for, and Rename to use', () => {
+      render(<AgentCard agent={conflicted()} {...handlers()} />);
+      expect(screen.getByTestId('agent-handle-conflict')).toHaveTextContent('Another computer already uses cf/my-dot/.');
+      expect(screen.getByTestId('agent-handle-conflict')).toHaveTextContent('works as cf/my-dot-1a2b/ until you rename it');
+      expect(screen.getByTestId('agent-rename-to-use')).toHaveTextContent('Rename to use');
+    });
+
+    it('a normal agent has neither the warning nor the action', () => {
+      render(<AgentCard agent={makeAgent()} {...handlers()} />);
+      expect(screen.queryByTestId('agent-handle-conflict')).toBeNull();
+      expect(screen.queryByTestId('agent-rename-to-use')).toBeNull();
+    });
+
+    it('nothing is renamed until the user presses the button and submits', () => {
+      render(<AgentCard agent={conflicted()} {...handlers()} />);
+      expect(screen.queryByTestId('rename-to-use-form')).toBeNull();
+      expect(renameMutate).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByTestId('agent-rename-to-use'));
+      expect(screen.getByTestId('rename-to-use-form')).toBeInTheDocument();
+      expect(renameMutate).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByTestId('rename-to-use-cancel'));
+      expect(screen.queryByTestId('rename-to-use-form')).toBeNull();
+      expect(renameMutate).not.toHaveBeenCalled();
+    });
+
+    it('an adopted agent needs no pairing: its card shows the mirrored connection and no pairing or reconnect action', () => {
+      const lastSeenAt = new Date(Date.now() - 60_000).toISOString();
+      render(<AgentCard agent={makeAgent({ adopted: true, connection: makeConnection({ lastSeenAt }) })} {...handlers()} />);
+      expect(screen.getByText('Connected via cyboflow Bridge · last seen 1m ago')).toBeInTheDocument();
+      expect(screen.queryByTestId('agent-pairing-details')).toBeNull();
+      expect(screen.queryByTestId('agent-reconnect')).toBeNull();
+      expect(screen.queryByTestId('agent-handle-conflict')).toBeNull();
+    });
   });
 
   it('an 80-character name renders in full with no clamp or truncate classes', () => {

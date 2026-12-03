@@ -18,7 +18,7 @@ import type {
   SetHistoryInput,
   ConnectResultData, ConnectorView, ControlVerb, CredentialReference, CredentialView, GetThreadInput, MarkReadInput,
   PairingPayload, PersistentAgentsChangedEvent, PersistentAgentsStatus, PersistentAgentThreadEvent,
-  RotateCredentialInput, SendInput, SwitchConnectionInput, ThreadLoadOlderResult, ThreadPage, UsageView, VerifyView,
+  RenameAgentInput, RotateCredentialInput, SendInput, SwitchConnectionInput, ThreadLoadOlderResult, ThreadPage, UsageView, VerifyView,
 } from '../../../shared/types/persistentAgents';
 
 export interface DisconnectOutcome {
@@ -76,6 +76,8 @@ export interface PersistentAgentsFacade {
   cancelSwitch(input: { agentId: string }): Promise<void>;
   disconnect(input: { agentId: string }): Promise<DisconnectOutcome>;
   archiveAgent(input: { agentId: string }): Promise<void>;
+  /** "Rename to use": a new handle for an agent, in the account directory and on this computer. */
+  renameAgent(input: RenameAgentInput): Promise<{ handle: string; relayHandle: string | null }>;
   control(input: { agentId: string; verb: ControlVerb }): Promise<void>;
   markRead(input: MarkReadInput): Promise<{ unread: number }>;
   listCredentials(): CredentialView[];

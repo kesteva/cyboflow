@@ -117,10 +117,25 @@ describe('buildAgentView', () => {
     expect(v.unreadCount).toBe(2);
   });
 
+  it('registration and adopted: a handle conflict (either kind) and an agent adopted from another computer', () => {
+    const view = (over: Partial<AgentRow>): AgentView => buildAgentView({
+      agent: { ...agent, ...over }, connections: { current: connRow(), swap: null, retired: [], lastSwitchError: null },
+      unreadCount: 0, lastMessageAt: null, credentials: new Map(),
+    }, lookupWith());
+    expect(view({})).toMatchObject({ registration: 'ok', adopted: false });
+    expect(view({ directory_state: 'registered', relay_handle: agent.handle })).toMatchObject({ registration: 'ok', adopted: false });
+    // The directory stored the agent under a stand-in handle.
+    expect(view({ directory_state: 'handle_conflict' })).toMatchObject({ registration: 'handle_conflict', adopted: false });
+    // This computer uses another handle than the directory does (a local placeholder).
+    expect(view({ directory_state: 'adopted', relay_handle: 'other-handle' })).toMatchObject({ registration: 'handle_conflict', adopted: true });
+    expect(view({ directory_state: 'adopted', relay_handle: agent.handle })).toMatchObject({ registration: 'ok', adopted: true });
+  });
+
   it('sortAgentViews orders by COALESCE(lastMessageAt, createdAt) DESC', () => {
     const mk = (id: string, createdAt: string, lastMessageAt: string | null): AgentView => ({
       id, handle: id, displayName: id, vendor: 'other', githubLogin: null, archivedAt: null, createdAt, unreadCount: 0,
       lastMessageAt, connection: null, pendingSwitch: null, lastSwitchError: null, retiredConnections: [],
+      registration: 'ok', adopted: false,
     });
     const out = sortAgentViews([
       mk('old', '2026-10-01T00:00:00.000Z', null),

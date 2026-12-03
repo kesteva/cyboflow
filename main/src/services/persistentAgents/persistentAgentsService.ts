@@ -68,6 +68,7 @@ import {
   type ControlVerb,
   type CredentialView,
   type GetThreadInput,
+  type RenameAgentInput,
   type MarkReadInput,
   type PairingPayload,
   type PersistentAgentsStatus,
@@ -109,7 +110,7 @@ export interface PersistentAgentsThreadsDeps {
   feed: Pick<ThreadFeed, 'kick' | 'noteActivity' | 'noteThreadOpen' | 'noteThreadClosed'>;
   outbox: Pick<PostOutbox, 'kick' | 'resend'>;
   pager: Pick<HistoryPager, 'view' | 'loadOlder'>;
-  directory: Pick<DirectorySync, 'registerPending'>;
+  directory: Pick<DirectorySync, 'registerPending' | 'renameAgent'>;
   lifecycle: Pick<AgentLifecycle, 'disconnect' | 'repair' | 'probe'>;
   management: Pick<ThreadManagement, 'create' | 'update' | 'remove' | 'addMember' | 'removeMember' | 'continueRound' | 'moveToThread'>;
   history: Pick<HistorySettings, 'view' | 'refresh' | 'setEnabled' | 'deleteHistory'>;
@@ -581,6 +582,12 @@ export class PersistentAgentsService implements PersistentAgentsFacade {
       return;
     }
     await this.deps.connections.archive(input.agentId);
+  }
+
+  /** "Rename to use": the agent's new handle, in the account directory first and then on this computer. */
+  async renameAgent(input: RenameAgentInput): Promise<{ handle: string; relayHandle: string | null }> {
+    this.guard();
+    return this.threadWorkers().directory.renameAgent(input.agentId, input.handle);
   }
 
   async control(input: { agentId: string; verb: ControlVerb }): Promise<void> {
