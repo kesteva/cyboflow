@@ -169,7 +169,9 @@ export function AgentsEnvironmentsView(): React.JSX.Element {
         {tab === 'environments' ? (
           <EnvironmentsTab />
         ) : threadId !== null && selected !== null ? (
+          // Keyed by thread: another thread from the rail gets its own composer draft, scroll position and dialogs.
           <PersistentAgentThreadView
+            key={threadId}
             threadId={threadId}
             onBack={() => selectThread(null)}
             onOpenPairing={setResumeAgentId}

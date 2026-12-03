@@ -171,6 +171,25 @@ describe('AgentsEnvironmentsView', () => {
     expect(useNavigationStore.getState().agentsEnvThreadId).toBe('th_g');
   });
 
+  it('switching threads from the rail starts the next thread with an empty composer and its own view', async () => {
+    const home = makeThread();
+    const group = makeThread({ id: 'th_g', kind: 'group', title: 'Launch plan', homeAgentId: null });
+    listAgentsQuery.mockResolvedValue([makeAgent()]);
+    listThreadsQuery.mockResolvedValue([home, group]);
+    seed([makeAgent()], 'ready', [home, group]);
+    useNavigationStore.setState({ agentsEnvThreadId: 'a1' });
+    teardown = usePersistentAgentsStore.getState().init();
+    render(<AgentsEnvironmentsView />);
+    const first = await screen.findByTestId('persistent-agent-thread');
+    fireEvent.change(screen.getByTestId('thread-composer-input'), { target: { value: 'a private note for a1' } });
+    expect(screen.getByTestId('thread-composer-input')).toHaveValue('a private note for a1');
+    act(() => {
+      useNavigationStore.setState({ agentsEnvThreadId: 'th_g' });
+    });
+    await waitFor(() => expect(screen.getByTestId('persistent-agent-thread')).not.toBe(first));
+    expect(screen.getByTestId('thread-composer-input')).toHaveValue('');
+  });
+
   it('another account\'s agent still opens its home thread, read-only, saying it belongs to another account', async () => {
     const other = makeThread({ otherAccount: true });
     listAgentsQuery.mockResolvedValue([makeAgent()]);
