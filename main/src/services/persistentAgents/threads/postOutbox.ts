@@ -32,10 +32,11 @@
  * signed in, the transport refuses calls, the feed has not established the account's epoch yet, or threads are
  * switched off on the server.
  *
- * Timers: the 5 s sweep runs only while posts can be sent. Signed out, the transport closed, or threads switched
- * off on the server, no timer runs at all; a kick (a sign-in or availability change, the feed applying a snapshot
- * that says threads are back, a new post) re-arms it. While the transport is blocked until a known time, one
- * wake-up then.
+ * Timers: the 5 s sweep runs only while posts can be sent. Signed out, the transport closed, the kill switch set,
+ * or threads switched off on the server, no timer runs at all (a change to one of these while the sweep is armed
+ * stops it at the next sweep or run); a kick (a sign-in or availability change, the feed applying a snapshot that
+ * says threads are back, a new post) re-arms it. While the transport is blocked until a known time, one wake-up
+ * then.
  */
 import { isHomeThreadId, type ThreadRecordView } from '../../../../../shared/types/relayProtocol';
 import { isConnectorCallable } from '../../../../../shared/types/persistentAgents';
@@ -168,19 +169,27 @@ export class PostOutbox {
     this.rerun = false;
   }
 
-  /** Every 5 s: a run when this account has posts waiting (a cheap read, no write, otherwise). */
+  /**
+   * Every 5 s: a run when this account has posts waiting (a cheap read, no write, otherwise). A sweep that runs
+   * nothing re-evaluates the timer itself, since only a run re-arms it otherwise: threads switched off on the
+   * server, the kill switch set or the transport closing while nothing is pending stop the sweep here.
+   */
   sweep(): void {
-    if (!this.started || this.inFlight !== null || !this.deps.isRunning() || this.deps.isThreadsKilled()) return;
+    if (!this.started || this.inFlight !== null) return;
+    if (this.sweepFindsPending()) this.kick();
+    else this.rearm();
+  }
+
+  private sweepFindsPending(): boolean {
+    if (!this.deps.isRunning() || this.deps.isThreadsKilled()) return false;
     const id = this.deps.transport.identity();
-    if (id === null) return;
-    let pending: boolean;
+    if (id === null) return false;
     try {
-      pending = this.deps.store.hasPendingThreadPosts(storeIdentity(id));
+      return this.deps.store.hasPendingThreadPosts(storeIdentity(id));
     } catch (err) {
       this.deps.logger.warn('[persistent-agents] post sweep failed', { error: errorName(err) });
-      return;
+      return false;
     }
-    if (pending) this.kick();
   }
 
   /** A new post, or the feed applied something: run now; coalesces with a run in flight (one rerun). */

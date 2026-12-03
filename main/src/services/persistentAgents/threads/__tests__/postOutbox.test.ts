@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { THREAD_BAND_PENDING, THREAD_BAND_SEQUENCED } from '../../../../../../shared/types/persistentAgents';
 import { FakeThreadsRelay } from '../../connectors/bridge/__tests__/fakeThreadsRelay';
 import { THREADS_ERROR_CODES as CODE, THREADS_ROUTE_NAMES as ROUTE } from '../../threadsContract';
-import { POST_FAILURE_COPY, POST_LEASE_MS } from '../postOutbox';
+import { POST_FAILURE_COPY, POST_LEASE_MS, POST_SWEEP_MS } from '../postOutbox';
 import { OUTCOME_UNKNOWN_POST_ERROR } from '../../../../orchestrator/persistentAgents/store/postWrites';
 import {
   AGENT_A,
@@ -221,14 +221,44 @@ describe('PostOutbox: timers', () => {
       expect(m.outbox._timer()).toEqual({ kind: 'periodic' });
       expect(vi.getTimerCount()).toBe(1);
 
-      // Threads switched off on the server, as the feed records it: the next run drops the sweep.
+      // Threads switched off on the server, as the feed records it (the feed does not kick the outbox, and nothing
+      // is pending): the next sweep finds it and drops itself.
       m.feed.start();
       await m.feed.runNow();
       relay.threadsEnabled = false;
       await m.feed.runNow();
-      expect(await m.outbox.runNow()).toMatchObject({ outcome: 'paused', reason: 'threads_disabled' });
+      expect(m.store.getThreadsFeedState(m.identity)?.threads_enabled).toBe(0);
+      expect(m.outbox._timer()).toEqual({ kind: 'periodic' });
+      const before = routesSince(relay, m.device.deviceId, 0).length;
+      await vi.advanceTimersByTimeAsync(POST_SWEEP_MS);
       expect(m.outbox._timer()).toEqual({ kind: 'none' });
       expect(vi.getTimerCount()).toBe(0);
+      await vi.advanceTimersByTimeAsync(10 * POST_SWEEP_MS);
+      expect(routesSince(relay, m.device.deviceId, 0)).toHaveLength(before);
+    } finally {
+      m.feed.stop();
+      m.outbox.stop();
+      m.raw.close();
+    }
+  });
+
+  it('the kill switch set at runtime with nothing pending: the next sweep drops itself; a kick after it is cleared re-arms', async () => {
+    const m = makeMachine(relay, clock, {
+      name: 'killed', outbox: { setInterval: (fn, ms) => setInterval(fn, ms), clearInterval: (t) => clearInterval(t) },
+    });
+    try {
+      m.feed.start();
+      await m.feed.runNow();
+      m.outbox.start();
+      expect(m.outbox._timer()).toEqual({ kind: 'periodic' });
+      expect(vi.getTimerCount()).toBe(1);
+      m.env.killed = true;
+      await vi.advanceTimersByTimeAsync(POST_SWEEP_MS);
+      expect(m.outbox._timer()).toEqual({ kind: 'none' });
+      expect(vi.getTimerCount()).toBe(0);
+      m.env.killed = false;
+      await m.outbox.runNow();
+      expect(m.outbox._timer()).toEqual({ kind: 'periodic' });
     } finally {
       m.feed.stop();
       m.outbox.stop();
