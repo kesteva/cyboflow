@@ -624,6 +624,78 @@ describe('ThreadFeed: cadence', () => {
     expect(feed._state().timer).toEqual({ kind: 'periodic' });
   });
 
+  it('threads switched off and the state check failing: the wake-up waits out the failure backoff, not the timer floor', async () => {
+    feed.start();
+    await vi.advanceTimersByTimeAsync(1_000);
+    relay.threadsEnabled = false;
+    await vi.advanceTimersByTimeAsync(FEED_ACTIVE_POLL_MS);
+    expect(feed._state().lastResult).toEqual({ outcome: 'paused', reason: 'threads_disabled' });
+    const states = (): number => asked().filter((r) => r === ROUTE.getState).length;
+    const before = states();
+
+    // Every state check from here fails at the network.
+    relay.inject({ route: ROUTE.getState, deviceId: cm.device.deviceId, times: 10 }, { kind: 'network' });
+    await vi.advanceTimersByTimeAsync(FEED_DISABLED_RECHECK_MS);
+    expect(states()).toBe(before + 1);
+    expect(feed._state().lastResult?.outcome).toBe('failed');
+    const firstRetry = feed._state().nextDueAt;
+    expect(firstRetry).toBeGreaterThan(Date.now() + 1_000);
+    expect(feed._state().timer).toEqual({ kind: 'at', atMs: firstRetry });
+
+    // Not one more check before the backoff has elapsed (the timer floor is 1 s).
+    await vi.advanceTimersByTimeAsync(firstRetry - Date.now() - 1);
+    expect(states()).toBe(before + 1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(states()).toBe(before + 2);
+
+    // The next failure backs off again, and the wake-up follows it.
+    const secondRetry = feed._state().nextDueAt;
+    expect(secondRetry - Date.now()).toBeGreaterThan(1_000);
+    expect(feed._state().timer).toEqual({ kind: 'at', atMs: secondRetry });
+    await vi.advanceTimersByTimeAsync(secondRetry - Date.now() - 1);
+    expect(states()).toBe(before + 2);
+  });
+
+  it('threads off in the store before any state check, which fails: no state check every second', async () => {
+    feed.start();
+    await vi.advanceTimersByTimeAsync(1_000);
+    relay.threadsEnabled = false;
+    await vi.advanceTimersByTimeAsync(FEED_ACTIVE_POLL_MS);
+    expect(feed._state().lastResult).toEqual({ outcome: 'paused', reason: 'threads_disabled' });
+    // An app restart: a new feed over the same store has no recheck time in memory, only the stored row saying off.
+    feed.stop();
+    const restarted = new ThreadFeed({
+      store: cm.store,
+      transport: cm.switcher.transport,
+      isRunning: () => env.running,
+      isThreadsKilled: () => env.killed,
+      now: () => new Date(Date.now()),
+      setInterval: (fn, ms) => setInterval(fn, ms),
+      clearInterval: (t) => clearInterval(t),
+      logger: cm.logger,
+      captureSeamError: () => undefined,
+    });
+    try {
+      const states = (): number => asked().filter((r) => r === ROUTE.getState).length;
+      const before = states();
+      relay.inject({ route: ROUTE.getState, deviceId: cm.device.deviceId, times: 10 }, { kind: 'network' });
+      restarted.start();
+      expect(restarted._state().timer).toEqual({ kind: 'at', atMs: Date.now() });
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(states()).toBe(before + 1);
+      expect(restarted._state().lastResult?.outcome).toBe('failed');
+      const retry = restarted._state().nextDueAt;
+      expect(retry).toBeGreaterThan(Date.now() + 1_000);
+      expect(restarted._state().timer).toEqual({ kind: 'at', atMs: retry });
+      await vi.advanceTimersByTimeAsync(retry - Date.now() - 1);
+      expect(states()).toBe(before + 1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(states()).toBe(before + 2);
+    } finally {
+      restarted.stop();
+    }
+  });
+
   it('stop() leaves no timers', async () => {
     feed.start();
     await vi.advanceTimersByTimeAsync(3_000);

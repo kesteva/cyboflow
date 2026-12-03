@@ -315,8 +315,10 @@ export class ThreadFeed {
         // an unreadable store keeps the tick: the run reports it
       }
       if (off) {
-        const at = this.disabled !== null && this.disabled.key === key ? this.disabled.recheckAt : this.nowMs();
-        this.timer.set({ kind: 'at', atMs: at });
+        // The wake-up kicks a run, which does not consult nextDueAt itself: a failed state check's backoff
+        // (nextDueAt) must hold the wake-up back, or a failing check would repeat at the timer's floor.
+        const recheckAt = this.disabled !== null && this.disabled.key === key ? this.disabled.recheckAt : this.nowMs();
+        this.timer.set({ kind: 'at', atMs: Math.max(recheckAt, this.nextDueAt) });
         return;
       }
     }
