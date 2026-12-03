@@ -429,4 +429,89 @@ describe('answers to a call (account state, a thread change) are conditional on 
       .toBe(true);
     expect(thread(G1)).toMatchObject({ title: 'Mine', archived: 0 });
   });
+
+  const members = (id: string): Array<[string, number]> => store.listThreadMemberRows([id]).map((m) => [m.agent_id, m.joined_seq]);
+  const roundCols = (id: string): Record<string, unknown> =>
+    raw.prepare('SELECT round, auto_used, turn_limit, paused, held_count FROM persistent_agent_threads WHERE id = ?').get(id) as Record<string, unknown>;
+  const joined = summary(G1, {
+    head: { epoch: 1, seq: 4 },
+    members: [{ agentId: AGENT_A, joinedSeq: 0 }, { agentId: AGENT_B, joinedSeq: 4 }],
+    round: { round: 2, autoUsed: 3, limit: 9, paused: true, heldCount: 2 },
+  });
+
+  describe('a membership answer (applyThreadMembershipAnswer)', () => {
+    it('applies the members, round, pause and held count when the cursor and epoch are the ones held when it was sent', async () => {
+      await seed();
+      expect(await store.applyThreadMembershipAnswer(IDENTITY, 1, joined, { cursor: cursor(1, 10) })).toBe(true);
+      expect(members(G1)).toEqual([[AGENT_A, 0], [AGENT_B, 4]]);
+      expect(roundCols(G1)).toEqual({ round: 2, auto_used: 3, turn_limit: 9, paused: 1, held_count: 2 });
+      expect(thread(G1)).toMatchObject({ head_seq: 4 });
+    });
+
+    it('the feed moved while the call was out: not written, the newer state the feed brought stays', async () => {
+      await seed();
+      const sentAt = { cursor: cursor(1, 10) };
+      // Another machine removed B again, and the feed applied it before this machine's add answer came back.
+      await store.applyThreadsFeedPage(IDENTITY, {
+        cursor: cursor(1, 11), more: false,
+        rows: [{ type: 'thread', changeSeq: 11, thread: summary(G1, { head: { epoch: 1, seq: 5 }, round: { round: 3, autoUsed: 0, limit: 6, paused: false, heldCount: 0 } }) }],
+      }, sentAt);
+      expect(await store.applyThreadMembershipAnswer(IDENTITY, 1, joined, sentAt)).toBe(false);
+      expect(members(G1)).toEqual([[AGENT_A, 0]]);
+      expect(roundCols(G1)).toEqual({ round: 3, auto_used: 0, turn_limit: 6, paused: 0, held_count: 0 });
+    });
+
+    it('another epoch, another account\'s thread, or a deleted thread: not written', async () => {
+      await seed();
+      await store.applyThreadsSnapshot(OTHER_IDENTITY, snapshot(1, 1, { threads: [summary(G2)] }), { cursor: null });
+      const before = JSON.stringify([members(G1), roundCols(G1), members(G2), roundCols(G2)]);
+      expect(await store.applyThreadMembershipAnswer(IDENTITY, 2, joined, { cursor: cursor(1, 10) })).toBe(false);
+      expect(await store.applyThreadMembershipAnswer(IDENTITY, 1, { ...joined, threadId: G2 }, { cursor: cursor(1, 10) })).toBe(false);
+      expect(JSON.stringify([members(G1), roundCols(G1), members(G2), roundCols(G2)])).toBe(before);
+      raw.prepare('UPDATE persistent_agent_threads SET deleted_at = ? WHERE id = ?').run(NOW, G1);
+      expect(await store.applyThreadMembershipAnswer(IDENTITY, 1, joined, { cursor: cursor(1, 10) })).toBe(false);
+      expect(members(G1)).toEqual([[AGENT_A, 0]]);
+    });
+  });
+
+  describe('a Continue answer (applyThreadRoundAnswer)', () => {
+    const opened = { round: 3, autoUsed: 0, limit: 8, paused: false, heldCount: 0 };
+    async function seedPaused(): Promise<void> {
+      await store.applyThreadsSnapshot(IDENTITY, snapshot(1, 10, {
+        threads: [summary(G1, { round: { round: 2, autoUsed: 6, limit: 6, paused: true, heldCount: 3 } })],
+      }), { cursor: null });
+    }
+
+    it('applies the round, turns used, limit, pause and held count when the cursor and epoch are the ones held', async () => {
+      await seedPaused();
+      expect(await store.applyThreadRoundAnswer(IDENTITY, 1, G1, opened, { cursor: cursor(1, 10) })).toBe(true);
+      expect(roundCols(G1)).toEqual({ round: 3, auto_used: 0, turn_limit: 8, paused: 0, held_count: 0 });
+    });
+
+    it('the feed moved while the call was out: not written', async () => {
+      await seedPaused();
+      const sentAt = { cursor: cursor(1, 10) };
+      await store.applyThreadsFeedPage(IDENTITY, {
+        cursor: cursor(1, 11), more: false,
+        rows: [{ type: 'thread', changeSeq: 11, thread: summary(G1, { round: { round: 4, autoUsed: 6, limit: 6, paused: true, heldCount: 1 } }) }],
+      }, sentAt);
+      expect(await store.applyThreadRoundAnswer(IDENTITY, 1, G1, opened, sentAt)).toBe(false);
+      expect(roundCols(G1)).toEqual({ round: 4, auto_used: 6, turn_limit: 6, paused: 1, held_count: 1 });
+    });
+
+    it('another epoch, another account\'s thread, a deleted thread, or a round below the stored one: not written', async () => {
+      await seedPaused();
+      await store.applyThreadsSnapshot(OTHER_IDENTITY, snapshot(1, 1, {
+        threads: [summary(G2, { round: { round: 2, autoUsed: 6, limit: 6, paused: true, heldCount: 3 } })],
+      }), { cursor: null });
+      const paused = { round: 2, auto_used: 6, turn_limit: 6, paused: 1, held_count: 3 };
+      expect(await store.applyThreadRoundAnswer(IDENTITY, 2, G1, opened, { cursor: cursor(1, 10) })).toBe(false);
+      expect(await store.applyThreadRoundAnswer(IDENTITY, 1, G2, opened, { cursor: cursor(1, 10) })).toBe(false);
+      expect(await store.applyThreadRoundAnswer(IDENTITY, 1, G1, { ...opened, round: 1 }, { cursor: cursor(1, 10) })).toBe(false);
+      expect([roundCols(G1), roundCols(G2)]).toEqual([paused, paused]);
+      raw.prepare('UPDATE persistent_agent_threads SET deleted_at = ? WHERE id = ?').run(NOW, G1);
+      expect(await store.applyThreadRoundAnswer(IDENTITY, 1, G1, opened, { cursor: cursor(1, 10) })).toBe(false);
+      expect(roundCols(G1)).toEqual(paused);
+    });
+  });
 });
