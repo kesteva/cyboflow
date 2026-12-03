@@ -635,6 +635,39 @@ describe('PersistentAgentThreadView', () => {
       expect(screen.queryByText('body 551')).toBeNull();
     });
 
+    it('a sync of more than a page of new messages keeps the loaded messages and the reader\'s place in them', async () => {
+      getThreadQuery.mockResolvedValue(page(run(951, 1000), { hasMore: true }));
+      await mount();
+      await screen.findByText('body 1000');
+      act(() => {
+        usePersistentAgentsStore.setState((st) => ({
+          threads: { ...st.threads, a1: { ...st.threads.a1, messages: run(1, 1000), hasMore: false } },
+        }));
+      });
+      const log = screen.getByRole('log');
+      await waitFor(() => expect(countBubbles(log)).toBe(400));
+      fireEvent.click(screen.getByTestId('thread-load-earlier'));
+      await screen.findByText('body 551');
+      const firstShown = (): string | undefined => log.querySelector<HTMLElement>('[data-message-id]')?.dataset.messageId;
+      expect(firstShown()).toBe('m551');
+
+      // 120 records land in one thread sync: the newest page holds 50 of them, the store reads back over the rest.
+      const all = run(1, 1120);
+      getThreadQuery.mockImplementation(async (q: { before?: string; limit: number }) => {
+        const end = q.before === undefined ? all.length : all.findIndex((m) => m.id === q.before);
+        const start = Math.max(0, end - q.limit);
+        return page(all.slice(start, end), { hasMore: start > 0 });
+      });
+      act(() => threadHandlers?.onData({ agentId: 'a1', threadId: 'a1', kind: 'messages', messageIds: [] }));
+      await waitFor(() => expect(screen.getByTestId('thread-jump-latest')).toHaveTextContent('170 newer'));
+      expect(usePersistentAgentsStore.getState().threads.a1.messages).toHaveLength(1120);
+      expect(usePersistentAgentsStore.getState().threads.a1.hasMore).toBe(false);
+      // The reader is still where they were: the same first message, the same window.
+      expect(firstShown()).toBe('m551');
+      expect(countBubbles(log)).toBe(400);
+      expect(screen.queryByTestId('thread-load-earlier')).not.toBeNull();
+    });
+
     it('draws explicit rows for deleted, expired and unreadable ranges', async () => {
       getThreadQuery.mockResolvedValue(
         page([mk(1), mk(6), mk(10), mk(14)], {

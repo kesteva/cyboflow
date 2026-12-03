@@ -524,7 +524,7 @@ describe('persistentAgentsStore: threads', () => {
     expect(t.hasMore).toBe(false);
   });
 
-  it('a refetch that leaves a hole discards the cache (by order key, not clock)', async () => {
+  it('a refetch whose hole cannot be read back (nothing older comes) restarts from the newest page (by order key, not clock)', async () => {
     getThreadQuery.mockResolvedValue(page([mk(1), mk(2), mk(3)]));
     store.getState().openThread('a1');
     await advance(0);
@@ -535,6 +535,51 @@ describe('persistentAgentsStore: threads', () => {
     const t = store.getState().threads.a1;
     expect(t.messages).toHaveLength(50);
     expect(t.messages[0].id).toBe('m10');
+    expect(t.hasMore).toBe(true);
+  });
+
+  it('more than a page of new messages in one sync: reads back to the newest held, keeping the loaded history', async () => {
+    // 60 messages loaded (the newest page and one older page), nothing older left.
+    getThreadQuery.mockResolvedValue(page(Array.from({ length: 60 }, (_, i) => mk(1 + i))));
+    store.getState().openThread('a1');
+    await advance(0);
+    expect(store.getState().threads.a1.messages).toHaveLength(60);
+    // A thread sync lands 120 new records (seqs 61 to 180): the newest page holds 50 of them.
+    getThreadQuery.mockReset();
+    getThreadQuery
+      .mockResolvedValueOnce(page(Array.from({ length: 50 }, (_, i) => mk(131 + i)), true))
+      // The page back reaches into what is held (m51 to m130), so the two join with no hole between them.
+      .mockResolvedValueOnce(page(Array.from({ length: 80 }, (_, i) => mk(51 + i)), true));
+    threadHandlers?.onData({ agentId: 'a1', threadId: 'a1', kind: 'messages', messageIds: [] });
+    await advance(200);
+    expect(getThreadQuery.mock.calls.map((c) => c[0])).toEqual([
+      { threadId: 'a1', limit: THREAD_PAGE_SIZE },
+      { threadId: 'a1', before: 'm131', limit: 200 },
+    ]);
+    const t = store.getState().threads.a1;
+    expect(t.messages.map((m) => m.id)).toEqual(Array.from({ length: 180 }, (_, i) => `m${1 + i}`));
+    // What was held already said nothing older is left: that still holds.
+    expect(t.hasMore).toBe(false);
+  });
+
+  it('reads back at most the render window: past it the cache restarts from the newest 400', async () => {
+    getThreadQuery.mockResolvedValue(page([mk(1), mk(2)]));
+    store.getState().openThread('a1');
+    await advance(0);
+    // 500 new records after the two held; every read back returns the next older 200 (or fewer).
+    const all = Array.from({ length: 500 }, (_, i) => mk(3 + i));
+    getThreadQuery.mockReset();
+    getThreadQuery.mockImplementation(async (q: { before?: string; limit: number }) => {
+      const end = q.before === undefined ? all.length : all.findIndex((m) => m.id === q.before);
+      const start = Math.max(0, end - q.limit);
+      return page(all.slice(start, end), start > 0);
+    });
+    threadHandlers?.onData({ agentId: 'a1', threadId: 'a1', kind: 'messages', messageIds: [] });
+    await advance(200);
+    expect(getThreadQuery.mock.calls.map((c) => (c[0] as { limit: number }).limit)).toEqual([50, 200, 150]);
+    const t = store.getState().threads.a1;
+    expect(t.messages).toHaveLength(400);
+    expect(t.messages[0].id).toBe('m103');
     expect(t.hasMore).toBe(true);
   });
 

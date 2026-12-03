@@ -16,6 +16,7 @@ import { errorText } from '../utils/errorText';
 import { openResilientSubscription } from './agentThreadStore';
 import { useConfigStore } from './configStore';
 import { useNavigationStore } from './navigationStore';
+import { RENDER_WINDOW } from '../components/agentsEnv/threadWindow';
 import {
   DISABLED_PERSISTENT_AGENTS_STATUS,
   THREAD_BAND_PENDING,
@@ -53,8 +54,10 @@ import type {
   VerifyResult,
 } from '../components/agentsEnv/types';
 
-/** First page of a thread, and every older page (design 6.5: a first page of 50). */
+/** First page of a thread, and every older page: 50 messages. */
 export const THREAD_PAGE_SIZE = 50;
+/** The largest page asked for while reading back over a large thread sync (the router's page limit). */
+export const THREAD_FILL_PAGE_MAX = 200;
 export const SIGNAL_DEBOUNCE_MS = 150;
 const MARK_READ_DEBOUNCE_MS = 300;
 export const EARLIER_PAUSED_COPY = 'Earlier messages load when threads resume.';
@@ -179,6 +182,24 @@ export function mergeThreadMessages(
  * A post still waiting to be sequenced is ignored for the hole check (its key sorts after every sequenced record);
  * a stopped post is not, since main keys it at the place it had among the sequenced records.
  */
+/**
+ * Whether the newest page stops short of the newest settled message held (more new messages arrived than one page
+ * holds): merged as it is it would leave a hole between them. Posts still waiting are ignored, as in
+ * {@link reconcileLatestPage}.
+ */
+export function latestPageLeavesHole(held: readonly ThreadMessage[], page: readonly ThreadMessage[], pageHasMore: boolean): boolean {
+  if (!pageHasMore || page.length === 0) return false;
+  let newestSettled: ThreadMessage | undefined;
+  for (const m of held) {
+    if (sortsAsPending(m)) continue;
+    if (newestSettled === undefined || compareThreadMessages(m, newestSettled) > 0) newestSettled = m;
+  }
+  if (newestSettled === undefined) return false;
+  let oldestIncoming = page[0];
+  for (const m of page) if (compareThreadMessages(m, oldestIncoming) < 0) oldestIncoming = m;
+  return compareThreadMessages(oldestIncoming, newestSettled) > 0;
+}
+
 export function reconcileLatestPage(
   held: readonly ThreadMessage[],
   page: readonly ThreadMessage[],
@@ -298,17 +319,40 @@ export const usePersistentAgentsStore = create<PersistentAgentsState>((set, get)
     const r = threadRt.get(threadId);
     if (!r || r.refs === 0) return;
     const mySeq = ++r.seq;
+    const stale = (): boolean => {
+      const live = threadRt.get(threadId);
+      return tornDown || !live || live.refs === 0 || live.seq !== mySeq;
+    };
     try {
       const page = await trpc.cyboflow.persistentAgents.getThread.query({ threadId, limit: THREAD_PAGE_SIZE });
-      const live = threadRt.get(threadId);
-      if (tornDown || !live || live.refs === 0 || live.seq !== mySeq) return;
+      if (stale()) return;
+      // More new messages than one page (a large thread sync): read back to the newest message held, up to the
+      // render window, so the messages loaded and the reader's place in them are kept instead of a hole.
+      let incoming = page.messages;
+      let incomingHasMore = page.hasMore;
+      while (
+        incoming.length < RENDER_WINDOW &&
+        latestPageLeavesHole(get().threads[threadId]?.messages ?? [], incoming, incomingHasMore)
+      ) {
+        const oldest = [...incoming].sort(compareThreadMessages)[0];
+        const older = await trpc.cyboflow.persistentAgents.getThread.query({
+          threadId,
+          before: oldest.id,
+          limit: Math.min(THREAD_FILL_PAGE_MAX, RENDER_WINDOW - incoming.length),
+        });
+        if (stale()) return;
+        const merged = mergeThreadMessages(incoming, older.messages);
+        incomingHasMore = older.hasMore;
+        if (merged.length === incoming.length) break;
+        incoming = merged;
+      }
       patchThread(threadId, (prev) => {
         const pageStatus = page.status ?? null;
         const { messages, hasMore } = reconcileLatestPage(
           prev?.messages ?? [],
-          page.messages,
-          page.hasMore,
-          prev?.hasMore ?? page.hasMore,
+          incoming,
+          incomingHasMore,
+          prev?.hasMore ?? incomingHasMore,
         );
         return {
           messages,
@@ -324,8 +368,7 @@ export const usePersistentAgentsStore = create<PersistentAgentsState>((set, get)
         };
       });
     } catch (e) {
-      const live = threadRt.get(threadId);
-      if (tornDown || !live || live.refs === 0 || live.seq !== mySeq) return;
+      if (stale()) return;
       patchThread(threadId, (prev) => ({
         messages: prev?.messages ?? [],
         hasMore: prev?.hasMore ?? false,
