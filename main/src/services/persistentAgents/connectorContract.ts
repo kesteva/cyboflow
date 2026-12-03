@@ -1,6 +1,7 @@
 import type { LoggerLike } from '../../orchestrator/types';
 import type { CloudAccountHandle } from '../cloud/cloudAccountHandle';
 import type { ThreadsTransport } from './threadsContract';
+import type { RelayThreadsDoorbellFrame } from '../../../../shared/types/relayProtocol';
 import type {
   ActivityType, ConnectionInput, ConnectionState, ConnectorAvailability, ConnectorDefinition, ConnectorKind,
   ControlVerb, MessageKind, NativeRemoteSelection, PairingPayload, PersistentAgentTransport, PersistentAgentVendor,
@@ -233,6 +234,15 @@ export interface ConnectorWiringContext {
   isRunning(): boolean;
   logger: LoggerLike;
   captureSeamError(seam: string, err: unknown, tags?: Record<string, string>): void;
+  /**
+   * The account-wide thread doorbell. Absent (as today): the doorbell keeps to the connection socket. When
+   * wanted() returns true the doorbell opens the account's thread socket instead and hands each thread frame,
+   * and null on every (re)open, to onRing (the thread feed's cue). Read on every reconcile.
+   */
+  threadsDoorbell?: {
+    wanted(): boolean;
+    onRing(frame: RelayThreadsDoorbellFrame | null): void;
+  };
 }
 
 /** start()/stop() idempotent AND restartable; stop() synchronous (quit drain). */
@@ -241,4 +251,11 @@ export interface ConnectorWiring {
   stop(): void;
   /** The thread API transport, when this wiring provides one (the Bridge, when a cloud account handle exists). */
   threads?: ThreadsTransport;
+  /** The account-wide thread doorbell's controls, when this wiring has a doorbell. */
+  threadsDoorbell?: {
+    /** threadsDoorbell.wanted() may have changed: open or close the thread socket now. */
+    changed(): void;
+    /** The thread socket is open (the feed then only needs its slow head check). */
+    isOpen(): boolean;
+  };
 }

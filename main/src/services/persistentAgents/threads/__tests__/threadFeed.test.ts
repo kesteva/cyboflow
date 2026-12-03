@@ -355,6 +355,26 @@ describe('ThreadFeed: identity, epoch and pauses', () => {
   });
 });
 
+describe('ThreadFeed: doorbell rings', () => {
+  it('a ring from the other machine\'s post brings the feed forward; a ring it already has is ignored', async () => {
+    m2.feed.start();
+    await m2.feed.runNow();
+    await m2.feed.noteThreadOpen(AGENT_A);
+    await m2.feed.runNow();
+    const off = relay.onDoorbell((f) => m2.feed.noteRing(f));
+    let from = relay.requests.length;
+    await userPost('from machine one');
+    await m2.feed.runNow();
+    expect(bodies(m2, AGENT_A)).toEqual(['from machine one']);
+    expect(routesSince(relay, m2.device.deviceId, from).filter((r) => r === ROUTE.syncThread)).toHaveLength(1);
+    from = relay.requests.length;
+    m2.feed.noteRing({ v: 2, epoch: relay.epoch, seq: relay.changeSeq });
+    await Promise.resolve();
+    expect(routesSince(relay, m2.device.deviceId, from)).toEqual([]);
+    off();
+  });
+});
+
 describe('ThreadFeed: cadence', () => {
   let feed: ThreadFeed;
   let env: { running: boolean; killed: boolean; doorbellOpen: boolean };

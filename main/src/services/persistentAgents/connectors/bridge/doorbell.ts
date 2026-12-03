@@ -3,6 +3,14 @@
  * the source of truth; a ring only kicks the pump early, and every (re)open sweeps all connections so
  * rings missed while disconnected cost nothing. Absent or failing, the Bridge keeps working by polling.
  *
+ * Two sockets, one at a time. The connection socket (/bridge/v1/doorbell) runs while this device has a Bridge
+ * connection of the signed-in account. The account-wide thread socket (/bridge/v2/doorbell) runs instead while
+ * the thread wiring wants it (DoorbellDeps.threads), whether or not this machine has a connection: its frames
+ * ({v: 2, epoch, seq}, seq = the account's change counter) and every (re)open go to the thread feed, which
+ * reads the feed every THREADS_DOORBELL_POLL_MS while this socket is open and at its usual rate otherwise.
+ * Either socket accepts both frame kinds of the protocol's union: a connection frame still kicks that
+ * connection, a thread frame still reaches the feed.
+ *
  * Lifecycle: pause()/resume() are reversible (Bridge stop/start); stop() is terminal (quit only).
  * Every teardown nulls the socket's handlers and clears every timer synchronously.
  */
@@ -24,7 +32,15 @@ import {
   DOORBELL_SWEEP_STAGGER_MS,
   RELAY_BASE_PATH,
 } from './constants';
-import { DOORBELL_CLOSE_DEVICE_REVOKED, RELAY_PROTOCOL_HEADER, RELAY_PROTOCOL_VERSION } from '../../../../../../shared/types/relayProtocol';
+import {
+  DOORBELL_CLOSE_DEVICE_REVOKED,
+  RELAY_PROTOCOL_HEADER,
+  RELAY_PROTOCOL_VERSION,
+  RELAY_THREADS_PROTOCOL_VERSION,
+  isThreadsDoorbellFrame,
+  threadsPath,
+  type RelayThreadsDoorbellFrame,
+} from '../../../../../../shared/types/relayProtocol';
 import type { DoorbellSocket, DoorbellSocketFactory } from './doorbellSocket';
 import type { RelayClient } from './relayClient';
 import { isSafeRelayOrigin } from './relayClient';
@@ -41,6 +57,14 @@ export interface DoorbellRuntime {
   readonly signal: AbortSignal;
 }
 
+/** The thread wiring's side of the account-wide socket. */
+export interface ThreadsDoorbellHooks {
+  /** Open the account-wide thread socket instead of the connection socket. Read on every reconcile. */
+  wanted(): boolean;
+  /** A thread frame, or null when the socket (re)opened (a sweep: read the feed). Must not throw. */
+  onRing(frame: RelayThreadsDoorbellFrame | null): void;
+}
+
 export interface DoorbellDeps {
   createSocket: DoorbellSocketFactory | null;
   cloud: Pick<CloudAccountHandle, 'getDevice' | 'getToken' | 'markRevoked'>;
@@ -53,6 +77,8 @@ export interface DoorbellDeps {
   reportConnectionGone(connectionId: string, reason: 'account_deleted'): void;
   /** Extra precondition (the Bridge start delay). */
   canRun?: () => boolean;
+  /** The account-wide thread socket; absent = the connection socket only. */
+  threads?: ThreadsDoorbellHooks;
   appVersion: string;
   logger: LoggerLike;
   now?: () => number;
@@ -68,8 +94,17 @@ function unrefTimer<T extends Timer>(t: T): T {
 
 /** wss://<origin host>/bridge/v1/doorbell (ws:// only for a loopback http origin). */
 export function doorbellUrl(origin: string): string | null {
+  return socketUrl(origin, `${RELAY_BASE_PATH}/doorbell`);
+}
+
+/** The account-wide thread socket: wss://<origin host>/bridge/v2/doorbell (ws:// only for a loopback http origin). */
+export function threadsDoorbellUrl(origin: string): string | null {
+  return socketUrl(origin, threadsPath('doorbell'));
+}
+
+function socketUrl(origin: string, path: string): string | null {
   if (!isSafeRelayOrigin(origin)) return null;
-  const u = new URL(`${RELAY_BASE_PATH}/doorbell`, origin);
+  const u = new URL(path, origin);
   u.protocol = u.protocol === 'https:' ? 'wss:' : 'ws:';
   return u.toString();
 }
@@ -85,7 +120,7 @@ export class Doorbell {
   private unexplained = 0;
   private disabledUntil = 0;
   private openedAt = 0;
-  private atConnect: { deviceId: string; accountId: string; origin: string } | null = null;
+  private atConnect: { deviceId: string; accountId: string; origin: string; threads: boolean } | null = null;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
   private livenessTimer: Timer | null = null;
   private backoffTimer: Timer | null = null;
@@ -109,6 +144,11 @@ export class Doorbell {
     return this.st === 'open';
   }
 
+  /** The account-wide thread socket is open (the thread feed then only needs its slow head check). */
+  threadsOpen(): boolean {
+    return this.st === 'open' && this.atConnect?.threads === true;
+  }
+
   /** Re-evaluates whether a socket should exist; opens/closes accordingly. Idempotent, never throws. */
   reconcile(): void {
     if (this.st === 'stopped' || this.st === 'paused' || this.reconciling) return;
@@ -126,6 +166,11 @@ export class Doorbell {
         return;
       }
       if (this.shouldRun()) {
+        if (this.socketKindStale()) {
+          // The thread wiring changed its mind: close this socket and open the other one.
+          this.teardown(DOORBELL_CLOSE_NORMAL, 'socket changed');
+          this.setState('off');
+        }
         if (this.st === 'off' || this.st === 'unavailable') void this.connect();
       } else if (this.st !== 'off') {
         this.teardown(DOORBELL_CLOSE_NORMAL, 'not needed');
@@ -180,11 +225,27 @@ export class Doorbell {
     });
   }
 
+  private threadsWanted(): boolean {
+    try {
+      return this.deps.threads?.wanted() === true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** A socket is open or opening for the kind the thread wiring no longer wants. */
+  private socketKindStale(): boolean {
+    if (this.st !== 'open' && this.st !== 'connecting') return false;
+    return this.atConnect !== null && this.atConnect.threads !== this.threadsWanted();
+  }
+
   private shouldRun(): boolean {
     if (this.deps.createSocket === null) return false;
     if (this.deps.canRun && !this.deps.canRun()) return false;
     if (this.disabledUntil > this.now()) return false;
     if (!OPERATIONAL.has(this.deps.runtime.status().state)) return false;
+    // The account-wide socket needs a signed-in device only; the connection socket needs a connection.
+    if (this.threadsWanted()) return this.deps.cloud.getDevice() !== null;
     return this.matchingHandles().length > 0;
   }
 
@@ -210,17 +271,18 @@ export class Doorbell {
       this.setState('off');
       return;
     }
-    const url = doorbellUrl(dev.origin);
+    const threads = this.threadsWanted();
+    const url = threads ? threadsDoorbellUrl(dev.origin) : doorbellUrl(dev.origin);
     if (url === null) {
       this.setState('unavailable');
       return;
     }
-    this.atConnect = { deviceId: dev.deviceId, accountId: dev.accountId, origin: dev.origin };
+    this.atConnect = { deviceId: dev.deviceId, accountId: dev.accountId, origin: dev.origin, threads };
     let s: DoorbellSocket;
     try {
       s = factory(url, {
         Authorization: `Bearer ${tok}`,
-        [RELAY_PROTOCOL_HEADER]: String(RELAY_PROTOCOL_VERSION),
+        [RELAY_PROTOCOL_HEADER]: String(threads ? RELAY_THREADS_PROTOCOL_VERSION : RELAY_PROTOCOL_VERSION),
         'Cyboflow-App-Version': this.deps.appVersion,
       });
     } catch {
@@ -251,7 +313,7 @@ export class Doorbell {
     this.setState('open');
     this.openedAt = this.now();
     this.unexplained = 0;
-    this.deps.logger.info('[bridge] doorbell open');
+    this.deps.logger.info('[bridge] doorbell open', { socket: this.atConnect?.threads ? 'threads' : 'connections' });
     if (this.pingTimer) clearInterval(this.pingTimer);
     this.pingTimer = unrefTimer(setInterval(() => {
       try {
@@ -286,6 +348,13 @@ export class Doorbell {
       return;
     }
     if (frame === null || typeof frame !== 'object') return;
+    if (isThreadsDoorbellFrame(frame)) {
+      if (frame.epoch < 1 || frame.seq < 0) return;
+      this.deps.logger.debug('[bridge] doorbell thread frame');
+      this.ringThreads({ v: 2, epoch: frame.epoch, seq: frame.seq });
+      return;
+    }
+    if ('v' in frame) return;
     const f = frame as { connectionId?: unknown; head?: unknown };
     if (typeof f.connectionId !== 'string' || f.connectionId.length === 0 || f.connectionId.length > MAX_FRAME_ID) return;
     if (typeof f.head !== 'number' || !Number.isSafeInteger(f.head) || f.head < 0) return;
@@ -295,7 +364,16 @@ export class Doorbell {
     this.deps.kick(localId);
   }
 
+  private ringThreads(frame: RelayThreadsDoorbellFrame | null): void {
+    try {
+      this.deps.threads?.onRing(frame);
+    } catch (e) {
+      this.deps.logger.warn('[bridge] doorbell thread ring failed', { error: e instanceof Error ? e.name : 'unknown' });
+    }
+  }
+
   private sweep(): void {
+    if (this.atConnect?.threads) this.ringThreads(null);
     this.matchingHandles().forEach((h, i) => {
       const t = unrefTimer(setTimeout(() => {
         this.sweepTimers.delete(t);

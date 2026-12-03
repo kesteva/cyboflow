@@ -141,6 +141,11 @@ export function createBridge(deps: CreateBridgeDeps): BridgeInstance {
       });
     },
     canRun: () => running && delayElapsed,
+    // Read through the context each time: absent (as today) means the connection socket only.
+    threads: {
+      wanted: () => ctx.threadsDoorbell?.wanted() === true,
+      onRing: (frame) => ctx.threadsDoorbell?.onRing(frame),
+    },
     appVersion: deps.appVersion,
     logger,
     now: deps.now,
@@ -225,5 +230,13 @@ export function wireBridgeConnector(ctx: ConnectorWiringContext, opts: WireBridg
     random: opts.random,
   });
   ctx.register({ definition: BRIDGE_DEFINITION, factory: () => bridge.connector });
-  return { start: () => bridge.start(), stop: () => bridge.stop(), threads: bridge.threads };
+  return {
+    start: () => bridge.start(),
+    stop: () => bridge.stop(),
+    threads: bridge.threads,
+    threadsDoorbell: {
+      changed: () => bridge.doorbell.reconcile(),
+      isOpen: () => bridge.doorbell.threadsOpen(),
+    },
+  };
 }

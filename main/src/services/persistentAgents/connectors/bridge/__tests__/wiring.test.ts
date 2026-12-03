@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { ConnectorWiring } from '../../../connectorContract';
+import type { ConnectorWiring, ConnectorWiringContext } from '../../../connectorContract';
 import { BRIDGE_DEFINITION } from '../descriptor';
 import { createNodeWebSocketFactory, type DoorbellSocketFactory } from '../doorbellSocket';
 import { wireBridgeConnector } from '../index';
@@ -48,6 +48,25 @@ describe('wireBridgeConnector', () => {
     expect(core.registrations).toEqual([]);
     expect(core.listenerCount()).toBe(0);
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('exposes the thread doorbell controls; the context hook opens the account-wide socket', async () => {
+    const { core, wiring: w } = setup();
+    const ctx: ConnectorWiringContext = core;
+    let wanted = false;
+    const rings: unknown[] = [];
+    ctx.threadsDoorbell = { wanted: () => wanted, onRing: (f) => { rings.push(f); } };
+    w.start();
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(FakeWebSocket.instances).toHaveLength(0);
+    expect(w.threadsDoorbell?.isOpen()).toBe(false);
+    wanted = true;
+    w.threadsDoorbell?.changed();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(FakeWebSocket.last().url).toBe('wss://cloud.test/bridge/v2/doorbell');
+    FakeWebSocket.last().serverOpen();
+    expect(w.threadsDoorbell?.isOpen()).toBe(true);
+    expect(rings).toEqual([null]);
   });
 
   it('registers BRIDGE_DEFINITION once', () => {

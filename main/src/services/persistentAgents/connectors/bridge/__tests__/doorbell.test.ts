@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { doorbellUrl } from '../doorbell';
+import type { RelayThreadsDoorbellFrame } from '../../../../../../../shared/types/relayProtocol';
+import type { ConnectorWiringContext } from '../../../connectorContract';
+import { doorbellUrl, threadsDoorbellUrl } from '../doorbell';
 import type { DoorbellSocketFactory } from '../doorbellSocket';
 import { FakeCloud, fakeDevice } from './fakeCloud';
 import { connectAgent, setupBridge, type BridgeHarness, type HarnessOptions } from './fakeCore';
@@ -308,5 +310,122 @@ describe('Doorbell', () => {
     expect(FakeWebSocket.instances).toHaveLength(0);
     expect(cloud.tokenCalls).toBe(tokenCalls);
     expect(relay.requests.length).toBe(requests);
+  });
+});
+
+describe('Doorbell: the account-wide thread socket', () => {
+  let rings: Array<RelayThreadsDoorbellFrame | null>;
+  let wanted: boolean;
+
+  function threadsHarness(o: HarnessOptions = {}): BridgeHarness {
+    harness(o);
+    rings = [];
+    wanted = true;
+    const ctx: ConnectorWiringContext = h.core;
+    ctx.threadsDoorbell = { wanted: () => wanted, onRing: (f) => { rings.push(f); } };
+    return h;
+  }
+
+  it('opens with zero Bridge connections when signed in, on the thread path with protocol 2', async () => {
+    threadsHarness();
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(FakeWebSocket.instances).toHaveLength(1);
+    const s = FakeWebSocket.last();
+    expect(s.url).toBe('wss://cloud.test/bridge/v2/doorbell');
+    expect(s.headers).toEqual({
+      Authorization: `Bearer ${h.cloud.token}`, 'Cyboflow-Relay-Protocol': '2', 'Cyboflow-App-Version': '9.9.9-test',
+    });
+    expect(threadsDoorbellUrl('http://localhost:8787')).toBe('ws://localhost:8787/bridge/v2/doorbell');
+    expect(threadsDoorbellUrl('http://example.com')).toBeNull();
+    expect(h.bridge.doorbell.threadsOpen()).toBe(false);
+    s.serverOpen();
+    expect(h.bridge.doorbell.threadsOpen()).toBe(true);
+    // The open is a sweep for the feed.
+    expect(rings).toEqual([null]);
+  });
+
+  it('a thread frame reaches the feed once; malformed ones are ignored; a connection frame still kicks', async () => {
+    threadsHarness();
+    const { relayId, row } = await connectAgent(h);
+    await vi.advanceTimersByTimeAsync(15_000);
+    const s = FakeWebSocket.last();
+    s.serverOpen();
+    rings.length = 0;
+    h.core.kicks.length = 0;
+    s.serverMessage(JSON.stringify({ v: 2, epoch: 3, seq: 41 }));
+    expect(rings).toEqual([{ v: 2, epoch: 3, seq: 41 }]);
+    for (const bad of [
+      { v: 2, epoch: '3', seq: 1 }, { v: 2, epoch: 3 }, { v: 2, epoch: 0, seq: 1 }, { v: 2, epoch: 1, seq: -1 },
+      { v: 3, epoch: 1, seq: 1 }, { v: 2, epoch: 1.5, seq: 1 },
+    ]) s.serverMessage(JSON.stringify(bad));
+    s.serverMessage('{nope');
+    expect(rings).toHaveLength(1);
+    s.serverMessage(JSON.stringify({ connectionId: relayId, head: 4 }));
+    expect(h.core.kicks).toEqual([row.connectionId]);
+  });
+
+  it('the connection socket also hands a thread frame to the feed', async () => {
+    threadsHarness();
+    wanted = false;
+    await connectAgent(h);
+    await vi.advanceTimersByTimeAsync(15_000);
+    const s = FakeWebSocket.last();
+    expect(s.url).toBe('wss://cloud.test/bridge/v1/doorbell');
+    s.serverOpen();
+    expect(rings).toEqual([]);
+    expect(h.bridge.doorbell.threadsOpen()).toBe(false);
+    s.serverMessage(JSON.stringify({ v: 2, epoch: 1, seq: 2 }));
+    expect(rings).toEqual([{ v: 2, epoch: 1, seq: 2 }]);
+  });
+
+  it('switching wanted() swaps the socket; with no connection it closes', async () => {
+    threadsHarness();
+    await connectAgent(h);
+    await vi.advanceTimersByTimeAsync(15_000);
+    const v2 = FakeWebSocket.last();
+    v2.serverOpen();
+    wanted = false;
+    h.bridge.doorbell.reconcile();
+    expect(v2.closedWith?.code).toBe(1000);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(FakeWebSocket.instances).toHaveLength(2);
+    expect(FakeWebSocket.last().url).toBe('wss://cloud.test/bridge/v1/doorbell');
+    FakeWebSocket.last().serverOpen();
+    wanted = true;
+    h.bridge.doorbell.reconcile();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(FakeWebSocket.instances).toHaveLength(3);
+    expect(FakeWebSocket.last().url).toBe('wss://cloud.test/bridge/v2/doorbell');
+  });
+
+  it('closes when the device signs out; pause and stop leave no timers', async () => {
+    threadsHarness();
+    await vi.advanceTimersByTimeAsync(15_000);
+    const s = FakeWebSocket.last();
+    s.serverOpen();
+    h.cloud.setState('locked');
+    expect(s.closedWith?.code).toBe(1000);
+    h.cloud.setState('ok');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(FakeWebSocket.instances).toHaveLength(2);
+    FakeWebSocket.last().serverOpen();
+    h.bridge.stop();
+    expect(vi.getTimerCount()).toBe(0);
+    h.bridge.start();
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(FakeWebSocket.instances).toHaveLength(3);
+    h.bridge.dispose();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('a throwing feed hook never breaks the socket', async () => {
+    threadsHarness();
+    const ctx: ConnectorWiringContext = h.core;
+    ctx.threadsDoorbell = { wanted: () => true, onRing: () => { throw new Error('boom'); } };
+    await vi.advanceTimersByTimeAsync(15_000);
+    const s = FakeWebSocket.last();
+    expect(() => s.serverOpen()).not.toThrow();
+    expect(() => s.serverMessage(JSON.stringify({ v: 2, epoch: 1, seq: 1 }))).not.toThrow();
+    expect(h.bridge.doorbell.state()).toBe('open');
   });
 });
