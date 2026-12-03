@@ -61,7 +61,7 @@ export interface PersistentAgentsFacade {
   /** Continue a paused thread; a thread shown neither paused nor holding anything is left alone. */
   continueThread(input: { threadId: string }): Promise<AgentThreadContinueOutcome>;
   /** "Move to thread…": an agent's message in its home thread into a group thread it is a member of. */
-  moveToThread(input: AgentThreadMoveInput): Promise<{ threadId: string; recordId: string }>;
+  moveToThread(input: AgentThreadMoveInput): Promise<{ threadId: string; recordId: string | null }>;
   /** The account's history option as this machine holds it (never throws a network error). */
   historyState(): AgentThreadsHistoryView;
   /** Read the account state from cyboflow cloud now (works without the entitlement). */

@@ -80,6 +80,11 @@ describe('deriveMessageReceipt', () => {
       .toMatchObject({ label: 'Waiting · finishing the switch to agent threads', tone: 'warning', canResend: false });
   });
 
+  it('a post the server took earlier but no longer holds (posted, no record) reads Sent, with no Resend', () => {
+    const m = makeUserPost({ band: THREAD_BAND_PENDING, postState: 'posted', deliveries: [] });
+    expect(deriveMessageReceipt(m, ctx)).toMatchObject({ label: 'Sent', canResend: false, tone: 'success' });
+  });
+
   it('a pending post whose sequenced copy has a delivery still reads from its post state first', () => {
     const m = makeUserPost({ postState: 'pending', band: THREAD_BAND_PENDING, deliveries: [makeDelivery({ state: 'picked_up' })] });
     expect(deriveMessageReceipt(m, ctx).label).toBe('Sending…');

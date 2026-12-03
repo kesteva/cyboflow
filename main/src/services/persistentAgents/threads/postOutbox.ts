@@ -19,6 +19,9 @@
  *   resend() makes it pending again.
  * - Transient failures retry with backoff (or the server's Retry-After); terminal failures keep the text with a
  *   reason, frozen at the place the post had.
+ * - A repeat whose record the relay no longer serves (cleared, expired or erased after it was taken, or a cut-over
+ *   re-post whose imported record is gone) is answered 400 invalid_request naming clientOpId: the post was taken
+ *   earlier, so it is settled as posted with no record (acceptedEarlier), never failed and never offered Resend.
  * - A post is only ever claimed under the account it was written under, and every send is pinned to that
  *   identity: nothing is sent under another account. Another account signing in pauses the first account's
  *   posts; they wait in place.
@@ -52,6 +55,7 @@ import {
   threadsWorkGate,
   type ThreadsWorkPauseReason,
 } from './threadsWork';
+import { acceptedEarlier } from './threadsErrors';
 
 export const POST_SWEEP_MS = 5_000;
 /** How long a claim holds a post: longer than a request may take. */
@@ -389,6 +393,10 @@ export class PostOutbox {
         }
         return failed(POST_FAILURE_COPY.missing);
       case 'invalid':
+        if (row.client_op_id !== null && acceptedEarlier(err, row.client_op_id)) {
+          await settle({ kind: 'accepted_unheld' });
+          return { next: true, sent: true };
+        }
         return failed(err.hasCode(CODE.message_too_large) ? POST_FAILURE_COPY.tooLarge : POST_FAILURE_COPY.invalid);
       case 'conflict':
         if (err.hasCode(CODE.thread_archived)) return failed(POST_FAILURE_COPY.archived);

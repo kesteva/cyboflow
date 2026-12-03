@@ -237,7 +237,7 @@ describe('fake thread store: posts and devices', () => {
     expect((await failure(post(acc, A, 'new'))).hasCode(CODE.thread_archived)).toBe(true);
   });
 
-  it('a retry after a lost response is answered from the dedupe while the thread is being deleted', async () => {
+  it('a post retry after a lost response is answered from the dedupe while the thread is being deleted; a membership retry is refused', async () => {
     const acc = await account([A, B]);
     await acc.d1.createThread({ threadId: G, clientOpId: op('ct'), title: 'Plan', memberAgentIds: [A, B], ...acc.w() });
     acc.relay.inject({ route: ROUTE.postMessage }, { kind: 'lost_response' });
@@ -250,12 +250,25 @@ describe('fake thread store: posts and devices', () => {
     expect(acc.relay.summary(G)?.deleting).toBe(true);
     const retry = await acc.d1.postMessage(G, { clientOpId: 'op-del', body: 'x', mentions: [], ...acc.w() });
     expect([retry.duplicate, retry.record.recordId]).toEqual([true, committed.recordId]);
-    expect((await acc.d1.addMember(G, { clientOpId: 'op-add', agentId: B, shareLast: 0, ...acc.w() })).duplicate).toBe(true);
+    // As the relay: a membership change (and a thread patch) re-checks that the thread takes changes before its dedupe.
+    expect((await failure(acc.d1.addMember(G, { clientOpId: 'op-add', agentId: B, shareLast: 0, ...acc.w() }))).hasCode(CODE.thread_deleting))
+      .toBe(true);
     expect((await failure(post(acc, G, 'new'))).hasCode(CODE.thread_deleting)).toBe(true);
     // once the thread is gone there is nothing left to answer with
     acc.relay.completeOperations();
     expect((await failure(acc.d1.postMessage(G, { clientOpId: 'op-del', body: 'x', mentions: [], ...acc.w() }))).hasCode(CODE.thread_deleted))
       .toBe(true);
+  });
+
+  it('a repeat whose record is no longer served is refused 400 invalid_request naming clientOpId', async () => {
+    const acc = await account([A, B]);
+    await post(acc, A, 'kept a week');
+    const committed = acc.relay.records(A).find((r) => r.sender.kind === 'user')!;
+    expect((await acc.d1.postMessage(A, { clientOpId: committed.clientOpId!, body: 'kept a week', mentions: [], ...acc.w() })).duplicate)
+      .toBe(true);
+    acc.relay.advance(8 * 24 * 60 * 60_000);
+    const refused = await failure(acc.d1.postMessage(A, { clientOpId: committed.clientOpId!, body: 'kept a week', mentions: [], ...acc.w() }));
+    expect([refused.code, refused.detailsOf(CODE.invalid_request)?.field]).toEqual([CODE.invalid_request, 'clientOpId']);
   });
 
   it('injected network failures and protocol errors apply nothing', async () => {

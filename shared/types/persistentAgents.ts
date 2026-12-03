@@ -863,7 +863,8 @@ export type CreateThreadResult = PersistentAgentsResult<{ threadId: string }>;
 export type DeleteThreadResult = PersistentAgentsResult<AgentThreadDeleteOutcome>;
 export type ContinueThreadResult = PersistentAgentsResult<AgentThreadContinueOutcome>;
 /** The record the move appended in the target thread. */
-export type MoveToThreadResult = PersistentAgentsResult<{ threadId: string; recordId: string }>;
+/** recordId is null when the move was taken earlier and its record is no longer held (a repeat after a lost answer). */
+export type MoveToThreadResult = PersistentAgentsResult<{ threadId: string; recordId: string | null }>;
 export type HistoryResult = PersistentAgentsResult<{ history: AgentThreadsHistoryView }>;
 export type DeleteHistoryResult = PersistentAgentsResult<{ opId: string; state: DeleteLedgerState }>;
 export type CredentialMutationResult = PersistentAgentsResult<{ credential: CredentialView }>;

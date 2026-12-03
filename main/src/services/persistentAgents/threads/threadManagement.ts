@@ -75,7 +75,7 @@ import {
   type ThreadsTransportIdentity,
 } from '../threadsContract';
 import type { ThreadDeletes } from './threadDeletes';
-import { THREADS_ACTION_COPY, threadsActionError } from './threadsErrors';
+import { THREADS_ACTION_COPY, acceptedEarlier, threadsActionError } from './threadsErrors';
 import { pinnedTo, storeIdentity, threadsWorkGate } from './threadsWork';
 
 /** How many times one action is sent when its answer is lost or the service is briefly unavailable. */
@@ -399,7 +399,7 @@ export class ThreadManagement {
    * Resolves with the record cyboflow cloud appended; the target thread's sync brings it to every machine that has
    * the thread open.
    */
-  async moveToThread(input: MoveToThreadInput): Promise<{ threadId: string; recordId: string }> {
+  async moveToThread(input: MoveToThreadInput): Promise<{ threadId: string; recordId: string | null }> {
     const mentions = [...input.mentions];
     if (!mentions.every(isAgentId) || new Set(mentions).size !== mentions.length || mentions.length > THREAD_MEMBERS_MAX) {
       throw new InvalidAgentInputError('Mention each agent of the thread at most once.');
@@ -422,8 +422,22 @@ export class ThreadManagement {
     const expect = this.expectation(identity);
     const clientOpId = moveRecordOpId(recordId, target.id, mentions);
     let res;
+    let attempts = 0;
     try {
-      res = await this.send(expect, (e) => this.deps.transport.moveRecord(target.id, { clientOpId, sourceRecordId: recordId, mentions, ...e }, call));
+      res = await this.send(expect, async (e) => {
+        attempts += 1;
+        try {
+          return await this.deps.transport.moveRecord(target.id, { clientOpId, sourceRecordId: recordId, mentions, ...e }, call);
+        } catch (err) {
+          // The same move (its id is derived from the record, the target and the mentions) was taken earlier and its
+          // record is no longer held. After an attempt of this call whose answer was lost, that was this move: done.
+          if (isThreadsTransportError(err) && acceptedEarlier(err, clientOpId)) {
+            if (attempts > 1) return null;
+            throw new ConnectorError('conflict', THREADS_ACTION_COPY.moveAlreadyDone, { code: CODE.invalid_request });
+          }
+          throw err;
+        }
+      });
     } catch (err) {
       // The agent left the target meanwhile (another computer removed it): say what to do, and let the feed show it.
       if (err instanceof ConnectorError && err.code === CODE.not_member) {
@@ -433,7 +447,7 @@ export class ThreadManagement {
       throw err;
     }
     this.deps.onChanged?.();
-    return { threadId: target.id, recordId: res.record.recordId };
+    return { threadId: target.id, recordId: res === null ? null : res.record.recordId };
   }
 
   /**

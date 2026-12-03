@@ -91,6 +91,23 @@ describe('PostOutbox: posting', () => {
     expect(localRows(m1, AGENT_A)[0]).toMatchObject({ id, band: THREAD_BAND_SEQUENCED, post_state: 'posted' });
   });
 
+  it('a lost post response whose record expired before the retry: settled as sent, never failed or offered Resend', async () => {
+    const id = await enqueue(m1, 'read already');
+    relay.inject({ route: ROUTE.postMessage, deviceId: m1.device.deviceId }, { kind: 'lost_response' });
+    expect(await m1.outbox.runNow()).toEqual({ outcome: 'waiting', sent: 0 });
+    expect(userRecords(AGENT_A)).toEqual(['read already']);
+    // The machine sleeps past the record's 7-day expiry: the relay no longer serves it, so the repeat is refused.
+    clock.advance(8 * 24 * 60 * 60_000);
+    expect(await m1.outbox.runNow()).toEqual({ outcome: 'idle', sent: 1 });
+    expect(relay.requests.filter((r) => r.route === ROUTE.postMessage).map((r) => r.outcome).slice(-1)).not.toEqual(['ok']);
+    const row = localRows(m1, AGENT_A).find((r) => r.id === id)!;
+    expect(row).toMatchObject({ band: THREAD_BAND_PENDING, post_state: 'posted', last_error: null, next_attempt_at: null });
+    await expect(m1.store.resendThreadPost(m1.identity, id)).rejects.toThrow();
+    // Nothing is sent again, and the relay still holds the one write.
+    expect(await m1.outbox.runNow()).toEqual({ outcome: 'idle', sent: 0 });
+    expect(relay.records(AGENT_A).filter((r) => r.sender.kind === 'user')).toHaveLength(1);
+  });
+
   it('sends a thread\'s posts in insert order, one at a time', async () => {
     await enqueue(m1, 'first');
     await enqueue(m1, 'second');

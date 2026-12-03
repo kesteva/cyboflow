@@ -4,12 +4,13 @@
  * as `code`, never a server body.
  */
 import type { ConnectorErrorKind } from '../../../../../shared/types/persistentAgents';
-import { THREAD_MEMBERS_MAX, type ThreadsErrorCode } from '../../../../../shared/types/relayProtocol';
+import { THREAD_MEMBERS_MAX, isClientOpId, type ThreadsErrorCode } from '../../../../../shared/types/relayProtocol';
 import { ConnectorError } from '../connectorErrors';
 import {
   THREADS_ERROR_CODES as CODE,
   isThreadsTransportError,
   type ThreadsFailureKind,
+  type ThreadsTransportError,
 } from '../threadsContract';
 
 const KIND: Record<ThreadsFailureKind, ConnectorErrorKind> = {
@@ -51,7 +52,17 @@ export const THREADS_ACTION_COPY = {
   archived: 'This thread is archived.',
   moveSourceInvalid: 'This message can no longer be moved: it expired or was deleted.',
   moveNotMember: 'This agent is not in that thread. Add it first, then move the message.',
+  moveAlreadyDone: 'This message was already moved to that thread, and that copy is no longer kept there.',
 } as const;
+
+/**
+ * The relay answered a write named by `clientOpId` with 400 invalid_request on that field. The desktop only sends
+ * well-formed ids, so this is the repeat of a write it took earlier whose record it no longer serves (cleared,
+ * expired or erased since): the write happened, its answer cannot be given again.
+ */
+export function acceptedEarlier(err: ThreadsTransportError, clientOpId: string): boolean {
+  return isClientOpId(clientOpId) && err.detailsOf(CODE.invalid_request)?.field === 'clientOpId';
+}
 
 /** The fixed copy of the protocol error codes a user action names specifically. */
 const MESSAGE_BY_CODE: ReadonlyArray<readonly [ThreadsErrorCode, string]> = [

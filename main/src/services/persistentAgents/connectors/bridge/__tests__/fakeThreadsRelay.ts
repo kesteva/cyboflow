@@ -1069,6 +1069,8 @@ export class FakeThreadsRelay {
   /** @internal */ patchThread(threadId: string, body: PatchThreadRequest): ThreadSummaryView {
     const t = this.threadForRead(threadId);
     if (!isClientOpId(body.clientOpId)) invalid('clientOpId');
+    // As the relay: the thread must take changes before a repeat is answered (a thread being deleted refuses it).
+    if (t.deleting) fail(CODE.thread_deleting, { threadId });
     if (this.priorOp(body.clientOpId, ROUTE.patchThread)) return this.summaryOf(t);
     this.admitWrite(t, { allowArchived: true });
     this.expect(body);
@@ -1123,7 +1125,7 @@ export class FakeThreadsRelay {
     const t = this.threadForRead(threadId);
     if (!isClientOpId(body.clientOpId)) invalid('clientOpId');
     const prior = this.priorOp(body.clientOpId, ROUTE.addMember);
-    if (prior) return { ...(prior.response as MembershipResponse), thread: this.summaryOf(t), duplicate: true };
+    if (prior) return this.membershipRepeat(t, prior);
     this.admitWrite(t);
     if (t.isHome) fail(CODE.home_thread, { threadId });
     this.expect(body);
@@ -1146,7 +1148,7 @@ export class FakeThreadsRelay {
     const t = this.threadForRead(threadId);
     if (!isClientOpId(q.clientOpId)) invalid('clientOpId');
     const prior = this.priorOp(q.clientOpId, ROUTE.removeMember);
-    if (prior) return { ...(prior.response as MembershipResponse), thread: this.summaryOf(t), duplicate: true };
+    if (prior) return this.membershipRepeat(t, prior);
     this.admitWrite(t, { allowArchived: true });
     this.expect(q);
     if (t.isHome) fail(CODE.home_thread, { threadId });
@@ -1174,7 +1176,7 @@ export class FakeThreadsRelay {
     const t = this.threadForRead(threadId);
     if (!isClientOpId(body.clientOpId)) invalid('clientOpId');
     const prior = this.priorOp(body.clientOpId, ROUTE.postMessage);
-    if (prior) return this.duplicateRecordWrite(prior);
+    if (prior) return this.servedRepeat(prior);
     this.admitWrite(t);
     this.expect(body);
     const links = this.checkContent(body.body, body.links);
@@ -1291,7 +1293,7 @@ export class FakeThreadsRelay {
     const t = this.threadForRead(threadId);
     if (!isClientOpId(body.clientOpId)) invalid('clientOpId');
     const prior = this.priorOp(body.clientOpId, ROUTE.moveRecord);
-    if (prior) return this.duplicateRecordWrite(prior);
+    if (prior) return this.servedRepeat(prior);
     this.admitWrite(t);
     if (t.isHome) fail(CODE.home_thread, { threadId });
     this.expect(body);
@@ -1580,6 +1582,28 @@ export class FakeThreadsRelay {
     const stored = prior.response as PostMessageResponse;
     const live = prior.recordId ? this.findRecord(prior.recordId) : null;
     return { record: live ? clone(live.rec.view) : clone(stored.record), duplicate: true };
+  }
+
+  /**
+   * The repeat of a membership change, as the relay answers it: the thread must take changes (one being deleted
+   * refuses it), and a record no longer served cannot be answered as it was (400 invalid_request naming clientOpId).
+   */
+  private membershipRepeat(t: ThreadState, prior: OpRecord): MembershipResponse {
+    if (t.deleting) fail(CODE.thread_deleting, { threadId: t.threadId });
+    const live = prior.recordId ? this.findRecord(prior.recordId) : null;
+    if (!live || !this.isReadable(live.thread, live.rec)) invalid('clientOpId');
+    return { ...(prior.response as MembershipResponse), record: clone(live.rec.view), thread: this.summaryOf(t), duplicate: true };
+  }
+
+  /**
+   * The repeat of a post or a move (a cut-over import's envelope id included): the record it appended while it is
+   * still served; once it is erased, expired, cleared or unreadable the repeat cannot be answered as it was, and is
+   * refused 400 invalid_request naming clientOpId (the thread itself being deleted was refused before the dedupe).
+   */
+  private servedRepeat(prior: OpRecord): PostMessageResponse {
+    const live = prior.recordId ? this.findRecord(prior.recordId) : null;
+    if (!live || !this.isReadable(live.thread, live.rec)) invalid('clientOpId');
+    return { record: clone(live.rec.view), duplicate: true };
   }
 
   private threadForRead(threadId: string): ThreadState {

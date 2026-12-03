@@ -167,8 +167,9 @@ export function deriveMessageReceipt(message: ThreadMessage, ctx: ReceiptContext
     default:
       break;
   }
-  // A pending band without a post state (a row built before the state was set) still waits to be sent.
-  if (message.band === THREAD_BAND_PENDING) {
+  // A pending band without a post state (a row built before the state was set) still waits to be sent. One marked
+  // posted with no record was taken by the server, which no longer holds it: Sent.
+  if (message.band === THREAD_BAND_PENDING && message.postState !== 'posted') {
     return { label: 'Sending…', tone: 'neutral', at: null, detail: null, canResend: false };
   }
 

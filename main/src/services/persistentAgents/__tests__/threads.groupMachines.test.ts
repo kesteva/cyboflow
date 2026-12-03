@@ -276,7 +276,7 @@ describe('group threads, two machines, one account', () => {
       expect(page(m, duet).some((x) => x.recordId === reply.message_id)).toBe(true);
     }
     // Only muse is woken; the round the move opened gives muse a free reply.
-    expect(relay.deliveries(moved.recordId).map((d) => [d.agentId, d.addressed])).toEqual([[muse, true]]);
+    expect(relay.deliveries(moved.recordId ?? '').map((d) => [d.agentId, d.addressed])).toEqual([[muse, true]]);
     relay.vendorPost(muse, { body: 'agreed', threadId: group });
     expect(relay.summary(group)?.round.autoUsed).toBe(0);
   });

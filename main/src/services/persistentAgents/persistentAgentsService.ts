@@ -368,7 +368,7 @@ export class PersistentAgentsService implements PersistentAgentsFacade {
   }
 
   /** "Move to thread…": an agent's message in its home thread into a group thread it is a member of. */
-  async moveToThread(input: AgentThreadMoveInput): Promise<{ threadId: string; recordId: string }> {
+  async moveToThread(input: AgentThreadMoveInput): Promise<{ threadId: string; recordId: string | null }> {
     this.guard();
     return this.threadWorkers().management.moveToThread(input);
   }

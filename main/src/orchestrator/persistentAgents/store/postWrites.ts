@@ -58,7 +58,12 @@ export type SettlePostOutcome =
   | { kind: 'posted'; record: ThreadRecordView; epoch: number }
   | { kind: 'retry'; nextAttemptAt: string; error: string | null }
   | { kind: 'failed'; error: string }
-  | { kind: 'outcome_unknown'; error: string | null };
+  | { kind: 'outcome_unknown'; error: string | null }
+  /**
+   * The relay took this clientOpId earlier but no longer holds the record (cleared, expired or erased before this
+   * machine heard the answer): the post was sent. It stays here as posted, frozen where it was, never re-sent.
+   */
+  | { kind: 'accepted_unheld' };
 
 /**
  * applied; fenced = the epoch moved; stale = nothing was written: the row moved on (another settle, a sync
@@ -106,7 +111,7 @@ function freezePoint(core: StoreCore, thread: ThreadRow): ThreadPosition {
 
 /** Stop a pending post: failed or outcome_unknown, frozen where it was. Runs INSIDE a transaction. */
 function freezePostInTxn(
-  core: StoreCore, row: ThreadMessageRow, state: Extract<ThreadPostState, 'failed' | 'outcome_unknown'>,
+  core: StoreCore, row: ThreadMessageRow, state: Extract<ThreadPostState, 'failed' | 'outcome_unknown' | 'posted'>,
   error: string | null, now: string,
 ): boolean {
   const thread = getThreadRow(core, row.thread_id);
@@ -288,6 +293,10 @@ export function settlePost(
       case 'failed':
       case 'outcome_unknown':
         freezePostInTxn(core, row, outcome.kind, outcome.error, now);
+        touches.touch(thread, [messageId]);
+        break;
+      case 'accepted_unheld':
+        freezePostInTxn(core, row, 'posted', null, now);
         touches.touch(thread, [messageId]);
         break;
     }

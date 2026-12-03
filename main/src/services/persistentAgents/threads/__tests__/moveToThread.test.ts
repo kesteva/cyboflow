@@ -100,7 +100,7 @@ describe('Move to thread', () => {
       expect(localRows(m, AGENT_A).map((r) => r.record_id)).toEqual([reply.message_id]);
     }
     // Only B is addressed (woken); the author gets no copy of its own message.
-    expect(relay.deliveries(moved.recordId).map((d) => [d.agentId, d.addressed])).toEqual([[AGENT_B, true]]);
+    expect(relay.deliveries(moved.recordId ?? '').map((d) => [d.agentId, d.addressed])).toEqual([[AGENT_B, true]]);
     // Moving opened a round whose opener addressed B: B's reply is free, A's costs one.
     relay.vendorPost(AGENT_B, { body: 'agreed', threadId: group });
     relay.vendorPost(AGENT_A, { body: 'then let us go', threadId: group });
@@ -170,6 +170,27 @@ describe('Move to thread', () => {
     expect(relay.records(group).filter((r) => r.moved !== null).map((r) => r.recordId)).toEqual([moved.recordId]);
   });
 
+  it('a retry after a lost answer whose record is no longer held is the move already done (no record id), not an error', async () => {
+    const reply = relay.vendorPost(AGENT_A, { body: 'moved once' });
+    await sync(a);
+    const msg = localRows(a, AGENT_A).find((r) => r.record_id === reply.message_id)!;
+    relay.inject({ route: ROUTE.moveRecord }, { kind: 'lost_response' });
+    relay.inject({ route: ROUTE.moveRecord }, { kind: 'error', code: CODE.invalid_request, details: { field: 'clientOpId' } });
+    expect(await a.management.moveToThread({ messageId: msg.id, threadId: group, mentions: [] })).toEqual({ threadId: group, recordId: null });
+    expect(relay.records(group).filter((r) => r.moved !== null)).toHaveLength(1);
+  });
+
+  it('moving again once the first move\'s record expired says it was already moved there', async () => {
+    const reply = relay.vendorPost(AGENT_A, { body: 'moved long ago' });
+    await sync(a);
+    const msg = localRows(a, AGENT_A).find((r) => r.record_id === reply.message_id)!;
+    await a.management.moveToThread({ messageId: msg.id, threadId: group, mentions: [] });
+    clock.advance(8 * 24 * 60 * 60_000);
+    await expect(a.management.moveToThread({ messageId: msg.id, threadId: group, mentions: [] }))
+      .rejects.toMatchObject({ kind: 'conflict', message: THREADS_ACTION_COPY.moveAlreadyDone });
+    expect(relay.records(group).filter((r) => r.moved !== null)).toHaveLength(1);
+  });
+
   it('the same move again (a double click, a click after a lost answer) appends one record and wakes each member once', async () => {
     const reply = relay.vendorPost(AGENT_A, { body: 'once only' });
     await sync(a);
@@ -180,7 +201,7 @@ describe('Move to thread', () => {
     const third = await a.management.moveToThread(move);
     expect([second.recordId, third.recordId]).toEqual([first.recordId, first.recordId]);
     expect(relay.records(group).filter((r) => r.moved !== null).map((r) => r.recordId)).toEqual([first.recordId]);
-    expect(relay.deliveries(first.recordId).map((d) => d.agentId)).toEqual([AGENT_B]);
+    expect(relay.deliveries(first.recordId ?? '').map((d) => d.agentId)).toEqual([AGENT_B]);
     expect(relay.requests.filter((r) => r.route === ROUTE.moveRecord).map((r) => r.outcome)).toEqual(['ok', 'ok', 'ok']);
     expect(relay.records(group).find((r) => r.recordId === first.recordId)?.clientOpId).toBe(moveRecordOpId(reply.message_id, group, [AGENT_B]));
     // The other machine moving the same message to the same members is the same write too.
