@@ -457,4 +457,9 @@ describe('a pre-cut-over row the import matched', () => {
     });
     expect([own.pickedUpAt, own.remoteAck]).toEqual([NOW, 'declined']);
   });
+  it('reads as pre-cut-over although it stores its record\'s position (the renderer places gaps by seq)', () => {
+    const row = record({ band: 0, order_key: 3, record_id: 'rec_imported', epoch: 1, seq: 9, legacy_direction: 'in', legacy_author: 'agent' });
+    const view = buildThreadMessageViewFromRecord(row, { deliveries: [], agents });
+    expect({ band: view.band, epoch: view.epoch, seq: view.seq }).toEqual({ band: 0, epoch: null, seq: null });
+  });
 });

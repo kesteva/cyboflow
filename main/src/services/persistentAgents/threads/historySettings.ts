@@ -14,8 +14,9 @@
  * - "Delete history in my account" is a bounded delete: recorded in the delete ledger with a fresh opId, then sent
  *   by the delete runner (admitted without the entitlement), which records the new history generation it was
  *   accepted with and re-sends it with that bound after a server restore. The feed reports completion, and each
- *   thread's summary brings its raised clearedThrough, which removes this machine's copies of what it erased.
- *   Threads, members, pending posts and pre-cut-over rows stay.
+ *   thread's summary brings its raised clearedThrough, which removes this machine's copies of what it erased, and
+ *   the home thread's pre-cut-over rows stamped with this account (they predate every record). Threads, members,
+ *   pending posts and unassigned pre-cut-over rows stay.
  */
 import { randomUUID } from 'node:crypto';
 import type { LoggerLike } from '../../../orchestrator/types';

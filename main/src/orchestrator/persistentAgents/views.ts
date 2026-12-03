@@ -555,8 +555,10 @@ export function buildThreadMessageViewFromRecord(row: ThreadMessageRow, ctx: Thr
     band,
     orderKey: ctx.orderKey
       ?? threadOrderKey(band, position, band === THREAD_BAND_LEGACY || band === THREAD_BAND_PENDING ? null : row.epoch),
-    epoch: row.epoch,
-    seq: row.seq,
+    // A linked pre-cut-over row stores its record's position only so a clear can find it; it sorts and reads as
+    // pre-cut-over.
+    epoch: legacy ? null : row.epoch,
+    seq: legacy ? null : row.seq,
     sender: {
       kind: senderKind,
       agentId: senderKind === 'agent' ? row.sender_agent_id : null,

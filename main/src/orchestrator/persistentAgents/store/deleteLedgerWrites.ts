@@ -35,10 +35,10 @@ import {
 import { isOneOf, type DeleteLedgerState } from '../../../../../shared/types/persistentAgents';
 import { InvalidAgentInputError } from '../errors';
 import { toDeleteLedgerState, type DeleteLedgerRow, type ThreadsIdentity } from '../rows';
-import { maxWriteOrder } from '../../../../../shared/types/relayProtocol';
+import { compareWriteOrder, maxWriteOrder } from '../../../../../shared/types/relayProtocol';
 import { cut } from './sanitize';
 import { MAX_ERROR_CHARS, THREADS_QUEUE, type Emit, type StoreCore } from './storeCore';
-import { ThreadTouches, deleteClearedInTxn, ownedOrUnstamped, threadClearedThrough } from './threadApply';
+import { ThreadTouches, deleteClearedInTxn, deleteUnlinkedLegacyInTxn, ownedOrUnstamped, threadClearedThrough } from './threadApply';
 import { getFeedStateRow, getThreadRow } from './threadReads';
 
 /** How far back a server restore can roll the account: a delete accepted within it may need replaying. */
@@ -176,10 +176,12 @@ export async function recordDeleteIssued(
 
 /**
  * What an accepted bound means for this machine's copy (INSIDE the transaction that recorded it). A clear is
- * applied at once: the bound is fixed, so the local sequenced records at or below it (write order) go, and the
- * thread's clearedThrough is raised to it. A thread delete marks the thread deleting (posts refused) until the
- * feed reports it deleted. A history delete waits for the feed: each thread's summary brings its raised
- * clearedThrough. Pending posts and pre-cut-over rows are never touched.
+ * applied at once: the bound is fixed, so the local copies of records at or below it (write order) go, sequenced
+ * records and the pre-cut-over rows an import linked to one, and the thread's clearedThrough is raised to it. When
+ * that raises it (not on a repeat), the thread's unlinked pre-cut-over rows go too: they predate every record, so
+ * the clear covers them. A thread delete marks the thread deleting (posts refused) until the feed reports it
+ * deleted. A history delete waits for the feed: each thread's summary brings its raised clearedThrough. Pending
+ * posts are never touched.
  */
 function applyAcceptedBoundLocallyInTxn(core: StoreCore, identity: ThreadsIdentity, bound: ThreadsDeleteBound, now: string): Emit[] {
   if (bound.kind === 'delete_history') return [];
@@ -187,13 +189,17 @@ function applyAcceptedBoundLocallyInTxn(core: StoreCore, identity: ThreadsIdenti
   if (!thread || !ownedOrUnstamped(thread, identity) || thread.deleted_at !== null) return [];
   const touches = new ThreadTouches();
   if (bound.kind === 'clear_thread') {
-    const cleared = maxWriteOrder(threadClearedThrough(thread), bound.through);
+    const held = threadClearedThrough(thread);
+    const cleared = maxWriteOrder(held, bound.through);
     if (cleared === null) return [];
+    const raised = held === null || compareWriteOrder(cleared, held) > 0;
     core.stmt(
       'UPDATE persistent_agent_threads SET cleared_through_epoch = ?, cleared_through_seq = ?, updated_at = ? WHERE id = ?',
     ).run(cleared.epoch, cleared.seq, now, thread.id);
     const epoch = getFeedStateRow(core, identity)?.epoch ?? cleared.epoch;
-    touches.touch(thread, deleteClearedInTxn(core, thread.id, cleared, epoch, now));
+    const removed = deleteClearedInTxn(core, thread.id, cleared, epoch, now);
+    if (raised) removed.push(...deleteUnlinkedLegacyInTxn(core, thread.id, null));
+    touches.touch(thread, removed);
   } else if (thread.deleting === 0) {
     core.stmt('UPDATE persistent_agent_threads SET deleting = 1, updated_at = ? WHERE id = ?').run(now, thread.id);
     touches.touch(thread);

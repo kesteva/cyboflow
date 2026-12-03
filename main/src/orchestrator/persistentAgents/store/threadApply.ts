@@ -6,8 +6,11 @@
  * - A thread row belongs to the account it is stamped with; a report for another account's row is ignored.
  *   An unstamped row (a home thread made before sign-in) takes the stamp of the first report about it.
  * - Bounds and markers compare in WRITE order (compareWriteOrder: epoch first, then seq) and never lower.
- * - Pending posts (band 2) and pre-cut-over rows (band 0) are never deleted by a clear, a delete or a
- *   snapshot: only sequenced records (band 1) are.
+ * - Pending posts (band 2) are never deleted by a clear, a delete or a snapshot. Sequenced records (band 1) at or
+ *   below a bound are, and so are pre-cut-over rows (band 0) a cut-over import linked to a record at or below it
+ *   (the link stores the record's position on the row). When a clear is first applied here (the bound rises above
+ *   the one held), the thread's unlinked pre-cut-over rows go too: they all predate any record, so every bound
+ *   covers them (deleteUnlinkedLegacyInTxn).
  * - A user record is matched on its client_op_id (this machine's own post, promoted in place under the same row
  *   id), then on its record id, then a cut-over import on the pre-cut-over row it came from, or on the post
  *   that re-posted that envelope under its old id (clientOpId = the envelope id). Only a user record's clientOpId
@@ -22,6 +25,7 @@ import {
   THREAD_DELIVERY_STATES,
   THREAD_RECORD_KINDS,
   THREAD_SENDER_KINDS,
+  compareWriteOrder,
   deliveryStateAdvances,
   isAgentId,
   isClientOpId,
@@ -269,7 +273,11 @@ export function applyThreadSummaryInTxn(
     return { row: existing, deletedMessageIds: [], leftBehindMessageIds: [] };
   }
   const head = isPosition(s.head) ? s.head : null;
-  const cleared = maxWriteOrder(existing ? threadClearedThrough(existing) : null, isPosition(s.clearedThrough) ? s.clearedThrough : null);
+  const held = existing ? threadClearedThrough(existing) : null;
+  const reportedClear = isPosition(s.clearedThrough) ? s.clearedThrough : null;
+  const cleared = maxWriteOrder(held, reportedClear);
+  // A clear (or a history delete) made elsewhere reaches this machine now: the bound rises above the one held.
+  const clearRaised = reportedClear !== null && (held === null || compareWriteOrder(reportedClear, held) > 0);
   const reported = isPosition(s.readThrough) ? s.readThrough : null;
   const read = opts.replaceReadMarker ? reported : maxWriteOrder(existing ? threadReadThrough(existing) : null, reported);
   const starts: ThreadEpochStart[] = (Array.isArray(s.epochStarts) ? s.epochStarts : [])
@@ -313,6 +321,8 @@ export function applyThreadSummaryInTxn(
   }
   replaceMembersInTxn(core, id, s.members, now);
   const deletedMessageIds = deleteClearedInTxn(core, id, cleared, opts.accountEpoch, now);
+  // Only rows stamped with this account: an unassigned pre-cut-over row was never in it (design 5.3).
+  if (clearRaised && s.isHome) deletedMessageIds.push(...deleteUnlinkedLegacyInTxn(core, id, identity));
   const leftBehindMessageIds = markLeftBehindInTxn(core, id, starts, now);
   const row = getThreadRow(core, id);
   if (!row) throw new Error('thread upsert produced no row');
@@ -348,9 +358,11 @@ export function replaceMembersInTxn(
 }
 
 /**
- * Delete the thread's local SEQUENCED records at or below `bound` in write order, with their deliveries.
- * Pending posts and pre-cut-over rows stay. When the bound is in the current epoch, seqs 1..bound.seq are
- * painted as a `deleted` gap, so the history pager does not count them as held.
+ * Delete the thread's local copies of records at or below `bound` in write order, with their deliveries: the
+ * sequenced records, and the pre-cut-over rows a cut-over import linked to such a record. Pending posts and
+ * unlinked pre-cut-over rows stay (deleteUnlinkedLegacyInTxn removes the latter when a clear is first applied).
+ * When the bound is in the current epoch, seqs 1..bound.seq are painted as a `deleted` gap, so the history pager
+ * does not count them as held.
  */
 export function deleteClearedInTxn(
   core: StoreCore, threadId: string, bound: ThreadPosition | null, accountEpoch: number, now: string,
@@ -358,7 +370,8 @@ export function deleteClearedInTxn(
   if (bound === null) return [];
   const rows = core.stmt(
     `SELECT id, record_id FROM persistent_agent_thread_messages
-      WHERE thread_id = ? AND band = ${THREAD_BAND_SEQUENCED} AND seq IS NOT NULL AND epoch IS NOT NULL
+      WHERE thread_id = ? AND seq IS NOT NULL AND epoch IS NOT NULL
+        AND (band = ${THREAD_BAND_SEQUENCED} OR (band = ${THREAD_BAND_LEGACY} AND record_id IS NOT NULL))
         AND (epoch < ? OR (epoch = ? AND seq <= ?))`,
   ).all(threadId, bound.epoch, bound.epoch, bound.seq) as Array<{ id: string; record_id: string | null }>;
   const delDeliveries = core.stmt('DELETE FROM persistent_agent_deliveries WHERE record_id = ?');
@@ -371,6 +384,23 @@ export function deleteClearedInTxn(
     paintRangeInTxn(core, threadId, accountEpoch, 1, bound.seq, 'gap', 'deleted', now);
   }
   return rows.map((r) => r.id);
+}
+
+/**
+ * A clear was first applied here (its bound rose above the one held): delete the thread's pre-cut-over rows no
+ * import linked to a record. Every one of them predates any record of the thread, so every bound covers them.
+ * `onlyStamped` keeps the rows not stamped with that account (unassigned rows, design 5.3); null deletes them all
+ * (this machine's own Clear of a thread it shows). A row a protocol-1 mailbox still holds comes back through the
+ * read-only pull or the bind's import.
+ */
+export function deleteUnlinkedLegacyInTxn(core: StoreCore, threadId: string, onlyStamped: ThreadsIdentity | null): string[] {
+  const where = `thread_id = ? AND band = ${THREAD_BAND_LEGACY} AND record_id IS NULL`
+    + (onlyStamped === null ? '' : ' AND account_id = ? AND origin = ?');
+  const params: unknown[] = onlyStamped === null ? [threadId] : [threadId, onlyStamped.accountId, onlyStamped.origin];
+  const ids = (core.stmt(`SELECT id FROM persistent_agent_thread_messages WHERE ${where}`).all(...params) as Array<{ id: string }>)
+    .map((r) => r.id);
+  if (ids.length > 0) core.stmt(`DELETE FROM persistent_agent_thread_messages WHERE ${where}`).run(...params);
+  return ids;
 }
 
 /**
@@ -397,14 +427,15 @@ export function markLeftBehindInTxn(
 }
 
 /**
- * The thread was deleted (everywhere): its sequenced records, deliveries, members and ranges go; the row
- * stays with deleted_at, and so do its pending posts and pre-cut-over rows (they keep their text).
+ * The thread was deleted (everywhere): its sequenced records and the pre-cut-over rows linked to one (copies of
+ * what the account erased), deliveries, members and ranges go; the row stays with deleted_at, and so do its pending
+ * posts and unlinked pre-cut-over rows (they keep their text until the user dismisses them).
  */
 export function deleteThreadLocallyInTxn(core: StoreCore, threadId: string, now: string): string[] {
-  const ids = (core.stmt(
-    `SELECT id FROM persistent_agent_thread_messages WHERE thread_id = ? AND band = ${THREAD_BAND_SEQUENCED}`,
-  ).all(threadId) as Array<{ id: string }>).map((r) => r.id);
-  core.stmt(`DELETE FROM persistent_agent_thread_messages WHERE thread_id = ? AND band = ${THREAD_BAND_SEQUENCED}`).run(threadId);
+  const copies = `thread_id = ? AND (band = ${THREAD_BAND_SEQUENCED} OR (band = ${THREAD_BAND_LEGACY} AND record_id IS NOT NULL))`;
+  const ids = (core.stmt(`SELECT id FROM persistent_agent_thread_messages WHERE ${copies}`)
+    .all(threadId) as Array<{ id: string }>).map((r) => r.id);
+  core.stmt(`DELETE FROM persistent_agent_thread_messages WHERE ${copies}`).run(threadId);
   core.stmt('DELETE FROM persistent_agent_deliveries WHERE thread_id = ?').run(threadId);
   core.stmt('DELETE FROM persistent_agent_thread_members WHERE thread_id = ?').run(threadId);
   core.stmt('DELETE FROM persistent_agent_thread_ranges WHERE thread_id = ?').run(threadId);
@@ -568,6 +599,25 @@ function wellFormed(rec: ThreadRecordView, threadId: string): boolean {
     && (rec.clientOpId === null || isClientOpId(rec.clientOpId));
 }
 
+/**
+ * Free position (epoch, seq) of a thread for the row `keepId`: a stale sequenced row holding it under another record
+ * id cannot be right and is dropped; a linked pre-cut-over row holding it keeps its text and loses the position.
+ */
+function releasePositionInTxn(
+  core: StoreCore, threadId: string, epoch: number, seq: number, keepId: string, removedIds: string[],
+): void {
+  const squatter = core.stmt(
+    'SELECT * FROM persistent_agent_thread_messages WHERE thread_id = ? AND epoch = ? AND seq = ? AND id != ?',
+  ).get(threadId, epoch, seq, keepId) as ThreadMessageRow | undefined;
+  if (!squatter) return;
+  if (squatter.band === THREAD_BAND_SEQUENCED) {
+    deleteMessageRow(core, squatter);
+    removedIds.push(squatter.id);
+  } else {
+    core.stmt('UPDATE persistent_agent_thread_messages SET epoch = NULL, seq = NULL WHERE id = ?').run(squatter.id);
+  }
+}
+
 function deleteMessageRow(core: StoreCore, row: ThreadMessageRow): void {
   if (row.record_id !== null) core.stmt('DELETE FROM persistent_agent_deliveries WHERE record_id = ?').run(row.record_id);
   core.stmt('DELETE FROM persistent_agent_thread_messages WHERE id = ?').run(row.id);
@@ -592,8 +642,15 @@ export function applyRecordInTxn(
   const removedIds: string[] = [];
 
   if (isCleared({ epoch: rec.epoch, seq: rec.seq }, threadClearedThrough(thread))) {
-    for (const r of [byOp, byRec]) {
-      if (r && r.band !== THREAD_BAND_LEGACY && !removedIds.includes(r.id)) {
+    // Every local copy of an erased record goes, a pre-cut-over row the import came from included.
+    const legacyCopy = rec.importedFrom !== null && isEnvelopeId(rec.importedFrom)
+      ? core.stmt(
+        `SELECT * FROM persistent_agent_thread_messages
+          WHERE thread_id = ? AND band = ${THREAD_BAND_LEGACY} AND legacy_remote_event_id = ? AND record_id IS NULL`,
+      ).all(thread.id, rec.importedFrom) as ThreadMessageRow[]
+      : [];
+    for (const r of [byOp, byRec, ...legacyCopy]) {
+      if (r && !removedIds.includes(r.id)) {
         deleteMessageRow(core, r);
         removedIds.push(r.id);
       }
@@ -622,22 +679,19 @@ export function applyRecordInTxn(
   }
 
   if (target && target.band === THREAD_BAND_LEGACY) {
-    if (target.record_id !== null) return { kind: 'present', id: target.id, removedIds };
-    core.stmt('UPDATE persistent_agent_thread_messages SET record_id = ?, updated_at = ? WHERE id = ?')
-      .run(rec.recordId, now, target.id);
-    return { kind: 'linked', id: target.id, removedIds };
+    if (target.record_id !== null && (target.record_id !== rec.recordId || target.seq !== null)) {
+      return { kind: 'present', id: target.id, removedIds };
+    }
+    // The row keeps band 0 and its frozen order; it also takes the record's position, so a clear or a history
+    // delete covering that record removes this copy too (deleteClearedInTxn).
+    releasePositionInTxn(core, thread.id, rec.epoch, rec.seq, target.id, removedIds);
+    core.stmt('UPDATE persistent_agent_thread_messages SET record_id = ?, epoch = ?, seq = ?, updated_at = ? WHERE id = ?')
+      .run(rec.recordId, rec.epoch, rec.seq, now, target.id);
+    return { kind: target.record_id === null ? 'linked' : 'present', id: target.id, removedIds };
   }
   if (target && target.band === THREAD_BAND_SEQUENCED) return { kind: 'present', id: target.id, removedIds };
 
-  // A stale sequenced row holding this position under another record id cannot be right: drop it.
-  const squatter = core.stmt(
-    `SELECT * FROM persistent_agent_thread_messages
-      WHERE thread_id = ? AND epoch = ? AND seq = ? AND band = ${THREAD_BAND_SEQUENCED} AND id != ?`,
-  ).get(thread.id, rec.epoch, rec.seq, target?.id ?? '') as ThreadMessageRow | undefined;
-  if (squatter) {
-    deleteMessageRow(core, squatter);
-    removedIds.push(squatter.id);
-  }
+  releasePositionInTxn(core, thread.id, rec.epoch, rec.seq, target?.id ?? '', removedIds);
 
   const c = recordColumns(rec, parseEpochStarts(thread.epoch_starts_json));
   if (target && target.band === THREAD_BAND_PENDING) {

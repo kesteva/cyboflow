@@ -157,7 +157,7 @@ describe('applyThreadSyncPage', () => {
     await store.applyThreadSyncPage(IDENTITY, AGENT_A, syncPage({
       threadId: AGENT_A, records: [recordView(AGENT_A, 1, { importedFrom: 'env-1' })], recordsThroughSeq: 1,
     }), { epoch: 1, afterSeq: 0, deliveriesSince: 0 });
-    expect(row('l1')).toMatchObject({ band: 0, record_id: recId(1), seq: null });
+    expect(row('l1')).toMatchObject({ band: 0, record_id: recId(1), epoch: 1, seq: 1 });
     expect(raw.prepare('SELECT COUNT(*) AS n FROM persistent_agent_thread_messages').get()).toEqual({ n: 1 });
   });
 
