@@ -160,11 +160,25 @@ export function listThreadRangeRows(core: StoreCore, threadId: string, epoch: nu
     .all(threadId, epoch) as ThreadRangeRow[];
 }
 
-/** This account has posts waiting to be sent (pending, due now or later). */
+/**
+ * SQL predicate over a thread aliased `t`: a home thread whose agent's current connection is not bound to agent
+ * threads yet. Its posts are held until the bind (design 8): the post outbox does not claim them and they do not
+ * keep the feed on its active cadence.
+ */
+export const HOME_THREAD_HELD_UNTIL_BOUND_SQL = `EXISTS (SELECT 1 FROM persistent_agent_connections hc
+                 WHERE t.is_home = 1 AND hc.agent_id = t.home_agent_id AND hc.is_current = 1
+                   AND COALESCE(hc.bind_state, 'unbound') != 'bound')`;
+
+/**
+ * This account has posts waiting to be sent (pending, due now or later), leaving out the ones held until their
+ * home thread's connection is bound (HOME_THREAD_HELD_UNTIL_BOUND_SQL): those wait for the bind, not for a poll.
+ */
 export function hasPendingThreadPosts(core: StoreCore, identity: ThreadsIdentity): boolean {
   return core.stmt(
-    `SELECT 1 FROM persistent_agent_thread_messages
-      WHERE account_id = ? AND origin = ? AND band = ${THREAD_BAND_PENDING} AND post_state = 'pending' LIMIT 1`,
+    `SELECT 1 FROM persistent_agent_thread_messages m JOIN persistent_agent_threads t ON t.id = m.thread_id
+      WHERE m.account_id = ? AND m.origin = ? AND m.band = ${THREAD_BAND_PENDING} AND m.post_state = 'pending'
+        AND NOT ${HOME_THREAD_HELD_UNTIL_BOUND_SQL}
+      LIMIT 1`,
   ).get(identity.accountId, identity.origin) !== undefined;
 }
 

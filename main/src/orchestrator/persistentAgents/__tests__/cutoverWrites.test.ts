@@ -130,7 +130,12 @@ describe('bind state, targets and candidates', () => {
       VALUES (?, ?, 1, 1, 1, 'x', 'x')`).run(ID.origin, ID.accountId);
     await store.enqueueThreadPost(ID, agentId, { body: 'hi' });
     expect(await store.claimThreadPost(ID, { epoch: 1, now: clock.now(), leaseMs: 1_000 })).toBeNull();
+    // A held post does not count as pending: it does not keep the feed on its active cadence or the outbox busy.
+    expect(store.hasPendingThreadPosts(ID)).toBe(false);
+    await store.recordConnectionBindState(connectionId, 'importing');
+    expect(store.hasPendingThreadPosts(ID)).toBe(false);
     await store.recordConnectionBindState(connectionId, 'bound');
+    expect(store.hasPendingThreadPosts(ID)).toBe(true);
     expect((await store.claimThreadPost(ID, { epoch: 1, now: clock.now(), leaseMs: 1_000 }))?.row.body).toBe('hi');
   });
 });

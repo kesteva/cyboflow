@@ -33,7 +33,7 @@ import type { ThreadMessageRow, ThreadRow, ThreadsIdentity } from '../rows';
 import { cut, isValidLink } from './sanitize';
 import { MAX_ERROR_CHARS, THREADS_QUEUE, type StoreCore } from './storeCore';
 import { ThreadTouches, applyRecordInTxn, stampedFor } from './threadApply';
-import { getFeedStateRow, getThreadMessageRow, getThreadRow } from './threadReads';
+import { HOME_THREAD_HELD_UNTIL_BOUND_SQL, getFeedStateRow, getThreadMessageRow, getThreadRow } from './threadReads';
 
 export const THREAD_DELETED_POST_ERROR = 'The thread was deleted before this message was sent.';
 export const OUTCOME_UNKNOWN_POST_ERROR = 'Not confirmed before a server restore. Resend it if it is missing.';
@@ -215,9 +215,7 @@ export function claimPost(
         WHERE m.account_id = ? AND m.origin = ? AND m.band = ${THREAD_BAND_PENDING} AND m.post_state = 'pending'
           AND (m.next_attempt_at IS NULL OR m.next_attempt_at <= ?)
           AND t.deleted_at IS NULL AND t.deleting = 0
-          AND NOT EXISTS (SELECT 1 FROM persistent_agent_connections c
-                           WHERE t.is_home = 1 AND c.agent_id = t.home_agent_id AND c.is_current = 1
-                             AND COALESCE(c.bind_state, 'unbound') != 'bound')
+          AND NOT ${HOME_THREAD_HELD_UNTIL_BOUND_SQL}
           AND NOT EXISTS (SELECT 1 FROM persistent_agent_thread_messages e
                            WHERE e.thread_id = m.thread_id AND e.band = ${THREAD_BAND_PENDING}
                              AND e.post_state = 'pending' AND e.order_key < m.order_key)

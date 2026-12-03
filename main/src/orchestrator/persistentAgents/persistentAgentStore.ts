@@ -397,7 +397,10 @@ export class PersistentAgentStore {
     return postWrites.settlePost(this.core, identity, messageId, claim, outcome);
   }
 
-  /** This account has posts waiting to be sent (the post outbox's cheap check before it claims). */
+  /**
+   * This account has posts waiting to be sent (the post outbox's cheap check before it claims, and the feed's
+   * active cadence); posts held until their home thread's connection is bound are left out.
+   */
   hasPendingThreadPosts(identity: ThreadsIdentity): boolean {
     return threadReads.hasPendingThreadPosts(this.core, identity);
   }
