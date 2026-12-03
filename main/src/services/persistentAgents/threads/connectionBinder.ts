@@ -4,11 +4,12 @@
  * For every agent of the signed-in account that the directory knows and whose current connection is this
  * machine's own and not bound yet:
  *  1. Every ambiguous pre-thread send of the agent (one whose outcome was unknown when the build switched to
- *     threads) is settled first, with the existing protocol-1 reconcile on the connection that carried it: found
- *     on the mailbox → awaiting import (the bind imports it and the import matches the row); still unknown (or
- *     its connection cannot be asked) → re-posted under its old id when younger than the mailbox's 7-day
- *     retention, else shown failed with Resend. A reconcile that fails transiently leaves the agent for the next
- *     run, so a send is never re-posted while it could still be found.
+ *     threads) is settled first. One older than the mailbox's 7-day retention is shown failed with Resend without
+ *     asking the relay (the reconcile re-posts what it checks, which past the dedupe window could deliver twice).
+ *     A younger one goes through the existing protocol-1 reconcile on the connection that carried it: found on
+ *     the mailbox → awaiting import (the bind imports it and the import matches the row); still unknown (or its
+ *     connection cannot be asked) → re-posted under its old id. A reconcile that fails transiently leaves the
+ *     agent for the next run, so a send is never re-posted while it could still be found.
  *  2. Then POST /agents/:id/bind, named by a clientOpId derived from the agent and the connection (a repeat after
  *     a lost answer resumes the same bind). 'done' records the connection bound, 'running' importing (the feed
  *     reports bound later). A generation conflict takes the reported generation and tries once more.
@@ -21,6 +22,7 @@
  * feed's cadence does not turn into a request loop. Every call is pinned to the identity the run started under.
  */
 import type { LoggerLike } from '../../../orchestrator/types';
+import { LIVE_RETENTION_MS } from '../../../../../shared/types/relayProtocol';
 import type { BindCandidate, PersistentAgentStore } from '../../../orchestrator/persistentAgents/persistentAgentStore';
 import { parseLinks, type ThreadMessageRow } from '../../../orchestrator/persistentAgents/rows';
 import type { ReconcileItem, ReconcileResult } from '../connectorContract';
@@ -200,7 +202,15 @@ export class ConnectionBinder {
     if (rows.length === 0) return true;
     const byConnection = new Map<string, ThreadMessageRow[]>();
     const orphans: ThreadMessageRow[] = [];
+    const now = this.deps.now().getTime();
     for (const r of rows) {
+      // Older than the mailbox's dedupe window: it is shown failed with Resend and the relay is not asked. The
+      // protocol-1 reconcile re-posts what it checks, and past that window a re-post could deliver it twice.
+      const created = Date.parse(r.created_at);
+      if (!Number.isFinite(created) || now - created >= LIVE_RETENTION_MS) {
+        orphans.push(r);
+        continue;
+      }
       const conn = r.legacy_connection_id !== null ? this.deps.store.getConnectionRow(r.legacy_connection_id) : null;
       if (!conn || conn.state === 'revoked' || conn.remote_id === null) orphans.push(r);
       else byConnection.set(conn.id, [...(byConnection.get(conn.id) ?? []), r]);

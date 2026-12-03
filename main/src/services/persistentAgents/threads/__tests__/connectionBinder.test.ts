@@ -89,7 +89,8 @@ describe('ConnectionBinder', () => {
     legacyAmbiguous(m, a.agentId, 'amb-old', a.connectionId, new Date(now - LIVE_RETENTION_MS - 60_000).toISOString());
     await binder.run();
     expect(calls).toHaveLength(1);
-    expect(calls[0].map((i) => i.messageId)).toEqual(['amb-found', 'amb-young', 'amb-old']);
+    // The old one is not checked with the relay at all.
+    expect(calls[0].map((i) => i.messageId)).toEqual(['amb-found', 'amb-young']);
     expect(msg(m, 'amb-found')).toMatchObject({ band: 0, legacy_send_state: 'on_bridge' });
     expect(msg(m, 'amb-young')).toMatchObject({ band: 2, post_state: 'pending', client_op_id: 'amb-young' });
     expect(msg(m, 'amb-old')).toMatchObject({ band: 2, post_state: 'failed' });
@@ -98,6 +99,29 @@ describe('ConnectionBinder', () => {
     await m.feed.runNow();
     await m.outbox.runNow();
     expect(relay.records(a.agentId).find((r) => r.body === 'body amb-young')?.clientOpId).toBe('amb-young');
+  });
+
+  it('with the Bridge reconcile (it re-posts every item it checks and answers found), an old send is never re-posted: it fails with Resend', async () => {
+    let relayRef: FakeThreadsRelay | null = null;
+    let relayConnectionId = '';
+    // BridgeConnector.reconcile: each item is posted to the protocol-1 mailbox under its id, answering found.
+    const reconcile: LegacyReconcile = (_c, items) => {
+      for (const i of items) relayRef?.v1Outbound(relayConnectionId, { id: i.messageId, body: i.body });
+      return Promise.resolve(items.map((i): ReconcileResult => ({
+        messageId: i.messageId, outcome: 'found', receipt: { state: 'on_bridge', acceptedAt: '2026-12-02T11:00:00.000Z', remoteEventId: i.messageId },
+      })));
+    };
+    const { relay, clock, m, a, binder } = await setup(reconcile);
+    relayRef = relay;
+    relayConnectionId = a.relayConnectionId;
+    const now = clock.now().getTime();
+    legacyAmbiguous(m, a.agentId, 'amb-young', a.connectionId, new Date(now - 60_000).toISOString());
+    legacyAmbiguous(m, a.agentId, 'amb-old', a.connectionId, new Date(now - LIVE_RETENTION_MS - 60_000).toISOString());
+    relay.completeAgentOperationsImmediately = false;
+    await binder.run();
+    expect(relay.v1Mailbox(a.relayConnectionId).outbound.map((e) => e.id)).toEqual(['amb-young']);
+    expect(msg(m, 'amb-young')).toMatchObject({ band: 0, legacy_send_state: 'on_bridge' });
+    expect(msg(m, 'amb-old')).toMatchObject({ band: 2, post_state: 'failed', client_op_id: 'amb-old' });
   });
 
   it('426 connection_bound from the reconcile: bound elsewhere, the sends are settled unresolved and the bind still runs', async () => {
