@@ -34,7 +34,7 @@ import { THREADS_KILL_SWITCH_ENV } from '../../../flags';
 import { BRIDGE_START_DELAY_MS, OFFLINE_GRACE_MS } from '../constants';
 import { wireBridgeConnector } from '../index';
 import { RelayHttpError, toConnectorError, type RelayErrorKind } from '../relayErrors';
-import { THREADS_KILLED_CODE, THREADS_NOT_STARTED_CODE, toThreadsTransportError } from '../threadsClient';
+import { THREADS_KILLED_CODE, THREADS_NOT_STARTED_CODE, THREADS_UNAVAILABLE_CODE, toThreadsTransportError } from '../threadsClient';
 import { FakeCore, setupBridge, type BridgeHarness } from './fakeCore';
 import { FakeCloud, fakeDevice } from './fakeCloud';
 import { FakeRelay } from './fakeRelay';
@@ -512,6 +512,21 @@ describe('ThreadsRelayClient error table', () => {
     expect(h.bridge.runtime.status().state).toBe('ready');
     await h.bridge.relay.listConnections();
     expect(h.relay.requests).toHaveLength(1);
+  });
+
+  it('a relay with no thread API (404 not_found where a route names no resource) reads as threads switched off, never a refusal', async () => {
+    const client = setup();
+    v2.replyJsonOnce('registerAgent', 404, { error: 'not_found' });
+    const reg = await failure(CALLS.registerAgent(client));
+    expect([reg.kind, reg.code, reg.httpStatus]).toEqual(['threads_disabled', THREADS_UNAVAILABLE_CODE, 404]);
+    v2.replyOnce('getSnapshot', { status: 404, body: 'Not Found' });
+    expect((await failure(client.getSnapshot())).kind).toBe('threads_disabled');
+    // A route that names a thread or an agent keeps the protocol's not_found: that resource may really be missing.
+    v2.replyJsonOnce('postMessage', 404, { error: 'not_found' });
+    expect((await failure(CALLS.postMessage(client))).kind).toBe(THREADS_CODE_FAILURE_KIND.not_found);
+    v2.replyJsonOnce('registerAgent', 409, { error: THREADS_ERROR_CODES.connection_unavailable, details: { connectionId: 'c_x' } });
+    expect((await failure(CALLS.registerAgent(client))).kind).toBe('conflict');
+    expect(h.bridge.runtime.status().state).toBe('ready');
   });
 
   it('an unsupported thread protocol is update_required for the caller, not for the Bridge', async () => {

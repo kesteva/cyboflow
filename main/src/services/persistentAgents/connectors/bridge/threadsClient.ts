@@ -58,6 +58,7 @@ import {
 import { isThreadsKilled } from '../../flags';
 import {
   THREADS_CODE_FAILURE_KIND,
+  THREADS_ERROR_CODES,
   THREADS_ROUTE_NAMES,
   ThreadsTransportError,
   type ThreadsAvailabilityOptions,
@@ -77,6 +78,20 @@ import { THREADS_RESPONSE_GUARDS } from './threadsGuards';
 export const THREADS_KILLED_MESSAGE = 'Agent threads are turned off on this computer.';
 /** Local code of a call refused by the agent-threads kill switch. */
 export const THREADS_KILLED_CODE = 'threads_killed';
+/**
+ * Local code of a 404 `not_found` on a thread route that names no resource (GET /state, POST /agents, …): no thread
+ * API answers there (a relay deployed before it), so it is treated as threads switched off, never as a refusal.
+ */
+export const THREADS_UNAVAILABLE_CODE = 'threads_unavailable';
+
+/**
+ * A route with no path parameter answers a protocol `not_found` (or a bare 404) only when the relay has no thread API
+ * at that path: the request named nothing that could be missing.
+ */
+function threadsApiMissing(name: ThreadsHttpRouteName, err: ThreadsTransportError): boolean {
+  return err.httpStatus === 404 && !THREADS_ROUTES[name].path.includes(':')
+    && (err.threadsCode === null || err.threadsCode === THREADS_ERROR_CODES.not_found);
+}
 
 /** Every relay error kind's thread failure kind (used when the answer named no protocol error code). */
 const FAILURE_KIND_FOR_RELAY_KIND: Record<RelayErrorKind, ThreadsFailureKind> = {
@@ -313,7 +328,13 @@ export class ThreadsRelayClient implements ThreadsTransport {
       });
       return r.data;
     } catch (e) {
-      throw toThreadsTransportError(e);
+      const err = toThreadsTransportError(e);
+      if (threadsApiMissing(name, err)) {
+        throw new ThreadsTransportError({
+          kind: 'threads_disabled', code: THREADS_UNAVAILABLE_CODE, httpStatus: 404, maybeReachedServer: true,
+        });
+      }
+      throw err;
     }
   }
 }
