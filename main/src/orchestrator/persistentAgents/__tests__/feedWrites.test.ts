@@ -364,3 +364,50 @@ describe('applyThreadsFeedPage', () => {
     expect(recordView(G1, 1).recordId).toBe(recId(1));
   });
 });
+
+describe('answers to a call (account state, a thread change) are conditional on the feed cursor held when it was sent', () => {
+  async function seed(): Promise<void> {
+    await store.applyThreadsSnapshot(IDENTITY, snapshot(1, 10, { threads: [summary(G1, { title: 'Plan' })] }), { cursor: null });
+  }
+  const accountRow = (changeSeq: number, over: Parameters<typeof account>[0]): ThreadsFeedPage => ({
+    cursor: cursor(1, changeSeq), more: false, rows: [{ type: 'account', changeSeq, account: account(over) }],
+  });
+
+  it('a switch answer lands after the feed applied another machine\'s newer state: not written, the feed state stays', async () => {
+    await seed();
+    const sentAt = { cursor: store.getThreadsFeedState(IDENTITY)?.cursor ?? null };
+    // Another machine switched the option off (after this machine's PUT on), and the feed applied it first.
+    await store.applyThreadsFeedPage(IDENTITY, accountRow(11, { history: 'off' }), { cursor: cursor(1, 10) });
+    expect(await store.applyThreadsAccountState(IDENTITY, account({ history: 'on' }), sentAt)).toBe(false);
+    expect(store.getThreadsFeedState(IDENTITY)).toMatchObject({ history: 'off', cursor: cursor(1, 11) });
+    // Sent from the cursor held now: applied.
+    expect(await store.applyThreadsAccountState(IDENTITY, account({ history: 'on' }), { cursor: cursor(1, 11) })).toBe(true);
+    expect(store.getThreadsFeedState(IDENTITY)?.history).toBe('on');
+  });
+
+  it('a state answer from before a history delete never lowers the history generation', async () => {
+    await seed();
+    const sentAt = { cursor: store.getThreadsFeedState(IDENTITY)?.cursor ?? null };
+    await store.applyThreadsFeedPage(IDENTITY, accountRow(11, { historyGeneration: 2 }), { cursor: cursor(1, 10) });
+    expect(await store.applyThreadsAccountState(IDENTITY, account({ historyGeneration: 1, keptBytes: 5 }), sentAt)).toBe(false);
+    expect(store.getThreadsFeedState(IDENTITY)).toMatchObject({ history_generation: 2, kept_bytes: 0 });
+    // Even from the current cursor, the generation is a maximum: the other fields apply, the generation stays.
+    expect(await store.applyThreadsAccountState(IDENTITY, account({ historyGeneration: 1, keptBytes: 5 }), { cursor: cursor(1, 11) }))
+      .toBe(true);
+    expect(store.getThreadsFeedState(IDENTITY)).toMatchObject({ history_generation: 2, kept_bytes: 5 });
+  });
+
+  it('a PATCH answer lands after the feed applied another machine\'s newer change to the thread: not written', async () => {
+    await seed();
+    const sentAt = { cursor: cursor(1, 10) };
+    await store.applyThreadsFeedPage(IDENTITY, {
+      cursor: cursor(1, 11), more: false,
+      rows: [{ type: 'thread', changeSeq: 11, thread: summary(G1, { title: 'Newer', archived: true }) }],
+    }, sentAt);
+    expect(await store.applyThreadPatched(IDENTITY, 1, summary(G1, { title: 'Older', archived: false }), sentAt)).toBe(false);
+    expect(thread(G1)).toMatchObject({ title: 'Newer', archived: 1 });
+    expect(await store.applyThreadPatched(IDENTITY, 1, summary(G1, { title: 'Mine', archived: false }), { cursor: cursor(1, 11) }))
+      .toBe(true);
+    expect(thread(G1)).toMatchObject({ title: 'Mine', archived: 0 });
+  });
+});

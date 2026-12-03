@@ -17,6 +17,7 @@ import {
   AGENT_A,
   AGENT_B,
   SharedClock,
+  afterAnswer,
   bodies,
   localRows,
   makeMachine,
@@ -105,6 +106,20 @@ describe('several threads per agent', () => {
     await expect(a.management.update({ threadId: AGENT_A, title: 'x' })).rejects.toBeInstanceOf(InvalidAgentInputError);
     await expect(a.management.update({ threadId, turnLimit: 21 })).rejects.toBeInstanceOf(InvalidAgentInputError);
     await expect(a.management.update({ threadId })).rejects.toBeInstanceOf(InvalidAgentInputError);
+  });
+
+  it("a change's answer that lands after the feed applied another machine's newer change is not written over it", async () => {
+    const { threadId } = await a.management.create({ memberAgentIds: [AGENT_A], title: 'Draft' });
+    await b.feed.runNow();
+    // A renames; before A's answer arrives, B renames and archives, and A's feed applies B's change.
+    const restore = afterAnswer(a, ROUTE.patchThread, async () => {
+      await b.management.update({ threadId, title: 'Newer', archived: true });
+      await a.feed.runNow();
+    });
+    await a.management.update({ threadId, title: 'Older' });
+    restore();
+    expect(relay.summary(threadId)).toMatchObject({ title: 'Newer', archived: true });
+    expect(a.store.getThreadRow(threadId)).toMatchObject({ title: 'Newer', archived: 1 });
   });
 
   it('a write named with an old history generation is refreshed and sent once more', async () => {

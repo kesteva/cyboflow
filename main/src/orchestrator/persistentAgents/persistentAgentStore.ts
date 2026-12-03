@@ -357,9 +357,12 @@ export class PersistentAgentStore {
     return feedWrites.applyFeedPage(this.core, identity, page, expected);
   }
 
-  /** GET /state or PUT /settings answered: the account state, when it is from the epoch held here. */
-  applyThreadsAccountState(identity: ThreadsIdentity, state: ThreadsAccountState): Promise<boolean> {
-    return feedWrites.applyAccountState(this.core, identity, state);
+  /**
+   * GET /state or PUT /settings answered: the account state, when it is from the epoch held here and the feed
+   * cursor is still the one read before the call was sent (expected.cursor).
+   */
+  applyThreadsAccountState(identity: ThreadsIdentity, state: ThreadsAccountState, expected: { cursor: string | null }): Promise<boolean> {
+    return feedWrites.applyAccountState(this.core, identity, state, expected);
   }
 
   /** A resync / reset answer: forget the feed cursor so the next round takes a snapshot. */
@@ -440,9 +443,14 @@ export class PersistentAgentStore {
     return threadWrites.applyThreadCreated(this.core, identity, epoch, summary);
   }
 
-  /** PATCH /threads/:id answered under account epoch `epoch`: title, archived and turn limit from the answer. */
-  applyThreadPatched(identity: ThreadsIdentity, epoch: number, summary: ThreadSummaryView): Promise<boolean> {
-    return threadWrites.applyThreadPatched(this.core, identity, epoch, summary);
+  /**
+   * PATCH /threads/:id answered under account epoch `epoch`: title, archived and turn limit from the answer, when
+   * the feed cursor is still the one read before the call was sent (expected.cursor).
+   */
+  applyThreadPatched(
+    identity: ThreadsIdentity, epoch: number, summary: ThreadSummaryView, expected: { cursor: string | null },
+  ): Promise<boolean> {
+    return threadWrites.applyThreadPatched(this.core, identity, epoch, summary, expected);
   }
 
   /** POST /threads/:id/read answered under account epoch `epoch` (nothing written when it moved). */

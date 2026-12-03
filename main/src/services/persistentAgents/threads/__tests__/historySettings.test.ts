@@ -14,6 +14,7 @@ import { UNKNOWN_HISTORY_VIEW } from '../historySettings';
 import {
   AGENT_A,
   SharedClock,
+  afterAnswer,
   bodies,
   localRows,
   makeMachine,
@@ -111,6 +112,26 @@ describe('the history option', () => {
     expect(await a.history.refresh()).toMatchObject({ quotaBytes: 5_000 });
     await a.feed.runNow();
     expect(a.history.current()).toMatchObject({ quotaBytes: 7_000 });
+  });
+
+  it("an answer that lands after the feed applied another machine's newer state is not written over it", async () => {
+    // A switches on; before A's answer arrives, B switches off and A's feed applies B's state.
+    let restore = afterAnswer(a, ROUTE.putSettings, async () => {
+      await b.history.setEnabled({ enabled: false });
+      await a.feed.runNow();
+    });
+    expect(await a.history.setEnabled({ enabled: true, ...ACK })).toMatchObject({ enabled: false });
+    restore();
+    expect(relay.accountState().history).toBe('off');
+    // A state read before "Delete history in my account" lands after the feed brought the new generation.
+    restore = afterAnswer(a, ROUTE.getState, async () => {
+      await b.history.deleteHistory();
+      relay.completeOperations();
+      await a.feed.runNow();
+    });
+    expect(await a.history.refresh()).toMatchObject({ historyGeneration: 2 });
+    restore();
+    expect(relay.accountState().historyGeneration).toBe(2);
   });
 
   it('quota fallback: at the kept quota a new record gets a 7-day expiry and is flagged, and both machines show history full', async () => {

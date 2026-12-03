@@ -276,3 +276,25 @@ export function bodies(m: Machine, threadId: string): string[] {
 export function routesSince(relay: FakeThreadsRelay, deviceId: string, from: number): string[] {
   return relay.requests.slice(from).filter((r) => r.deviceId === deviceId).map((r) => r.route);
 }
+
+/**
+ * Run `hook` after the double answered `route` on this machine and before the answer reaches the caller (another
+ * machine's change and a feed apply landing while the call was out). Returns a function that removes it.
+ */
+export function afterAnswer(m: Machine, route: ThreadsHttpRouteName, hook: () => Promise<void>): () => void {
+  const inner = m.switcher.current;
+  m.switcher.use(new Proxy(inner, {
+    get(target, prop, receiver) {
+      const v: unknown = Reflect.get(target, prop, receiver);
+      if (typeof v !== 'function') return v;
+      const fn = v as (...args: unknown[]) => unknown;
+      if (prop !== route) return fn.bind(target);
+      return async (...args: unknown[]) => {
+        const out = await (fn.apply(target, args) as Promise<unknown>);
+        await hook();
+        return out;
+      };
+    },
+  }));
+  return () => m.switcher.use(inner);
+}

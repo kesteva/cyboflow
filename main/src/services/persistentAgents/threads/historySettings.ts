@@ -4,8 +4,9 @@
  *
  * - The view is read from this machine's copy of the account state, which every snapshot and every feed `account`
  *   row keeps current (so a change made on another computer shows here), and which refresh() (GET /state) and the
- *   switch's own answer update at once. A state from another epoch than the one held is not applied: the feed is
- *   kicked to take that epoch's snapshot first.
+ *   switch's own answer update at once, but only when the feed did not move while the call was out: a feed apply in
+ *   between may hold a newer state (another computer switched the option back, or deleted history) that an older
+ *   answer must not overwrite. A state not applied (that, or another epoch than the one held) kicks the feed.
  * - Switching on needs the entitlement and an acknowledgement of the current disclosure
  *   (HISTORY_DISCLOSURE_VERSION; the dialog text lives in the renderer). Switching off sends exactly the switch-off
  *   body, which is admitted without the entitlement and while threads are switched off, and so is GET /state.
@@ -107,8 +108,9 @@ export class HistorySettings {
   /** GET /state now (admitted without the entitlement); returns the view after it. */
   async refresh(): Promise<AgentThreadsHistoryView> {
     const { identity, call } = this.pin(true);
+    const sentAt = this.feedCursor(identity);
     const state = await this.retrying(() => this.deps.transport.getState(call));
-    await this.apply(identity, state);
+    await this.apply(identity, state, sentAt);
     return this.view(identity);
   }
 
@@ -120,8 +122,9 @@ export class HistorySettings {
     const { identity, call } = this.pin(!input.enabled);
     // Exactly { clientOpId, history: 'off' } for the switch-off: any other field would need the entitlement.
     const body: PutSettingsRequest = { clientOpId: this.opId('hist'), history: input.enabled ? HISTORY_ON : HISTORY_OFF };
+    const sentAt = this.feedCursor(identity);
     const state = await this.retrying(() => this.deps.transport.putSettings(body, call));
-    await this.apply(identity, state);
+    await this.apply(identity, state, sentAt);
     return this.view(identity);
   }
 
@@ -136,9 +139,15 @@ export class HistorySettings {
     return { opId, state: toDeleteLedgerState(row?.state ?? 'unsent') };
   }
 
-  private async apply(identity: ThreadsIdentity, state: ThreadsAccountState): Promise<void> {
-    const applied = await this.deps.store.applyThreadsAccountState(identity, state);
-    // Not applied: another epoch than the one held (a restore the feed has not taken in yet), or no snapshot yet.
+  /** The feed cursor held now: an answer is applied only if no feed apply moved it while the call was out. */
+  private feedCursor(identity: ThreadsIdentity): { cursor: string | null } {
+    return { cursor: this.deps.store.getThreadsFeedState(identity)?.cursor ?? null };
+  }
+
+  private async apply(identity: ThreadsIdentity, state: ThreadsAccountState, sentAt: { cursor: string | null }): Promise<void> {
+    const applied = await this.deps.store.applyThreadsAccountState(identity, state, sentAt);
+    // Not applied: the feed moved while the call was out (it may hold a newer state than this answer), another
+    // epoch than the one held (a restore the feed has not taken in yet), or no snapshot yet. The feed reads now.
     if (!applied) this.deps.onChanged?.();
   }
 

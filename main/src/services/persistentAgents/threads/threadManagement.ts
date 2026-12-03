@@ -7,7 +7,9 @@
  *   a retry after a lost answer (or a caller that passes the same id again) creates nothing new: the relay answers
  *   with the existing thread. The answer's summary is stored at once; the feed then brings the same state to every
  *   machine of the account.
- * - Rename, archive, turn limit: PATCH with a clientOpId reused by every retry of one action.
+ * - Rename, archive, turn limit: PATCH with a clientOpId reused by every retry of one action. The answer is stored
+ *   only if the feed did not move while the call was out (another computer's newer change may have landed), else
+ *   the feed brings the current state.
  * - Delete and clear: recorded in the delete ledger with a fresh opId BEFORE anything is sent, then sent by the
  *   delete runner (ThreadDeletes), which records the bound the relay first accepts and re-sends it with that bound
  *   after a server restore. The feed reports completion. A clear is applied to this machine's copy as soon as its
@@ -246,6 +248,8 @@ export class ThreadManagement {
     const thread = this.ownThread(input.threadId, identity);
     if (thread.deleting === 1) throw new ThreadNotWritableError('deleting');
     const expect = this.expectation(identity);
+    // The answer is applied only if no feed apply moved the cursor while the call was out (see applyThreadPatched).
+    const sentAt = { cursor: this.deps.store.getThreadsFeedState(identity)?.cursor ?? null };
     const clientOpId = this.opId('pt');
     const body = (e: ThreadsWriteExpectation): PatchThreadRequest => ({
       clientOpId,
@@ -255,7 +259,8 @@ export class ThreadManagement {
       ...e,
     });
     const summary = await this.send(expect, (e) => this.deps.transport.patchThread(thread.id, body(e), call));
-    await this.deps.store.applyThreadPatched(identity, expect.expectEpoch, summary);
+    await this.deps.store.applyThreadPatched(identity, expect.expectEpoch, summary, sentAt);
+    // Applied or not, the feed reads now: it brings the thread's current state to this machine either way.
     this.deps.onChanged?.();
   }
 

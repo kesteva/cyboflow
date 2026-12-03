@@ -174,15 +174,21 @@ export function applyThreadCreated(
 
 /**
  * PATCH /threads/:id answered under account epoch `epoch`: the title (a group thread), archived and turn limit
- * the answer carries, on this account's row. Nothing is written when the epoch moved. Returns whether it applied.
+ * the answer carries, on this account's row. Conditional on what this machine held when the call was sent:
+ * nothing is written when the epoch moved or the feed cursor is no longer `expected.cursor` (a feed apply in
+ * between may have brought another machine's newer change to the same thread, which an older answer must not
+ * undo; the feed brings the thread's current state instead). Returns whether it applied (false: the caller kicks
+ * the feed).
  */
 export function applyThreadPatched(
-  core: StoreCore, identity: ThreadsIdentity, epoch: number, summary: ThreadSummaryView,
+  core: StoreCore, identity: ThreadsIdentity, epoch: number, summary: ThreadSummaryView, expected: { cursor: string | null },
 ): Promise<boolean> {
   return core.write(THREADS_QUEUE, () => {
     const fs = getFeedStateRow(core, identity);
     const thread = getThreadRow(core, summary.threadId);
-    if (!fs || fs.epoch !== epoch || !thread || !stampedFor(thread, identity)) return { result: false, emits: [] };
+    if (!fs || fs.epoch !== epoch || fs.cursor !== expected.cursor || !thread || !stampedFor(thread, identity)) {
+      return { result: false, emits: [] };
+    }
     const limit = summary.round?.limit;
     const turnLimit = Number.isSafeInteger(limit) && limit >= TURN_LIMIT_MIN && limit <= TURN_LIMIT_MAX ? limit : thread.turn_limit;
     core.stmt('UPDATE persistent_agent_threads SET title = ?, archived = ?, turn_limit = ?, updated_at = ? WHERE id = ?').run(

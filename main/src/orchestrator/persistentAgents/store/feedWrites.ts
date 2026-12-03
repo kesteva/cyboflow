@@ -258,16 +258,27 @@ export function applyFeedPage(
 }
 
 /**
- * GET /state or PUT /settings answered: the account state (option, sizes, quota, history generation), applied only
- * when it is from the epoch this machine holds (another epoch means a restore the feed has not taken in yet).
- * Returns whether it applied.
+ * GET /state or PUT /settings answered: the account state (option, sizes, quota, history generation). Conditional
+ * on what this machine held when the call was sent: applied only when it is from the epoch held here (another
+ * epoch means a restore the feed has not taken in yet) AND the feed cursor is still `expected.cursor`. A feed or
+ * snapshot apply in between may have written a newer account state (another machine switched the option, or
+ * deleted history), which an older answer must not overwrite; the feed brings the current state instead (the
+ * account row changed, so it is in a later page). The history generation never goes down. Returns whether it
+ * applied (false: the caller kicks the feed).
  */
-export function applyAccountState(core: StoreCore, identity: ThreadsIdentity, state: ThreadsAccountState): Promise<boolean> {
+export function applyAccountState(
+  core: StoreCore, identity: ThreadsIdentity, state: ThreadsAccountState, expected: { cursor: string | null },
+): Promise<boolean> {
   return core.write(THREADS_QUEUE, () => {
     const fs = getFeedStateRow(core, identity);
-    if (!fs || fs.epoch === null || !isAccountState(state) || state.epoch !== fs.epoch) return { result: false, emits: [] };
-    const changed = accountDiffers(fs, state);
-    writeAccountInTxn(core, identity, state, core.iso());
+    if (!fs || fs.epoch === null || !isAccountState(state) || state.epoch !== fs.epoch || fs.cursor !== expected.cursor) {
+      return { result: false, emits: [] };
+    }
+    const next: ThreadsAccountState = fs.history_generation !== null && fs.history_generation > state.historyGeneration
+      ? { ...state, historyGeneration: fs.history_generation }
+      : state;
+    const changed = accountDiffers(fs, next);
+    writeAccountInTxn(core, identity, next, core.iso());
     return { result: true, emits: changed ? [{ t: 'a', ev: { kind: 'history', agentId: null } }] : [] };
   });
 }
