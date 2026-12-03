@@ -8,9 +8,25 @@
  * Renderer → main secrets: CredentialChoice.secret, AddCredentialInput.secret, RotateCredentialInput.secret.
  * Inbound text is untrusted: render it as escaped plain text only, never as markdown/HTML.
  *
- * Imports nothing but shared/utils/timestamp (no Node, no Electron): the renderer bundles it.
+ * Imports nothing but shared/utils/timestamp and the vendored relay protocol (itself import-free; the only
+ * source of agent-thread wire enums): no Node, no Electron. The renderer bundles it.
  */
 import { parseTimestamp } from '../utils/timestamp';
+import {
+  THREAD_DELIVERY_STATES,
+  THREAD_POST_STATES,
+  THREAD_RECORD_KINDS,
+  THREAD_SENDER_KINDS,
+  THREAD_SKIP_REASONS,
+  THREAD_SYSTEM_CODES,
+  type ThreadDeliveryState,
+  type ThreadPostState,
+  type ThreadRecordKind,
+  type ThreadSenderKind,
+  type ThreadSkipReason,
+  type ThreadSystemCode,
+  type ThreadSystemView,
+} from './relayProtocol';
 
 // ==== Config gate ===========================================================================
 
@@ -164,6 +180,52 @@ export const PERSISTENT_AGENTS_ERROR_NAMES = {
   connector: 'ConnectorError',
 } as const;
 
+// ---- Agent threads (the wire enums come from the vendored relay protocol) -------------------
+
+export {
+  THREAD_DELIVERY_STATES,
+  THREAD_POST_STATES,
+  THREAD_RECORD_KINDS,
+  THREAD_SENDER_KINDS,
+  THREAD_SKIP_REASONS,
+  THREAD_SYSTEM_CODES,
+};
+export type {
+  ThreadDeliveryState,
+  ThreadPostState,
+  ThreadRecordKind,
+  ThreadSenderKind,
+  ThreadSkipReason,
+  ThreadSystemCode,
+  ThreadSystemView,
+};
+
+/**
+ * Local display bands of a thread's messages, in order: pre-cut-over rows in their old order, then records
+ * the relay sequenced (by seq), then this machine's pending posts (in insert order).
+ */
+export const THREAD_BAND_LEGACY = 0;
+export const THREAD_BAND_SEQUENCED = 1;
+export const THREAD_BAND_PENDING = 2;
+export const THREAD_BANDS = [THREAD_BAND_LEGACY, THREAD_BAND_SEQUENCED, THREAD_BAND_PENDING] as const;
+export type ThreadBand = (typeof THREAD_BANDS)[number];
+
+/** home = an agent's private 1:1 thread (its id is the agent id); group = any other thread. */
+export const THREAD_KINDS = ['home', 'group'] as const;
+export type ThreadKind = (typeof THREAD_KINDS)[number];
+
+/** persistent_agents.directory_state: how this machine's agent row relates to the account directory. */
+export const AGENT_DIRECTORY_STATES = ['local', 'registered', 'handle_conflict', 'adopted'] as const;
+export type AgentDirectoryState = (typeof AGENT_DIRECTORY_STATES)[number];
+
+/** persistent_agent_thread_ranges.kind: a seq range this machine holds, or a closed gap a page reported. */
+export const THREAD_RANGE_KINDS = ['held', 'gap'] as const;
+export type ThreadRangeKind = (typeof THREAD_RANGE_KINDS)[number];
+
+/** persistent_agent_delete_ledger.state: not yet accepted, accepted (bound known), or finished everywhere. */
+export const DELETE_LEDGER_STATES = ['unsent', 'pending', 'done'] as const;
+export type DeleteLedgerState = (typeof DELETE_LEDGER_STATES)[number];
+
 /** Narrow an unknown DB/wire value to a code-validated enum. */
 export function isOneOf<T extends string>(values: readonly T[], v: unknown): v is T {
   return typeof v === 'string' && (values as readonly string[]).includes(v);
@@ -187,6 +249,15 @@ export const BRIDGE_STALE_AFTER_MS = 24 * 3_600_000;     // > 24 h with no inbou
 export const PERSISTENT_AGENT_PAIRING_TTL_MS = 10 * 60_000;
 /** Shown expiry = issue time + PAIRING_TTL − this, so the UI never shows a code the server already expired. */
 export const PAIRING_DISPLAY_SAFETY_MS = 5_000;
+/** Equal to relayProtocol.ts THREAD_MESSAGE_MAX_BYTES (asserted by a shared test): body plus links. */
+export const PERSISTENT_AGENT_MAX_THREAD_MESSAGE_BYTES = 61_440;
+/** Equal to relayProtocol.ts THREAD_MEMBERS_MAX (asserted by a shared test). */
+export const PERSISTENT_AGENT_MAX_THREAD_MEMBERS = 8;
+/** Equal to relayProtocol.ts TURN_LIMIT_DEFAULT / TURN_LIMIT_MAX (asserted by a shared test). */
+export const DEFAULT_AUTO_TURN_LIMIT = 6;
+export const MAX_AUTO_TURN_LIMIT = 20;
+/** First page of a thread's history; equal to relayProtocol.ts THREADS_PAGE_DEFAULT_LIMIT (asserted). */
+export const THREAD_HISTORY_PAGE = 50;
 
 // ==== Connector descriptor & availability ==================================================
 
@@ -384,6 +455,71 @@ export interface AgentView {
 
 export interface LinkView { url: string; domain: string }
 
+/** Who wrote a thread record (sender.kind is authoritative: only 'user' is the user). */
+export interface AgentThreadSenderView {
+  kind: ThreadSenderKind;
+  /** The agent for kind 'agent' (also on a record the user moved: its original author); else null. */
+  agentId: string | null;
+  /** The agent's local handle and name when this machine has its row; else null. */
+  handle: string | null;
+  displayName: string | null;
+}
+
+/** One record going to one member (a receipt is a delivery state, never a message). */
+export interface AgentThreadDeliveryView {
+  agentId: string;
+  state: ThreadDeliveryState;
+  /** Set when state is 'skipped'. */
+  reason: ThreadSkipReason | null;
+  /** An addressed delivery wakes the vendor; a context delivery does not. */
+  addressed: boolean;
+  /** ISO: when the state last changed (relay clock); null when unknown. */
+  at: string | null;
+}
+
+export interface AgentThreadMemberView {
+  agentId: string;
+  /** null when this machine has no row for the agent yet. */
+  handle: string | null;
+  displayName: string | null;
+  vendor: PersistentAgentVendor | null;
+  joinedSeq: number;
+}
+
+export interface AgentThreadRoundView {
+  round: number;
+  autoUsed: number;
+  limit: number;
+  paused: boolean;
+  heldCount: number;
+}
+
+/** One thread as the rail and the header show it (main → renderer). */
+export interface AgentThreadSummaryView {
+  id: string;
+  kind: ThreadKind;
+  /** null on a home thread: show the agent's display name. */
+  title: string | null;
+  /** The agent of a home thread; null on a group thread. */
+  homeAgentId: string | null;
+  members: AgentThreadMemberView[];
+  unreadCount: number;
+  /** ISO time of the newest record; null for an empty thread. */
+  lastRecordAt: string | null;
+  round: AgentThreadRoundView;
+  archived: boolean;
+  /** A delete is in progress on the relay; posts are refused. */
+  deleting: boolean;
+  /** ISO: the thread was deleted everywhere; its row is kept for pending posts that failed with it. */
+  deletedAt: string | null;
+  /** The thread has history the account does not hold ("Earlier messages were not kept in your account"). */
+  earlierNotKept: boolean;
+  /** Kept after a server restore although the account no longer has it ("not in your account"). */
+  notInAccount: boolean;
+  /** Belongs to an account other than the signed-in one (paused, read-only). */
+  otherAccount: boolean;
+}
+
 export interface ThreadMessageView {
   id: string;
   connectionId: string | null;
@@ -409,10 +545,48 @@ export interface ThreadMessageView {
   remoteAck: 'acked' | 'declined' | null;
   // inbound only:
   readAt: string | null;
+  // ---- agent threads (pre-cut-over rows fill these from their legacy columns) ----
+  /** The thread this message belongs to (a home thread's id is its agent's id). */
+  threadId: string;
+  /** The relay record id once sequenced; null for pre-cut-over rows and pending posts. */
+  recordId: string | null;
+  band: ThreadBand;
+  /** Sort key decided in main (threadOrderKey): compare as strings, ascending = oldest first. */
+  orderKey: string;
+  /** Position once sequenced; null otherwise. */
+  epoch: number | null;
+  seq: number | null;
+  sender: AgentThreadSenderView;
+  /** Who the record addresses: everyone, or the listed agents (none = nobody). */
+  addressed: { all: boolean; agentIds: string[] };
+  /** This machine's own post: pending / posted / failed / outcome_unknown; null for anything else. */
+  postState: ThreadPostState | null;
+  /** Per-member deliveries ([] for pre-cut-over rows and records whose deliveries are not synced). */
+  deliveries: AgentThreadDeliveryView[];
+  /** Stored but not forwarded (the thread paused on its turn limit). */
+  held: boolean;
+  /** Present on system records. */
+  systemCode: ThreadSystemCode | null;
+  system: ThreadSystemView | null;
+  /** The user moved this agent message here from the agent's private thread. */
+  movedByUser: boolean;
+  /** ISO content expiry on the relay; null = kept until deleted (or a local-only row). */
+  expiresAt: string | null;
+  /** Left behind by a server restore: only this machine has it. */
+  notInAccount: boolean;
 }
 
-/** Messages oldest → newest; `before` (a message id) pages backwards. */
-export interface ThreadPage { agentId: string; messages: ThreadMessageView[]; hasMore: boolean }
+/**
+ * Messages oldest → newest; `before` (a message id) pages backwards. threadId is the agent's home thread
+ * (its id is the agent id); earlierNotKept is true when the account no longer holds older history.
+ */
+export interface ThreadPage {
+  agentId: string;
+  threadId: string;
+  messages: ThreadMessageView[];
+  hasMore: boolean;
+  earlierNotKept: boolean;
+}
 
 export interface ActivityView {
   id: string; connectionId: string; remoteScope: string | null; type: ActivityType;
@@ -484,12 +658,16 @@ export type ForgetCredentialResult = PersistentAgentsResult;
 // ==== Events (signals; the renderer re-queries) ============================================
 
 export interface PersistentAgentsChangedEvent {
-  kind: 'agents' | 'connection' | 'unread' | 'credentials' | 'status';
+  /** threads = the thread list changed; history = the account's history option, size or quota changed. */
+  kind: 'agents' | 'connection' | 'unread' | 'credentials' | 'status' | 'threads' | 'history';
   agentId: string | null;
 }
 export interface PersistentAgentThreadEvent {
+  /** The agent (for a home thread: the agent whose thread it is). */
   agentId: string;
-  kind: 'messages' | 'receipts' | 'read' | 'activity' | 'usage' | 'connection';
+  /** The thread; absent on events of the pre-thread message table (there the thread is the agent's). */
+  threadId?: string;
+  kind: 'messages' | 'receipts' | 'read' | 'activity' | 'usage' | 'connection' | 'deliveries' | 'members' | 'thread';
   messageIds: string[];
 }
 
@@ -656,6 +834,25 @@ export function deriveHealth(c: HealthInput, now: Date): HealthView {
   if (age <= HEALTH_AMBER_MAX_AGE_MS) return view('amber', connected);
   if (c.kind === 'bridge') return view('neutral', staleCopy, staleBanner);
   return view('amber', connected);
+}
+
+// ---- Thread order keys ----------------------------------------------------------------------
+
+const ORDER_KEY_DIGITS = 16;
+
+function orderKeyPart(n: number): string {
+  const v = Number.isSafeInteger(n) && n >= 0 ? n : 0;
+  return String(v).padStart(ORDER_KEY_DIGITS, '0');
+}
+
+/**
+ * The display sort key of a thread message, compared as a string: band first (pre-cut-over rows, then
+ * sequenced records, then pending posts), then the position inside the band (old order, seq, insert order),
+ * then the epoch (a record a restore left behind sorts just before a newer one that reuses its seq). No
+ * clock is involved. Negative or non-integer parts count as 0.
+ */
+export function threadOrderKey(band: ThreadBand, position: number, epoch: number | null = null): string {
+  return `${band}:${orderKeyPart(position)}:${orderKeyPart(epoch ?? 0)}`;
 }
 
 // ---- Send labels (never a "read"/"seen"/"delivered" state) ---------------------------------

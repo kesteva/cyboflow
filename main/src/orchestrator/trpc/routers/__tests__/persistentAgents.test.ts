@@ -373,13 +373,18 @@ describe('queries through the router', () => {
     const seen: unknown[] = [];
     facade.status = () => ({ ...DISABLED_PERSISTENT_AGENTS_STATUS, devBuild: true });
     facade.listAgents = (input) => { seen.push(input); return []; };
-    facade.getThread = (input) => { seen.push(input); return { agentId: input.agentId, messages: [], hasMore: false }; };
+    facade.getThread = (input) => {
+      seen.push(input);
+      return { agentId: input.agentId, threadId: input.agentId, messages: [], hasMore: false, earlierNotKept: false };
+    };
     setPersistentAgentsFacade(facade);
     const pa = caller();
     expect((await pa.status()).devBuild).toBe(true);
     await pa.listAgents();
     await pa.listAgents({ includeArchived: true });
-    expect(await pa.getThread({ agentId: 'a1' })).toEqual({ agentId: 'a1', messages: [], hasMore: false });
+    expect(await pa.getThread({ agentId: 'a1' })).toEqual({
+      agentId: 'a1', threadId: 'a1', messages: [], hasMore: false, earlierNotKept: false,
+    });
     expect(seen).toEqual([{ includeArchived: false }, { includeArchived: true }, { agentId: 'a1', limit: 50 }]);
   });
 

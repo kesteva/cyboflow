@@ -1,5 +1,5 @@
 /**
- * Row shapes of the persistent-agents tables (migration 151) and the pure row → domain helpers the store,
+ * Row shapes of the persistent-agents tables (migrations 151 and 154) and the pure row → domain helpers the store,
  * the views and the services share. Snake_case fields mirror the DDL exactly.
  *
  * Enums are code-validated (the migration has no CHECK constraints): every mapper narrows with `isOneOf`
@@ -48,6 +48,36 @@ import {
   type VerifiedFlag,
   type VerifyFact,
 } from '../../../../shared/types/persistentAgents';
+import {
+  AGENT_DIRECTORY_STATES,
+  DELETE_LEDGER_STATES,
+  THREAD_BAND_LEGACY,
+  THREAD_BANDS,
+  THREAD_RANGE_KINDS,
+  type AgentDirectoryState,
+  type DeleteLedgerState,
+  type ThreadBand,
+  type ThreadRangeKind,
+} from '../../../../shared/types/persistentAgents';
+import {
+  SHARE_LAST_OPTIONS,
+  THREAD_DELIVERY_STATES,
+  THREAD_GAP_REASONS,
+  THREAD_POST_STATES,
+  THREAD_RECORD_KINDS,
+  THREAD_SENDER_KINDS,
+  THREAD_SKIP_REASONS,
+  DIGEST_REASONS,
+  isAgentId,
+  type ThreadDeliveryState,
+  type ThreadEpochStart,
+  type ThreadGapReason,
+  type ThreadPostState,
+  type ThreadRecordKind,
+  type ThreadSenderKind,
+  type ThreadSkipReason,
+  type ThreadSystemView,
+} from '../../../../shared/types/relayProtocol';
 import type { ConnectionHandle, SendReceipt } from '../../services/persistentAgents/connectorContract';
 import type { LoggerLike } from '../types';
 
@@ -64,6 +94,12 @@ export interface AgentRow {
   archived_at: string | null;
   created_at: string;
   updated_at: string;
+  // Migration 154. Optional in the type only so row literals that predate it still type-check; a row read
+  // from the database always carries them.
+  account_id?: string | null;
+  origin?: string | null;
+  relay_generation?: number | null;
+  directory_state?: string;
 }
 
 export interface ConnectionRow {
@@ -102,6 +138,8 @@ export interface ConnectionRow {
   replaced_at: string | null;
   created_at: string;
   updated_at: string;
+  /** Migration 154 (optional in the type only, like AgentRow's 154 columns). */
+  bind_state?: string | null;
 }
 
 export interface MessageRow {
@@ -183,6 +221,154 @@ export interface UsageRow {
   active_seconds: number | null;
   coverage: string;
   computed_at: string;
+}
+
+// ---- Agent threads (migration 154) -------------------------------------------------------------
+
+export interface ThreadRow {
+  id: string;
+  account_id: string | null;
+  origin: string | null;
+  is_home: number;
+  home_agent_id: string | null;
+  title: string | null;
+  archived: number;
+  deleting: number;
+  head_epoch: number | null;
+  head_seq: number | null;
+  head_at: string | null;
+  deliveries_head: number;
+  synced_seq: number;
+  synced_deliveries_head: number;
+  cleared_through_epoch: number | null;
+  cleared_through_seq: number | null;
+  epoch_starts_json: string | null;
+  read_through_epoch: number | null;
+  read_through_seq: number | null;
+  unread_count: number;
+  round: number;
+  auto_used: number;
+  turn_limit: number | null;
+  paused: number;
+  held_count: number;
+  opened_at: string | null;
+  not_in_account: number;
+  deleted_at: string | null;
+  relay_created_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ThreadMemberRow {
+  thread_id: string;
+  agent_id: string;
+  joined_seq: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ThreadMessageRow {
+  id: string;
+  thread_id: string;
+  account_id: string | null;
+  origin: string | null;
+  band: number;
+  order_key: number;
+  record_id: string | null;
+  client_op_id: string | null;
+  epoch: number | null;
+  seq: number | null;
+  record_kind: string;
+  sender_kind: string;
+  sender_agent_id: string | null;
+  addressed_all: number;
+  addressed_json: string | null;
+  mentions_json: string | null;
+  body: string;
+  links_json: string | null;
+  system_json: string | null;
+  delivery_json: string | null;
+  moved_json: string | null;
+  imported_from: string | null;
+  quota_fallback: number;
+  at: string | null;
+  expires_at: string | null;
+  post_state: string | null;
+  post_attempts: number;
+  next_attempt_at: string | null;
+  last_error: string | null;
+  attempted_epoch: number | null;
+  not_in_account: number;
+  legacy_direction: string | null;
+  legacy_author: string | null;
+  legacy_kind: string | null;
+  legacy_connection_id: string | null;
+  legacy_send_state: string | null;
+  legacy_remote_event_id: string | null;
+  is_probe: number;
+  read_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface DeliveryRow {
+  record_id: string;
+  agent_id: string;
+  thread_id: string;
+  state: string;
+  reason: string | null;
+  addressed: number;
+  at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface FeedStateRow {
+  origin: string;
+  account_id: string;
+  epoch: number | null;
+  cursor: string | null;
+  threads_enabled: number;
+  history: string | null;
+  history_generation: number | null;
+  kept_bytes: number | null;
+  quota_bytes: number | null;
+  history_full: number;
+  store_full: number;
+  user_display_name: string | null;
+  snapshot_at: string | null;
+  last_feed_at: string | null;
+  last_error: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ThreadRangeRow {
+  thread_id: string;
+  epoch: number;
+  from_seq: number;
+  to_seq: number;
+  kind: string;
+  reason: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface DeleteLedgerRow {
+  op_id: string;
+  origin: string;
+  account_id: string;
+  kind: string;
+  thread_id: string | null;
+  through_epoch: number | null;
+  through_seq: number | null;
+  history_generation: number | null;
+  state: string;
+  attempts: number;
+  last_error: string | null;
+  accepted_at: string | null;
+  created_at: string;
+  updated_at: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -285,6 +471,36 @@ export const toCredentialState = (v: unknown, logger?: LoggerLike): VendorCreden
   narrow(VENDOR_CREDENTIAL_STATES, v, 'undecryptable', 'credential.state', logger);
 export const toActivityType = (v: unknown): ActivityType => (isOneOf(ACTIVITY_TYPES, v) ? v : 'unknown');
 export const toUsageCoverage = (v: unknown): UsageCoverage => (isOneOf(USAGE_COVERAGES, v) ? v : 'partial');
+
+// Agent threads. Safe defaults never claim more than is known: an unknown delivery state reads as 'queued'
+// (nothing happened yet), an unknown own-post state as 'outcome_unknown' (never re-sent on its own, the user
+// decides), an unknown sender as 'system' (never the user), an unknown band as the pre-cut-over band.
+export const toDeliveryState = (v: unknown, logger?: LoggerLike): ThreadDeliveryState =>
+  narrow(THREAD_DELIVERY_STATES, v, 'queued', 'delivery.state', logger);
+export const toPostState = (v: unknown, logger?: LoggerLike): ThreadPostState =>
+  narrow(THREAD_POST_STATES, v, 'outcome_unknown', 'thread_message.post_state', logger);
+export const toSenderKind = (v: unknown, logger?: LoggerLike): ThreadSenderKind =>
+  narrow(THREAD_SENDER_KINDS, v, 'system', 'thread_message.sender_kind', logger);
+export const toRecordKind = (v: unknown, logger?: LoggerLike): ThreadRecordKind =>
+  narrow(THREAD_RECORD_KINDS, v, 'system', 'thread_message.record_kind', logger);
+export const toDirectoryState = (v: unknown, logger?: LoggerLike): AgentDirectoryState =>
+  narrow(AGENT_DIRECTORY_STATES, v, 'local', 'agent.directory_state', logger);
+export const toRangeKind = (v: unknown, logger?: LoggerLike): ThreadRangeKind =>
+  narrow(THREAD_RANGE_KINDS, v, 'gap', 'thread_range.kind', logger);
+export const toGapReason = (v: unknown): ThreadGapReason => (isOneOf(THREAD_GAP_REASONS, v) ? v : 'expired');
+/** An unknown ledger state keeps the delete in play: a repeat with its bound is always safe. */
+export const toDeleteLedgerState = (v: unknown, logger?: LoggerLike): DeleteLedgerState =>
+  narrow(DELETE_LEDGER_STATES, v, 'pending', 'delete_ledger.state', logger);
+
+export function toSkipReason(v: unknown): ThreadSkipReason | null {
+  return isOneOf(THREAD_SKIP_REASONS, v) ? v : null;
+}
+export function toPostStateOrNull(v: unknown, logger?: LoggerLike): ThreadPostState | null {
+  return v === null || v === undefined ? null : toPostState(v, logger);
+}
+export function toThreadBand(v: unknown): ThreadBand {
+  return THREAD_BANDS.find((b) => b === v) ?? THREAD_BAND_LEGACY;
+}
 
 export function toTransport(v: unknown): PersistentAgentTransport | null {
   return isOneOf(PERSISTENT_AGENT_TRANSPORTS, v) ? v : null;
@@ -401,6 +617,89 @@ export function parseLinks(json: string | null): string[] {
   } catch {
     return [];
   }
+}
+
+/** A JSON array of ids → string[] ([] on any problem; non-string entries dropped). */
+export function parseIdList(json: string | null): string[] {
+  return parseLinks(json);
+}
+
+function parseJsonRecord(json: string | null): Record<string, unknown> | null {
+  if (!json) return null;
+  try {
+    const v: unknown = JSON.parse(json);
+    return isRecord(v) ? v : null;
+  } catch {
+    return null;
+  }
+}
+
+const isStr = (v: unknown): v is string => typeof v === 'string';
+const isInt = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v);
+
+/** epoch_starts_json → ThreadEpochStart[] (malformed entries dropped). */
+export function parseEpochStarts(json: string | null): ThreadEpochStart[] {
+  if (!json) return [];
+  try {
+    const v: unknown = JSON.parse(json);
+    if (!Array.isArray(v)) return [];
+    return v.filter((e): e is ThreadEpochStart => isRecord(e) && isInt(e.epoch) && isInt(e.firstSeq))
+      .map((e) => ({ epoch: e.epoch, firstSeq: e.firstSeq }));
+  } catch {
+    return [];
+  }
+}
+
+/** system_json → the typed system payload, validated per code (anything malformed → null). */
+export function parseSystemView(json: string | null): ThreadSystemView | null {
+  const v = parseJsonRecord(json);
+  if (!v) return null;
+  switch (v.code) {
+    case 'member_joined': {
+      const shareLast = SHARE_LAST_OPTIONS.find((o) => o === v.shareLast);
+      return isStr(v.agentId) && shareLast !== undefined ? { code: v.code, agentId: v.agentId, shareLast } : null;
+    }
+    case 'member_left':
+      return isStr(v.agentId) ? { code: v.code, agentId: v.agentId } : null;
+    case 'pairing_completed': {
+      if (!isStr(v.connectionId)) return null;
+      const c = v.client;
+      if (c === null) return { code: v.code, connectionId: v.connectionId, client: null };
+      if (!isRecord(c) || !isStr(c.redirectHost) || !(c.name === null || isStr(c.name))) return null;
+      return { code: v.code, connectionId: v.connectionId, client: { name: c.name, redirectHost: c.redirectHost } };
+    }
+    case 'pair_confirmed':
+    case 'connection_disconnected':
+      return isStr(v.connectionId) ? { code: v.code, connectionId: v.connectionId } : null;
+    case 'connection_replaced':
+      return isStr(v.fromConnectionId) && isStr(v.toConnectionId) && isInt(v.generation)
+        ? { code: v.code, fromConnectionId: v.fromConnectionId, toConnectionId: v.toConnectionId, generation: v.generation }
+        : null;
+    case 'connection_repaired':
+      return isStr(v.connectionId) && isInt(v.generation)
+        ? { code: v.code, connectionId: v.connectionId, generation: v.generation }
+        : null;
+    case 'digest': {
+      if (!isOneOf(DIGEST_REASONS, v.reason) || !isInt(v.round) || !isInt(v.part) || !isInt(v.parts)) return null;
+      if (!Array.isArray(v.recordIds) || !v.recordIds.every(isStr)) return null;
+      if (!(v.forAgentId === null || isStr(v.forAgentId))) return null;
+      return {
+        code: v.code, reason: v.reason, round: v.round, recordIds: [...v.recordIds], forAgentId: v.forAgentId,
+        part: v.part, parts: v.parts,
+      };
+    }
+    case 'moved':
+      return isStr(v.recordId) && isStr(v.toThreadId) ? { code: v.code, recordId: v.recordId, toThreadId: v.toThreadId } : null;
+    case 'legacy_note':
+      return { code: v.code };
+    default:
+      return null;
+  }
+}
+
+/** True for a home thread row (its id is an agent id and the row says so). */
+export function isHomeThreadRow(row: Pick<ThreadRow, 'id' | 'is_home'>): boolean {
+  return row.is_home === 1 && isAgentId(row.id);
 }
 
 // ---------------------------------------------------------------------------

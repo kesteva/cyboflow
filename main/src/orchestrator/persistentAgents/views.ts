@@ -6,8 +6,19 @@
  */
 import {
   REVOKE_SURFACE_AFTER,
+  THREAD_BAND_LEGACY,
+  THREAD_BAND_PENDING,
+  threadOrderKey,
   type ActivityView,
+  type AgentThreadDeliveryView,
+  type AgentThreadMemberView,
+  type AgentThreadSenderView,
+  type AgentThreadSummaryView,
   type AgentView,
+  type MessageAuthor,
+  type MessageDirection,
+  type MessageKind,
+  type SendState,
   type ConnectorAvailability,
   type ConnectionView,
   type CredentialReference,
@@ -17,10 +28,14 @@ import {
   type PendingSwitchView,
   type RetiredConnectionView,
   type ThreadMessageView,
+  type ThreadPostState,
+  type ThreadRecordKind,
+  type ThreadSenderKind,
   type UsageCoverage,
   type UsageView,
   type VerifyFact,
 } from '../../../../shared/types/persistentAgents';
+import { TURN_LIMIT_DEFAULT, type ThreadDeliveryState } from '../../../../shared/types/relayProtocol';
 import type { AgentConnector, ConnectionHandle } from '../../services/persistentAgents/connectorContract';
 import type { AgentConnectionsData } from './persistentAgentStore';
 import {
@@ -44,11 +59,24 @@ import {
   toTransport,
   toUsageCoverage,
   toVendor,
+  isHomeThreadRow,
+  parseIdList,
+  parseSystemView,
+  toDeliveryState,
+  toPostStateOrNull,
+  toRecordKind,
+  toSenderKind,
+  toSkipReason,
+  toThreadBand,
   type AgentRow,
   type ConnectionRow,
   type CredentialRow,
+  type DeliveryRow,
   type EventRow,
   type MessageRow,
+  type ThreadMemberRow,
+  type ThreadMessageRow,
+  type ThreadRow,
   type UsageRow,
 } from './rows';
 
@@ -246,9 +274,17 @@ function parseDelivery(json: string | null): ThreadMessageView['delivery'] {
   }
 }
 
+function legacySender(author: MessageAuthor, agentId: string): AgentThreadSenderView {
+  if (author === 'user') return { kind: 'user', agentId: null, handle: null, displayName: null };
+  if (author === 'agent') return { kind: 'agent', agentId, handle: null, displayName: null };
+  return { kind: 'system', agentId: null, handle: null, displayName: null };
+}
+
+/** A row of the pre-thread message table (its thread is the agent's home thread, whose id is the agent id). */
 export function buildThreadMessageView(row: MessageRow): ThreadMessageView {
   const direction = toMessageDirection(row.direction);
   const outbound = direction === 'out';
+  const author = toMessageAuthor(row.author);
   return {
     id: row.id,
     connectionId: row.connection_id,
@@ -269,6 +305,230 @@ export function buildThreadMessageView(row: MessageRow): ThreadMessageView {
     pickedUpAt: outbound ? row.picked_up_at : null,
     remoteAck: outbound && (row.remote_ack === 'acked' || row.remote_ack === 'declined') ? row.remote_ack : null,
     readAt: direction === 'in' ? row.read_at : null,
+    threadId: row.agent_id,
+    recordId: null,
+    band: THREAD_BAND_LEGACY,
+    orderKey: threadOrderKey(THREAD_BAND_LEGACY, row._rowid),
+    epoch: null,
+    seq: null,
+    sender: legacySender(author, row.agent_id),
+    addressed: { all: author === 'user', agentIds: [] },
+    postState: null,
+    deliveries: [],
+    held: false,
+    systemCode: null,
+    system: null,
+    movedByUser: false,
+    expiresAt: null,
+    notInAccount: false,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Agent threads (migration 154 rows → views)
+// ---------------------------------------------------------------------------
+
+/** The agent rows a thread view resolves handles and names from (missing = not on this machine yet). */
+export type AgentRowLookup = ReadonlyMap<string, AgentRow>;
+
+export function buildDeliveryView(row: DeliveryRow): AgentThreadDeliveryView {
+  const state = toDeliveryState(row.state);
+  return {
+    agentId: row.agent_id,
+    state,
+    reason: state === 'skipped' ? toSkipReason(row.reason) : null,
+    addressed: row.addressed === 1,
+    at: row.at,
+  };
+}
+
+/** The pre-thread send fields the D1 renderer reads (deriveSendLabel), derived from a post and its deliveries. */
+export interface LegacySendFields {
+  sendState: SendState | null;
+  pickedUpAt: string | null;
+  remoteAck: 'acked' | 'declined' | null;
+}
+
+const PICKED_UP_STATES: readonly ThreadDeliveryState[] = ['picked_up', 'accepted', 'declined'];
+const UNDELIVERED_TERMINAL: readonly ThreadDeliveryState[] = ['skipped', 'expired', 'too_large'];
+
+/**
+ * Map a user record's post state and deliveries onto the pre-thread send fields:
+ * pending → queued; outcome_unknown → ambiguous; failed → failed; posted → on_bridge, or failed when every
+ * delivery ended without a pickup (skipped, expired, too large). The earliest pickup among the deliveries
+ * gives pickedUpAt; any accepted delivery gives 'acked', else any declined one 'declined'.
+ * A record that is not the user's has no send fields.
+ */
+export function legacySendFields(
+  senderKind: ThreadSenderKind,
+  postState: ThreadPostState | null,
+  deliveries: readonly AgentThreadDeliveryView[],
+): LegacySendFields {
+  if (senderKind !== 'user') return { sendState: null, pickedUpAt: null, remoteAck: null };
+  let pickedUpAt: string | null = null;
+  let accepted = false;
+  let declined = false;
+  for (const d of deliveries) {
+    if (PICKED_UP_STATES.includes(d.state)) {
+      const at = d.at ?? '';
+      if (pickedUpAt === null || (at !== '' && at < pickedUpAt)) pickedUpAt = d.at ?? pickedUpAt;
+    }
+    if (d.state === 'accepted') accepted = true;
+    if (d.state === 'declined') declined = true;
+  }
+  const remoteAck = accepted ? 'acked' : declined ? 'declined' : null;
+  // A user record seen from another machine carries no post state: it is posted.
+  const effective = postState ?? 'posted';
+  let sendState: SendState;
+  switch (effective) {
+    case 'pending': sendState = 'queued'; break;
+    case 'outcome_unknown': sendState = 'ambiguous'; break;
+    case 'failed': sendState = 'failed'; break;
+    case 'posted':
+      sendState = deliveries.length > 0 && deliveries.every((d) => UNDELIVERED_TERMINAL.includes(d.state))
+        ? 'failed'
+        : 'on_bridge';
+      break;
+  }
+  return { sendState, pickedUpAt, remoteAck };
+}
+
+function recordDirection(sender: ThreadSenderKind): MessageDirection {
+  return sender === 'user' ? 'out' : 'in';
+}
+
+function recordAuthor(sender: ThreadSenderKind): MessageAuthor {
+  return sender === 'user' ? 'user' : sender === 'agent' ? 'agent' : 'relay';
+}
+
+function recordMessageKind(kind: ThreadRecordKind): MessageKind {
+  return kind === 'message' ? 'text' : kind;
+}
+
+export interface ThreadMessageViewContext {
+  /** This record's deliveries (any order; deliveries of other records are ignored). */
+  deliveries: readonly DeliveryRow[];
+  agents: AgentRowLookup;
+}
+
+/**
+ * A row of persistent_agent_thread_messages → ThreadMessageView. Every pre-thread field is filled, so the
+ * existing renderer keeps working: band-0 rows read their legacy columns, other rows derive direction,
+ * author, kind and the send fields (legacySendFields) from the record.
+ */
+export function buildThreadMessageViewFromRecord(row: ThreadMessageRow, ctx: ThreadMessageViewContext): ThreadMessageView {
+  const band = toThreadBand(row.band);
+  const senderKind = toSenderKind(row.sender_kind);
+  const recordKind = toRecordKind(row.record_kind);
+  const postState = toPostStateOrNull(row.post_state);
+  const deliveries = ctx.deliveries
+    .filter((d) => row.record_id !== null && d.record_id === row.record_id)
+    .map(buildDeliveryView)
+    .sort((x, y) => (x.agentId < y.agentId ? -1 : x.agentId > y.agentId ? 1 : 0));
+  const senderAgent = row.sender_agent_id !== null ? ctx.agents.get(row.sender_agent_id) ?? null : null;
+  const system = recordKind === 'system' ? parseSystemView(row.system_json) : null;
+  const legacy = band === THREAD_BAND_LEGACY;
+  const direction = legacy && row.legacy_direction !== null ? toMessageDirection(row.legacy_direction) : recordDirection(senderKind);
+  const outbound = direction === 'out';
+  const send = legacy
+    ? {
+      sendState: outbound && row.legacy_send_state !== null ? toSendState(row.legacy_send_state) : null,
+      pickedUpAt: null,
+      remoteAck: null,
+    }
+    : legacySendFields(senderKind, postState, deliveries);
+  const position = band === THREAD_BAND_LEGACY || band === THREAD_BAND_PENDING ? row.order_key : row.seq ?? row.order_key;
+  return {
+    id: row.id,
+    connectionId: legacy ? row.legacy_connection_id : null,
+    direction,
+    author: legacy && row.legacy_author !== null ? toMessageAuthor(row.legacy_author) : recordAuthor(senderKind),
+    kind: legacy && row.legacy_kind !== null ? toMessageKind(row.legacy_kind) : recordMessageKind(recordKind),
+    body: row.body,
+    links: toLinkViews(parseLinks(row.links_json)),
+    delivery: parseDelivery(row.delivery_json),
+    createdAt: row.at ?? row.created_at,
+    remoteCreatedAt: row.at,
+    isProbe: row.is_probe === 1,
+    sendState: send.sendState,
+    sendAttempts: outbound ? row.post_attempts : 0,
+    nextAttemptAt: outbound ? row.next_attempt_at : null,
+    lastError: outbound ? row.last_error : null,
+    sentAt: outbound && postState !== 'pending' && postState !== 'failed' && !legacy ? row.at : null,
+    pickedUpAt: send.pickedUpAt,
+    remoteAck: send.remoteAck,
+    readAt: direction === 'in' ? row.read_at : null,
+    threadId: row.thread_id,
+    recordId: row.record_id,
+    band,
+    orderKey: threadOrderKey(band, position, band === THREAD_BAND_LEGACY || band === THREAD_BAND_PENDING ? null : row.epoch),
+    epoch: row.epoch,
+    seq: row.seq,
+    sender: {
+      kind: senderKind,
+      agentId: senderKind === 'agent' ? row.sender_agent_id : null,
+      handle: senderKind === 'agent' ? senderAgent?.handle ?? null : null,
+      displayName: senderKind === 'agent' ? senderAgent?.display_name ?? null : null,
+    },
+    addressed: { all: row.addressed_all === 1, agentIds: parseIdList(row.addressed_json) },
+    postState,
+    deliveries,
+    held: deliveries.some((d) => d.state === 'held'),
+    systemCode: system?.code ?? null,
+    system,
+    movedByUser: row.moved_json !== null,
+    expiresAt: row.expires_at,
+    notInAccount: row.not_in_account === 1,
+  };
+}
+
+export function buildThreadMemberView(row: ThreadMemberRow, agents: AgentRowLookup): AgentThreadMemberView {
+  const agent = agents.get(row.agent_id) ?? null;
+  return {
+    agentId: row.agent_id,
+    handle: agent?.handle ?? null,
+    displayName: agent?.display_name ?? null,
+    vendor: agent ? toVendor(agent.vendor) : null,
+    joinedSeq: row.joined_seq,
+  };
+}
+
+export interface ThreadSummaryViewContext {
+  /** This thread's member rows (rows of other threads are ignored). */
+  members: readonly ThreadMemberRow[];
+  agents: AgentRowLookup;
+  /** The signed-in account, or null when signed out (then every stamped thread is another account's). */
+  identity: { origin: string; accountId: string } | null;
+  /** The account no longer holds this thread's older history (derived from the held ranges and gaps). */
+  earlierNotKept: boolean;
+}
+
+export function buildThreadSummaryView(row: ThreadRow, ctx: ThreadSummaryViewContext): AgentThreadSummaryView {
+  const home = isHomeThreadRow(row);
+  const stamped = row.account_id !== null && row.origin !== null;
+  const otherAccount = stamped
+    && (ctx.identity === null || ctx.identity.accountId !== row.account_id || ctx.identity.origin !== row.origin);
+  return {
+    id: row.id,
+    kind: home ? 'home' : 'group',
+    title: home ? null : row.title,
+    homeAgentId: home ? row.home_agent_id ?? row.id : null,
+    members: ctx.members.filter((m) => m.thread_id === row.id).map((m) => buildThreadMemberView(m, ctx.agents)),
+    unreadCount: row.unread_count,
+    lastRecordAt: row.head_at,
+    round: {
+      round: row.round,
+      autoUsed: row.auto_used,
+      limit: row.turn_limit ?? TURN_LIMIT_DEFAULT,
+      paused: row.paused === 1,
+      heldCount: row.held_count,
+    },
+    archived: row.archived === 1,
+    deleting: row.deleting === 1,
+    deletedAt: row.deleted_at,
+    earlierNotKept: ctx.earlierNotKept,
+    notInAccount: row.not_in_account === 1,
+    otherAccount,
   };
 }
 

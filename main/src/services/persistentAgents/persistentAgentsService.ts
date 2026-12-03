@@ -137,7 +137,14 @@ export class PersistentAgentsService implements PersistentAgentsFacade {
     if (!this.deps.store.getAgentRow(input.agentId)) throw new AgentNotFoundError(input.agentId);
     const limit = Math.max(1, Math.min(200, Math.floor(input.limit)));
     const page = this.deps.store.getThreadPage(input.agentId, input.before ?? null, limit);
-    return { agentId: input.agentId, messages: page.rows.map(buildThreadMessageView), hasMore: page.hasMore };
+    // The pre-thread table holds one thread per agent: its home thread, whose id is the agent id.
+    return {
+      agentId: input.agentId,
+      threadId: input.agentId,
+      messages: page.rows.map(buildThreadMessageView),
+      hasMore: page.hasMore,
+      earlierNotKept: false,
+    };
   }
 
   async send(input: SendInput): Promise<{ messageId: string }> {

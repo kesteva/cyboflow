@@ -18,7 +18,29 @@ import {
   type PersistentAgentVendor,
   type ThreadMessageView,
 } from '../persistentAgents';
-import { MAX_MESSAGE_BYTES, PAIRING_TTL_MS, type RelayTransport } from '../relayProtocol';
+import {
+  MAX_MESSAGE_BYTES,
+  PAIRING_TTL_MS,
+  THREAD_DELIVERY_STATES as WIRE_DELIVERY_STATES,
+  THREAD_MEMBERS_MAX,
+  THREAD_MESSAGE_MAX_BYTES,
+  THREAD_POST_STATES as WIRE_POST_STATES,
+  THREADS_PAGE_DEFAULT_LIMIT,
+  TURN_LIMIT_DEFAULT,
+  TURN_LIMIT_MAX,
+  type RelayTransport,
+} from '../relayProtocol';
+import {
+  DEFAULT_AUTO_TURN_LIMIT,
+  MAX_AUTO_TURN_LIMIT,
+  PERSISTENT_AGENT_MAX_THREAD_MEMBERS,
+  PERSISTENT_AGENT_MAX_THREAD_MESSAGE_BYTES,
+  THREAD_BANDS,
+  THREAD_DELIVERY_STATES,
+  THREAD_HISTORY_PAGE,
+  THREAD_POST_STATES,
+  threadOrderKey,
+} from '../persistentAgents';
 import {
   BRIDGE_DESCRIPTOR,
   CMA_DESCRIPTOR,
@@ -57,6 +79,26 @@ function msg(over: Partial<SendFields>): SendFields {
 // ---------------------------------------------------------------------------------------------
 
 describe('relay protocol alignment', () => {
+  it('agent-thread limits equal the relay protocol; the thread enums are the protocol\'s own', () => {
+    expect(PERSISTENT_AGENT_MAX_THREAD_MESSAGE_BYTES).toBe(THREAD_MESSAGE_MAX_BYTES);
+    expect(PERSISTENT_AGENT_MAX_THREAD_MEMBERS).toBe(THREAD_MEMBERS_MAX);
+    expect(DEFAULT_AUTO_TURN_LIMIT).toBe(TURN_LIMIT_DEFAULT);
+    expect(MAX_AUTO_TURN_LIMIT).toBe(TURN_LIMIT_MAX);
+    expect(THREAD_HISTORY_PAGE).toBe(THREADS_PAGE_DEFAULT_LIMIT);
+    expect(THREAD_DELIVERY_STATES).toBe(WIRE_DELIVERY_STATES);
+    expect(THREAD_POST_STATES).toBe(WIRE_POST_STATES);
+  });
+
+  it('thread order keys sort by band, then position, then epoch, as strings', () => {
+    expect(THREAD_BANDS).toEqual([0, 1, 2]);
+    const keys = [
+      threadOrderKey(2, 1), threadOrderKey(1, 10, 1), threadOrderKey(1, 9, 3), threadOrderKey(1, 9, 2),
+      threadOrderKey(0, 123_456),
+    ];
+    expect([...keys].sort()).toEqual([keys[4], keys[3], keys[2], keys[1], keys[0]]);
+    expect(threadOrderKey(1, 5)).toBe(threadOrderKey(1, 5, 0));
+  });
+
   it('message and pairing limits equal the relay protocol', () => {
     expect(PERSISTENT_AGENT_MAX_MESSAGE_BYTES).toBe(MAX_MESSAGE_BYTES);
     expect(PERSISTENT_AGENT_PAIRING_TTL_MS).toBe(PAIRING_TTL_MS);
