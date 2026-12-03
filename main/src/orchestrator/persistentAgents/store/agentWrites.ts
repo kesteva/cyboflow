@@ -6,14 +6,20 @@
  */
 import { PERSISTENT_AGENT_HANDLE_RE, type NewAgentInput } from '../../../../../shared/types/persistentAgents';
 import { AgentNotFoundError, HandleTakenError, InvalidAgentInputError } from '../errors';
-import type { NewConnectionRow } from '../rows';
+import type { NewConnectionRow, ThreadsIdentity } from '../rows';
 import { a, insertConnectionRow, failSwapInTxn, type StoreCore } from './storeCore';
+import { ensureHomeThreadInTxn } from './threadWrites';
 import { slugifyHandle } from './sanitize';
 import { getAgentRow, getCurrentConnection, getSwapTarget } from './reads';
 
+/**
+ * A new agent with its first connection and its home thread (thread id = agent id), in one transaction. The
+ * home thread is stamped with `identity` when the caller knows the signed-in account; otherwise it takes the
+ * account of the first relay report about it.
+ */
 export async function createAgent(
   core: StoreCore,
-  input: { agent: NewAgentInput; connection: NewConnectionRow },
+  input: { agent: NewAgentInput; connection: NewConnectionRow; identity?: ThreadsIdentity | null },
 ): Promise<{ agentId: string; connectionId: string; handle: string }> {
   const explicit = input.agent.handle;
   if (explicit !== undefined && !PERSISTENT_AGENT_HANDLE_RE.test(explicit)) {
@@ -42,7 +48,8 @@ export async function createAgent(
        VALUES (?, ?, ?, ?, ?, NULL, ?, ?)`,
     ).run(agentId, handle, input.agent.displayName.trim(), input.agent.vendor, input.agent.githubLogin ?? null, now, now);
     insertConnectionRow(core, connectionId, agentId, input.connection, now, { isCurrent: 1, swapState: null, swapFrom: null });
-    return { result: { agentId, connectionId, handle }, emits: [a('agents', agentId)] };
+    ensureHomeThreadInTxn(core, agentId, input.identity ?? null, now);
+    return { result: { agentId, connectionId, handle }, emits: [a('agents', agentId), a('threads', agentId)] };
   });
 }
 

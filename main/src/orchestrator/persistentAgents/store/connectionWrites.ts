@@ -31,6 +31,7 @@ import {
   type StoreCore,
   type Emit,
 } from './storeCore';
+import { dropEmptyHomeThreadInTxn } from './threadWrites';
 import { cut, intOrNull } from './sanitize';
 import {
   getAgentRow,
@@ -132,6 +133,7 @@ export async function abortConnectionCreate(
     const others = count('SELECT COUNT(*) AS n FROM persistent_agent_connections WHERE agent_id = ? AND id != ?', row.agent_id, connectionId);
     if (row.is_current === 1 && others === 0 && agentMessages === 0) {
       core.stmt('DELETE FROM persistent_agents WHERE id = ?').run(row.agent_id);
+      dropEmptyHomeThreadInTxn(core, row.agent_id);
       return { result: { agentDeleted: true }, emits: [a('agents', row.agent_id)] };
     }
     if (connMessages === 0) {

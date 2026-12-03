@@ -77,6 +77,8 @@ import * as swapWrites from './store/swapWrites';
 import * as feedWrites from './store/feedWrites';
 import * as threadReads from './store/threadReads';
 import * as threadSyncWrites from './store/threadSyncWrites';
+import * as threadWrites from './store/threadWrites';
+import * as postWrites from './store/postWrites';
 import type { AgentListData, CredentialReferenceRow } from './store/reads';
 import type { DisconnectAgentResult, RemoteRevokeRecord } from './store/connectionWrites';
 
@@ -93,7 +95,8 @@ export type { AgentConnectionsData, AgentListData, CredentialReferenceRow } from
 export type { DisconnectAgentResult, RemoteRevokeRecord } from './store/connectionWrites';
 export type { FeedApplyHooks, FeedPageApplyResult, SnapshotApplyResult } from './store/feedWrites';
 export type { ThreadPageApplyResult } from './store/threadSyncWrites';
-export type { OrderedThreadMessage, ThreadMessagePage } from './store/threadReads';
+export type { OrderedThreadMessage, ThreadHistoryState, ThreadMessagePage } from './store/threadReads';
+export type { ClaimedPost, NewPostInput, SettlePostOutcome, SettlePostResult } from './store/postWrites';
 
 export type PersistentAgentStoreOptions = StoreCoreOptions;
 
@@ -109,8 +112,9 @@ export class PersistentAgentStore {
     return this.core.queueFor(key);
   }
 
+  /** The agent, its first connection and its home thread (id = agent id), in one transaction. */
   createAgent(
-    input: { agent: NewAgentInput; connection: NewConnectionRow },
+    input: { agent: NewAgentInput; connection: NewConnectionRow; identity?: ThreadsIdentity | null },
   ): Promise<{ agentId: string; connectionId: string; handle: string }> {
     return agentWrites.createAgent(this.core, input);
   }
@@ -461,6 +465,41 @@ export class PersistentAgentStore {
     identity: ThreadsIdentity, threadId: string, page: ThreadHistoryPage, expected: { epoch: number },
   ): Promise<threadSyncWrites.ThreadPageApplyResult> {
     return threadSyncWrites.applyHistoryPage(this.core, identity, threadId, page, expected);
+  }
+
+  /** A pending post at the bottom of its thread; refused for a thread this machine may not write to. */
+  enqueueThreadPost(
+    identity: ThreadsIdentity, threadId: string, input: postWrites.NewPostInput,
+  ): Promise<{ messageId: string; clientOpId: string }> {
+    return postWrites.enqueuePost(this.core, identity, threadId, input);
+  }
+
+  /** The next post to send under this account at this epoch, leased for leaseMs (stops stale ones first). */
+  claimThreadPost(
+    identity: ThreadsIdentity, opts: { epoch: number; now: Date; leaseMs: number },
+  ): Promise<postWrites.ClaimedPost | null> {
+    return postWrites.claimPost(this.core, identity, opts);
+  }
+
+  settleThreadPost(
+    identity: ThreadsIdentity, messageId: string, claim: { attempt: number }, outcome: postWrites.SettlePostOutcome,
+  ): Promise<postWrites.SettlePostResult> {
+    return postWrites.settlePost(this.core, identity, messageId, claim, outcome);
+  }
+
+  /** Resend a failed or outcome-unknown post (same clientOpId, back at the bottom). */
+  resendThreadPost(identity: ThreadsIdentity, messageId: string): Promise<void> {
+    return postWrites.resendPost(this.core, identity, messageId);
+  }
+
+  /** The user opened the thread here: its records are synced from now on. */
+  markThreadOpened(threadId: string): Promise<boolean> {
+    return threadWrites.markThreadOpened(this.core, threadId);
+  }
+
+  /** The history pager's next page and the "earlier messages were not kept" marker. */
+  getThreadHistoryState(threadId: string, epoch: number): threadReads.ThreadHistoryState {
+    return threadReads.getThreadHistoryState(this.core, threadId, epoch);
   }
 
   getThreadsFeedState(identity: ThreadsIdentity): FeedStateRow | null {

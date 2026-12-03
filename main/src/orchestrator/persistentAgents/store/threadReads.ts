@@ -144,3 +144,31 @@ export function listThreadRangeRows(core: StoreCore, threadId: string, epoch: nu
 export function getThreadMessageRow(core: StoreCore, id: string): ThreadMessageRow | null {
   return (core.stmt('SELECT * FROM persistent_agent_thread_messages WHERE id = ?').get(id) as ThreadMessageRow | undefined) ?? null;
 }
+
+/** Where the history pager stands for a thread (under one account epoch). */
+export interface ThreadHistoryState {
+  /**
+   * The next older page to ask for: { beforeSeq } below the block of seqs held (or known gaps) that reaches the
+   * newest one covered, { beforeSeq: null } to start from the head (nothing covered yet), or null when that
+   * block already reaches seq 1 or the thread is empty.
+   */
+  next: { beforeSeq: number | null } | null;
+  /** A closed gap says the account did not keep part of this thread ("Earlier messages were not kept"). */
+  earlierNotKept: boolean;
+}
+
+export function getThreadHistoryState(core: StoreCore, threadId: string, epoch: number): ThreadHistoryState {
+  const ranges = listThreadRangeRows(core, threadId, epoch);
+  const earlierNotKept = ranges.some((r) => r.kind === 'gap' && (r.reason === 'expired' || r.reason === 'unreadable'));
+  if (ranges.length === 0) {
+    const t = getThreadRow(core, threadId);
+    return { next: t && t.head_seq !== null && t.head_seq > 0 ? { beforeSeq: null } : null, earlierNotKept };
+  }
+  const desc = [...ranges].sort((x, y) => y.to_seq - x.to_seq);
+  let low = desc[0].from_seq;
+  for (const r of desc.slice(1)) {
+    if (r.to_seq + 1 < low) break;
+    low = Math.min(low, r.from_seq);
+  }
+  return { next: low <= 1 ? null : { beforeSeq: low }, earlierNotKept };
+}

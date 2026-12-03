@@ -94,6 +94,27 @@ export class AgentNotSendableError extends Error {
   }
 }
 
+/** Why a thread takes no new post from this machine. */
+export type ThreadNotWritableReason = 'not_found' | 'other_account' | 'deleted' | 'deleting' | 'archived' | 'not_in_account';
+
+const THREAD_NOT_WRITABLE_COPY: Record<ThreadNotWritableReason, string> = {
+  not_found: 'Thread not found.',
+  other_account: 'This thread belongs to another cyboflow cloud account.',
+  deleted: 'This thread was deleted.',
+  deleting: 'This thread is being deleted.',
+  archived: 'This thread is archived.',
+  not_in_account: 'This thread is no longer in your account.',
+};
+
+export class ThreadNotWritableError extends Error {
+  readonly reason: ThreadNotWritableReason;
+  constructor(reason: ThreadNotWritableReason) {
+    super(THREAD_NOT_WRITABLE_COPY[reason]);
+    this.name = 'ThreadNotWritableError';
+    this.reason = reason;
+  }
+}
+
 export class SwapInProgressError extends Error {
   readonly agentId: string;
   constructor(agentId: string) {
