@@ -55,6 +55,8 @@ import type {
 export const THREAD_PAGE_SIZE = 50;
 export const SIGNAL_DEBOUNCE_MS = 150;
 const MARK_READ_DEBOUNCE_MS = 300;
+export const EARLIER_PAUSED_COPY = 'Earlier messages load when threads resume.';
+export const EARLIER_FAILED_COPY = 'Could not load earlier messages.';
 
 /** Renderer-local failure for a THROWN mutation (IPC error, router bug); never produced by the server. */
 export type LocalFailure = { ok: false; error: 'unknown'; message: string };
@@ -66,6 +68,12 @@ export interface ThreadState {
   status: 'loading' | 'ready' | 'error';
   loadingEarlier: boolean;
   error: string | null;
+  /**
+   * Why the last try to load earlier messages did not (threads paused, or it failed), shown by the Load earlier
+   * button; null otherwise. Cleared by the next try, and when the thread's status changes. While it is set,
+   * scrolling to the top does not try again on its own: the button does.
+   */
+  earlierError: string | null;
   /** The account no longer holds older history (the last page said so). */
   earlierNotKept: boolean;
   /** Closed runs of positions the account no longer holds (deleted, expired, unreadable), ascending. */
@@ -289,6 +297,7 @@ export const usePersistentAgentsStore = create<PersistentAgentsState>((set, get)
       const live = threadRt.get(threadId);
       if (tornDown || !live || live.refs === 0 || live.seq !== mySeq) return;
       patchThread(threadId, (prev) => {
+        const pageStatus = page.status ?? null;
         const { messages, hasMore } = reconcileLatestPage(
           prev?.messages ?? [],
           page.messages,
@@ -301,9 +310,11 @@ export const usePersistentAgentsStore = create<PersistentAgentsState>((set, get)
           status: 'ready',
           loadingEarlier: false,
           error: null,
+          // A change of status (threads resumed, signed in) is worth another try on scroll.
+          earlierError: prev !== undefined && prev.pageStatus === pageStatus ? prev.earlierError : null,
           earlierNotKept: page.earlierNotKept === true,
           gaps: page.gaps ?? [],
-          pageStatus: page.status ?? null,
+          pageStatus,
         };
       });
     } catch (e) {
@@ -315,6 +326,7 @@ export const usePersistentAgentsStore = create<PersistentAgentsState>((set, get)
         loadingEarlier: false,
         status: prev !== undefined && prev.messages.length > 0 ? 'ready' : 'error',
         error: errorText(e) ?? 'Could not load this thread.',
+        earlierError: prev?.earlierError ?? null,
         earlierNotKept: prev?.earlierNotKept ?? false,
         gaps: prev?.gaps ?? [],
         pageStatus: prev?.pageStatus ?? null,
@@ -492,6 +504,7 @@ export const usePersistentAgentsStore = create<PersistentAgentsState>((set, get)
             status: 'loading',
             loadingEarlier: false,
             error: null,
+            earlierError: null,
             earlierNotKept: false,
             gaps: [],
             pageStatus: null,
@@ -528,7 +541,7 @@ export const usePersistentAgentsStore = create<PersistentAgentsState>((set, get)
       const t = get().threads[threadId];
       if (!t || !t.hasMore || t.loadingEarlier || t.messages.length === 0) return;
       const before = t.messages[0].id;
-      patchThread(threadId, (prev) => ({ ...(prev ?? t), loadingEarlier: true }));
+      patchThread(threadId, (prev) => ({ ...(prev ?? t), loadingEarlier: true, earlierError: null }));
       const queryPage = (): Promise<ThreadPageT> =>
         trpc.cyboflow.persistentAgents.getThread.query({ threadId, before, limit: THREAD_PAGE_SIZE });
       try {
@@ -541,7 +554,7 @@ export const usePersistentAgentsStore = create<PersistentAgentsState>((set, get)
             patchThread(threadId, (prev) => ({
               ...(prev ?? t),
               loadingEarlier: false,
-              error: res.outcome === 'paused' ? 'Earlier messages load when threads resume.' : 'Could not load earlier messages.',
+              earlierError: res.outcome === 'paused' ? EARLIER_PAUSED_COPY : EARLIER_FAILED_COPY,
             }));
             return;
           }
@@ -564,7 +577,7 @@ export const usePersistentAgentsStore = create<PersistentAgentsState>((set, get)
         patchThread(threadId, (prev) => ({
           ...(prev ?? t),
           loadingEarlier: false,
-          error: errorText(e) ?? 'Could not load earlier messages.',
+          earlierError: errorText(e) ?? EARLIER_FAILED_COPY,
         }));
       }
     },

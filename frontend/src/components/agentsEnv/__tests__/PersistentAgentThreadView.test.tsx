@@ -335,6 +335,76 @@ describe('PersistentAgentThreadView', () => {
       expect(loadOlderMutate).toHaveBeenCalledWith({ threadId: 'a1' });
     });
 
+    it('threads paused: says older messages load when threads resume; scrolling up stops asking until the button', async () => {
+      getThreadQuery.mockResolvedValue(page([mk(5), mk(6)], { hasMore: true }));
+      await mount();
+      const log = await screen.findByRole('log');
+      await screen.findByText('body 6');
+      getThreadQuery.mockResolvedValue(page([], { hasMore: true }));
+      loadOlderMutate.mockResolvedValue({ outcome: 'paused', added: 0, hasMore: true, earlierNotKept: false });
+      fireEvent.click(screen.getByTestId('thread-load-earlier'));
+      expect(await screen.findByTestId('thread-load-earlier-error')).toHaveTextContent('Earlier messages load when threads resume.');
+      expect(loadOlderMutate).toHaveBeenCalledTimes(1);
+      // The thread itself still reads: no thread-wide error.
+      expect(screen.getByText('body 5')).toBeInTheDocument();
+
+      // Scrolling to the top again does not ask again on its own.
+      const reads = getThreadQuery.mock.calls.length;
+      log.scrollTop = 0;
+      fireEvent.scroll(log);
+      fireEvent.scroll(log);
+      await new Promise((r) => setTimeout(r, 50));
+      expect(getThreadQuery.mock.calls.length).toBe(reads);
+      expect(loadOlderMutate).toHaveBeenCalledTimes(1);
+
+      // The button tries again, and the notice clears while it does.
+      let finish: (v: unknown) => void = () => {};
+      loadOlderMutate.mockImplementationOnce(() => new Promise((r) => { finish = r; }));
+      fireEvent.click(screen.getByTestId('thread-load-earlier'));
+      await waitFor(() => expect(loadOlderMutate).toHaveBeenCalledTimes(2));
+      expect(screen.queryByTestId('thread-load-earlier-error')).toBeNull();
+      getThreadQuery.mockResolvedValue(page([mk(3), mk(4)]));
+      await act(async () => finish({ outcome: 'loaded', added: 2, hasMore: false, earlierNotKept: false }));
+      await screen.findByText('body 3');
+      expect(screen.queryByTestId('thread-load-earlier-error')).toBeNull();
+    });
+
+    it('a failed load says so near the button and does not retry on scroll', async () => {
+      getThreadQuery.mockResolvedValue(page([mk(5), mk(6)], { hasMore: true }));
+      await mount();
+      const log = await screen.findByRole('log');
+      await screen.findByText('body 6');
+      getThreadQuery.mockResolvedValue(page([], { hasMore: true }));
+      loadOlderMutate.mockResolvedValue({ outcome: 'failed', added: 0, hasMore: true, earlierNotKept: false });
+      log.scrollTop = 0;
+      fireEvent.scroll(log);
+      expect(await screen.findByTestId('thread-load-earlier-error')).toHaveTextContent('Could not load earlier messages.');
+      fireEvent.scroll(log);
+      await new Promise((r) => setTimeout(r, 50));
+      expect(loadOlderMutate).toHaveBeenCalledTimes(1);
+      expect(screen.queryByRole('alert')).toBeNull();
+    });
+
+    it('a change of the thread status lets scrolling up try again', async () => {
+      getThreadQuery.mockResolvedValue(page([mk(5), mk(6)], { hasMore: true, status: 'paused' }));
+      await mount();
+      const log = await screen.findByRole('log');
+      await screen.findByText('body 6');
+      getThreadQuery.mockResolvedValue(page([], { hasMore: true, status: 'paused' }));
+      loadOlderMutate.mockResolvedValue({ outcome: 'paused', added: 0, hasMore: true, earlierNotKept: false });
+      fireEvent.click(screen.getByTestId('thread-load-earlier'));
+      await screen.findByTestId('thread-load-earlier-error');
+
+      // Threads resume: the newest page says ready.
+      getThreadQuery.mockResolvedValue(page([mk(5), mk(6)], { hasMore: true, status: 'ready' }));
+      act(() => threadHandlers?.onData({ agentId: 'a1', threadId: 'a1', kind: 'messages', messageIds: [] }));
+      await waitFor(() => expect(screen.queryByTestId('thread-load-earlier-error')).toBeNull());
+      getThreadQuery.mockResolvedValue(page([mk(3), mk(4)]));
+      log.scrollTop = 0;
+      fireEvent.scroll(log);
+      await screen.findByText('body 3');
+    });
+
     it('renders at most 400 messages of 1000 loaded', async () => {
       getThreadQuery.mockResolvedValue(page(run(951, 1000), { hasMore: true }));
       await mount();

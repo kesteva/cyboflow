@@ -114,26 +114,31 @@ export function PersistentAgentThreadView({
     return { anchorId: null, anchorTop: 0 };
   };
 
-  /** Show earlier messages: the ones already held but off screen first, else the next page from the store. */
-  const showEarlier = useCallback(async (): Promise<void> => {
+  /**
+   * Show earlier messages: the ones already held but off screen first, else the next page from the store. `auto`
+   * is a scroll to the top: after a try that did not load (threads paused, or it failed) it waits for the button
+   * or a change of the thread's status instead of asking again on every scroll.
+   */
+  const showEarlier = useCallback(async (auto: boolean): Promise<void> => {
     if (win.hiddenAbove > 0) {
       const next = Math.max(0, win.start - THREAD_PAGE_SIZE);
       setHistoryAnchorId(messages[next]?.id ?? null);
       return;
     }
     if (thread?.hasMore !== true || thread.loadingEarlier || firstId === null) return;
+    if (auto && thread.earlierError !== null) return;
     const oldestShown = firstId;
     await loadEarlier(threadId);
     const held = usePersistentAgentsStore.getState().threads[threadId]?.messages ?? [];
     const at = held.findIndex((m) => m.id === oldestShown);
     if (at > 0) setHistoryAnchorId(held[Math.max(0, at - THREAD_PAGE_SIZE)]?.id ?? null);
-  }, [win.hiddenAbove, win.start, messages, thread?.hasMore, thread?.loadingEarlier, firstId, loadEarlier, threadId]);
+  }, [win.hiddenAbove, win.start, messages, thread?.hasMore, thread?.loadingEarlier, thread?.earlierError, firstId, loadEarlier, threadId]);
 
   const onScroll = useCallback((): void => {
     const el = listRef.current;
     if (!el || prev.current === null) return;
     prev.current.nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight <= NEAR_BOTTOM_PX;
-    if (el.scrollTop <= NEAR_TOP_PX) void showEarlier();
+    if (el.scrollTop <= NEAR_TOP_PX) void showEarlier(true);
   }, [showEarlier]);
 
   const jumpToLatest = useCallback((): void => {
@@ -207,14 +212,19 @@ export function PersistentAgentThreadView({
         className="min-h-0 flex-1 space-y-3 overflow-y-auto px-7 py-4"
       >
         {(win.hiddenAbove > 0 || thread?.hasMore === true) && (
-          <div className="flex justify-center">
+          <div className="flex flex-col items-center gap-1">
             <GhostButton
               data-testid="thread-load-earlier"
               disabled={thread?.loadingEarlier === true}
-              onClick={() => void showEarlier()}
+              onClick={() => void showEarlier(false)}
             >
               {thread?.loadingEarlier === true ? 'Loading…' : 'Load earlier messages'}
             </GhostButton>
+            {win.hiddenAbove === 0 && thread?.earlierError != null && thread.loadingEarlier !== true && (
+              <p role="status" data-testid="thread-load-earlier-error" className="text-[11px] text-status-warning">
+                {thread.earlierError}
+              </p>
+            )}
           </div>
         )}
         {win.hiddenAbove === 0 && thread?.hasMore !== true && thread?.earlierNotKept === true && (
