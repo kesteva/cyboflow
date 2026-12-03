@@ -105,7 +105,7 @@ export interface FailureCopy {
 const FIXED_COPY: Partial<Record<PersistentAgentsErrorCode, string>> = {
   feature_disabled: 'Agents & Environments is turned off.',
   not_found: 'This agent or connection no longer exists.',
-  too_large: 'Messages can be at most 64 KB.',
+  too_large: 'Messages can be at most 60 KB.',
   handle_taken: 'Another agent already uses this handle.',
   no_connection: "This agent isn't connected.",
   connection_revoked: "This agent's connection was revoked. Use Reconnect to keep messaging in this thread.",

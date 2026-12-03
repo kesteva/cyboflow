@@ -179,6 +179,12 @@ export function PersistentAgentThreadView({
   };
   const isBridge = agent?.connection?.kind === 'bridge';
   const memberAgents = summary.members.flatMap((m) => agents.find((a) => a.id === m.agentId) ?? []);
+  const composerMembers = summary.members.map((m) => ({
+    agentId: m.agentId,
+    handle: m.handle,
+    displayName: m.displayName,
+    agent: agents.find((a) => a.id === m.agentId) ?? null,
+  }));
 
   return (
     <div className="flex h-full flex-col">
@@ -295,14 +301,15 @@ export function PersistentAgentThreadView({
           {resendError}
         </div>
       )}
-      {agent !== null ? (
+      {agent !== null || summary.kind === 'group' ? (
         <ThreadComposer
-          agent={agent}
+          members={composerMembers}
+          placeholderName={agent?.displayName ?? label}
           lockedReason={lockedReason}
-          onSend={(text) => send(threadId, text)}
+          onSend={(text, mentions) => send(threadId, text, mentions.length > 0 ? mentions : undefined)}
           onReconnect={onReconnect}
         />
-      ) : summary.kind === 'home' ? (
+      ) : (
         // An agent's own thread with no agent to write to here: archived (the agents list leaves it out), or an
         // agent this computer has not picked up yet.
         <p
@@ -312,13 +319,6 @@ export function PersistentAgentThreadView({
           {summary.archived
             ? 'This agent is archived, so nothing can be sent to it.'
             : 'This agent is not on this computer yet. You can read its messages here.'}
-        </p>
-      ) : (
-        <p
-          data-testid="thread-group-readonly"
-          className="border-t border-border-primary bg-bg-secondary px-7 py-3 text-[11px] text-text-tertiary"
-        >
-          This thread is with several agents. You can read it here; writing in it arrives with the next update.
         </p>
       )}
     </div>

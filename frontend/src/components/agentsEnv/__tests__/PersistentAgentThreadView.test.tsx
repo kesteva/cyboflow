@@ -213,6 +213,29 @@ describe('PersistentAgentThreadView', () => {
     await waitFor(() => expect(sendMutate).toHaveBeenCalledWith({ threadId: 'a1', text: 'hello there' }));
   });
 
+  it('a post in a group thread carries the agents it names, and none when it names nobody', async () => {
+    listThreads(
+      makeThread({
+        id: 'th_g',
+        kind: 'group',
+        title: 'Launch plan',
+        homeAgentId: null,
+        members: [makeMember(), makeMember({ agentId: 'a2', handle: 'muse', displayName: 'Muse', vendor: 'meta-muse' })],
+      }),
+    );
+    getThreadQuery.mockResolvedValue(page([mk(1, { threadId: 'th_g' })], { threadId: 'th_g', agentId: 'th_g' }));
+    await mount('th_g');
+    const input = (await screen.findByTestId('thread-composer-input')) as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: 'over to you @muse now' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    await waitFor(() =>
+      expect(sendMutate).toHaveBeenCalledWith({ threadId: 'th_g', text: 'over to you @muse now', mentions: ['a2'] }),
+    );
+    fireEvent.change(input, { target: { value: 'hello everyone' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    await waitFor(() => expect(sendMutate).toHaveBeenLastCalledWith({ threadId: 'th_g', text: 'hello everyone' }));
+  });
+
   it('Resend on a failed post resends it by message id; a refusal is shown', async () => {
     getThreadQuery.mockResolvedValue(
       page([mk(1), mine(2, { id: 'bad', body: 'lost', postState: 'failed', lastError: 'This thread was deleted.', deliveries: [] })]),
@@ -270,8 +293,8 @@ describe('PersistentAgentThreadView', () => {
     expect(roster.querySelectorAll('[data-dot]')).toHaveLength(2);
     expect(screen.getByRole('button', { name: 'All agents' })).toBeInTheDocument();
     await screen.findByText('body 1');
-    expect(screen.getByTestId('thread-group-readonly')).toBeInTheDocument();
-    expect(screen.queryByTestId('thread-composer-input')).toBeNull();
+    expect(screen.queryByTestId('thread-group-readonly')).toBeNull();
+    expect(screen.getByTestId('thread-composer-input')).toHaveAttribute('placeholder', 'Message Launch plan…');
     expect(threadSubscribe.mock.calls[0][0]).toEqual({ threadId: 'th_g' });
   });
 
