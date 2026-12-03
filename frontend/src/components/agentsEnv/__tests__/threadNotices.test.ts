@@ -1,0 +1,46 @@
+import { describe, it, expect } from 'vitest';
+import { composerLockReason, deriveThreadNotices } from '../threadNotices';
+import { makeThread } from './fixtures';
+
+const ids = (t: Partial<ReturnType<typeof makeThread>>, status: Parameters<typeof deriveThreadNotices>[1]): string[] =>
+  deriveThreadNotices(makeThread(t), status).map((n) => n.id);
+
+describe('deriveThreadNotices', () => {
+  it('says nothing about a thread that is ready', () => {
+    expect(ids({}, 'ready')).toEqual([]);
+    expect(ids({}, null)).toEqual([]);
+  });
+
+  it('names each state: paused, signed out, another account (summary or page), deleted, deleting, archived, not in account', () => {
+    expect(ids({}, 'paused')).toEqual(['paused']);
+    expect(ids({}, 'not_signed_in')).toEqual(['not_signed_in']);
+    expect(ids({}, 'other_account')).toEqual(['other_account']);
+    expect(ids({ otherAccount: true }, 'ready')).toEqual(['other_account']);
+    expect(ids({ deletedAt: '2026-12-01T10:00:00.000Z' }, 'ready')).toEqual(['deleted']);
+    expect(ids({ deleting: true }, 'ready')).toEqual(['deleting']);
+    expect(ids({ archived: true }, 'ready')).toEqual(['archived']);
+    expect(ids({ notInAccount: true }, 'ready')).toEqual(['not_in_account']);
+  });
+
+  it('shows deleted rather than deleting once the delete finished, and another account instead of a paused or signed-out line', () => {
+    expect(ids({ deletedAt: '2026-12-01T10:00:00.000Z', deleting: true }, 'ready')).toEqual(['deleted']);
+    expect(ids({ otherAccount: true }, 'paused')).toEqual(['other_account']);
+  });
+
+  it('locks the composer only where nothing can be sent', () => {
+    const lock = (t: Partial<ReturnType<typeof makeThread>>, s: Parameters<typeof deriveThreadNotices>[1]): string | null =>
+      composerLockReason(deriveThreadNotices(makeThread(t), s));
+    expect(lock({}, 'paused')).toBeNull();
+    expect(lock({}, 'not_signed_in')).toBeNull();
+    expect(lock({ notInAccount: true }, 'ready')).toBeNull();
+    expect(lock({ otherAccount: true }, 'ready')).toBe('Another account');
+    expect(lock({ deletedAt: '2026-12-01T10:00:00.000Z' }, 'ready')).toBe('Thread deleted');
+    expect(lock({ deleting: true }, 'ready')).toBe('Deleting thread');
+    expect(lock({ archived: true }, 'ready')).toBe('Thread archived');
+  });
+
+  it('uses plain wording with no implementation terms', () => {
+    const all = deriveThreadNotices(makeThread({ archived: true, notInAccount: true, deleting: true }), 'paused');
+    for (const n of all) expect(n.text).not.toMatch(/relay|durable|epoch|seq|outbox/i);
+  });
+});

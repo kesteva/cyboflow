@@ -21,7 +21,7 @@ export function AgentsTab({
   const agentsStatus = usePersistentAgentsStore((s) => s.agentsStatus);
   const agentsError = usePersistentAgentsStore((s) => s.agentsError);
   const refreshAgents = usePersistentAgentsStore((s) => s.refreshAgents);
-  const selectPersistentAgent = useNavigationStore((s) => s.selectPersistentAgent);
+  const selectPersistentThread = useNavigationStore((s) => s.selectPersistentThread);
   const cloud = useCloudAccountStore((s) => s.status);
   const anyLocked = agents.some((a) => a.connection?.availability.state === 'locked');
   // One remedy for the whole list (every Bridge card shares the one sign-in), and only when the user has
@@ -82,7 +82,8 @@ export function AgentsTab({
           <AgentCard
             key={a.id}
             agent={a}
-            onOpen={(id) => selectPersistentAgent(id)}
+            // Open thread: the agent's home thread, whose id is the agent's id.
+            onOpen={(id) => selectPersistentThread(id)}
             onOpenPairing={onOpenPairing}
             onReconnect={onReconnect}
           />

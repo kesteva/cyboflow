@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { Loader2 } from 'lucide-react';
-import { Button } from '../ui/Button';
+import { ArrowLeft, Info, Loader2 } from 'lucide-react';
+import { Button, IconButton } from '../ui/Button';
 import { EmptyStrip, GhostButton } from '../landing/QueuePrimitives';
 import { useNow } from '../../hooks/useNow';
 import { usePersistentAgentsStore } from '../../stores/persistentAgentsStore';
@@ -8,22 +8,46 @@ import { AgentMessageBubble } from './AgentMessageBubble';
 import { ThreadBanner } from './ThreadBanner';
 import { ThreadComposer } from './ThreadComposer';
 import { ThreadHeader } from './ThreadHeader';
+import { composerLockReason, deriveThreadNotices } from './threadNotices';
+import type { AgentViewT, ThreadSummaryT } from './types';
 
 const NEAR_BOTTOM_PX = 80;
 
+/** Who a thread is with, in the thread's own words: its title, or the members' names (a home thread: the agent). */
+function threadLabel(thread: ThreadSummaryT): string {
+  if (thread.title !== null && thread.title.trim() !== '') return thread.title;
+  return thread.members.map((m) => m.displayName ?? m.handle ?? 'An agent').join(', ');
+}
+
+/** Header of a thread that is not with exactly one agent this machine has a row for. */
+function ThreadTitleHeader({ thread, onBack }: { thread: ThreadSummaryT; onBack: () => void }): React.JSX.Element {
+  return (
+    <div data-testid="thread-title-header" className="border-b border-border-primary bg-bg-secondary px-7 py-3">
+      <div className="flex flex-wrap items-center gap-2">
+        <IconButton aria-label="All agents" size="sm" icon={<ArrowLeft className="h-4 w-4" />} onClick={onBack} />
+        <h3 className="min-w-0 break-words text-base font-bold text-text-primary">{threadLabel(thread)}</h3>
+      </div>
+      <p className="mt-1 text-[11px] text-text-secondary">
+        {`With ${thread.members.map((m) => m.displayName ?? m.handle ?? 'an agent').join(', ')}`}
+      </p>
+    </div>
+  );
+}
+
 export function PersistentAgentThreadView({
-  agentId,
+  threadId,
   onBack,
   onOpenPairing,
   onReconnect,
 }: {
-  agentId: string;
+  threadId: string;
   onBack: () => void;
   onOpenPairing: (agentId: string) => void;
   onReconnect: (agentId: string) => void;
 }): React.JSX.Element | null {
-  const agent = usePersistentAgentsStore((s) => s.agents.find((a) => a.id === agentId) ?? null);
-  const thread = usePersistentAgentsStore((s) => s.threads[agentId]);
+  const summary = usePersistentAgentsStore((s) => s.threadList.find((t) => t.id === threadId) ?? null);
+  const agents = usePersistentAgentsStore((s) => s.agents);
+  const thread = usePersistentAgentsStore((s) => s.threads[threadId]);
   const openThread = usePersistentAgentsStore((s) => s.openThread);
   const loadEarlier = usePersistentAgentsStore((s) => s.loadEarlier);
   const send = usePersistentAgentsStore((s) => s.send);
@@ -31,27 +55,33 @@ export function PersistentAgentThreadView({
   const now = useNow(30_000);
   const [reloadKey, setReloadKey] = useState(0);
 
-  useEffect(() => openThread(agentId), [openThread, agentId, reloadKey]);
+  // A one-member thread reads exactly as a conversation with that agent: its header, banner and composer.
+  const onlyMember = summary !== null && summary.members.length === 1 ? summary.members[0] : null;
+  const agent: AgentViewT | null =
+    onlyMember !== null ? (agents.find((a) => a.id === onlyMember.agentId) ?? null) : null;
+
+  useEffect(() => openThread(threadId), [openThread, threadId, reloadKey]);
 
   const messages = thread?.messages ?? [];
-  let latestInboundId: string | null = null;
+  let latestOtherId: string | null = null;
   for (let i = messages.length - 1; i >= 0; i--) {
-    if (messages[i].direction === 'in') {
-      latestInboundId = messages[i].id;
+    // Anything not written by the user counts: an agent's reply, a note from the relay.
+    if (messages[i].sender.kind !== 'user') {
+      latestOtherId = messages[i].id;
       break;
     }
   }
 
-  // Mark read while the window is visible: on mount (clears a stale count), whenever a newer inbound
-  // message lands, and when the window becomes visible again.
+  // Mark read while the window is visible: on mount (clears a stale count), whenever a newer record from
+  // someone other than the user lands, and when the window becomes visible again.
   useEffect(() => {
     const mark = (): void => {
-      if (document.visibilityState === 'visible') markRead(agentId);
+      if (document.visibilityState === 'visible') markRead(threadId);
     };
     mark();
     document.addEventListener('visibilitychange', mark);
     return () => document.removeEventListener('visibilitychange', mark);
-  }, [agentId, latestInboundId, markRead]);
+  }, [threadId, latestOtherId, markRead]);
 
   // Scroll: stick to the bottom for new messages while the reader is near it; keep the viewport still when
   // earlier messages are prepended.
@@ -83,15 +113,37 @@ export function PersistentAgentThreadView({
     };
   }, [firstId, lastId, messages.length, thread?.status]);
 
-  if (agent === null) return null;
+  if (summary === null) return null;
 
   const status = thread?.status ?? 'loading';
-  const isBridge = agent.connection?.kind === 'bridge';
+  const notices = deriveThreadNotices(summary, thread?.pageStatus ?? null);
+  const lockedReason = composerLockReason(notices);
+  const label = threadLabel(summary);
+  const isBridge = agent?.connection?.kind === 'bridge';
 
   return (
     <div className="flex h-full flex-col">
-      <ThreadHeader agent={agent} onBack={onBack} onOpenPairing={onOpenPairing} onReconnect={onReconnect} />
-      <ThreadBanner agent={agent} onOpenPairing={onOpenPairing} onReconnect={onReconnect} />
+      {agent !== null ? (
+        <>
+          <ThreadHeader agent={agent} onBack={onBack} onOpenPairing={onOpenPairing} onReconnect={onReconnect} />
+          <ThreadBanner agent={agent} onOpenPairing={onOpenPairing} onReconnect={onReconnect} />
+        </>
+      ) : (
+        <ThreadTitleHeader thread={summary} onBack={onBack} />
+      )}
+      {notices.map((n) => (
+        <div
+          key={n.id}
+          data-testid={`thread-notice-${n.id}`}
+          role="status"
+          className={`flex items-start gap-1.5 border-b border-border-primary px-7 py-2 text-[11px] ${
+            n.tone === 'warning' ? 'bg-bg-secondary text-status-warning' : 'bg-bg-secondary text-text-secondary'
+          }`}
+        >
+          <Info className="mt-0.5 h-3 w-3 shrink-0" aria-hidden />
+          <span className="min-w-0 break-words">{n.text}</span>
+        </div>
+      ))}
       <div
         ref={listRef}
         onScroll={onScroll}
@@ -105,7 +157,7 @@ export function PersistentAgentThreadView({
             <GhostButton
               data-testid="thread-load-earlier"
               disabled={thread.loadingEarlier}
-              onClick={() => void loadEarlier(agentId)}
+              onClick={() => void loadEarlier(threadId)}
             >
               {thread.loadingEarlier ? 'Loading…' : 'Load earlier messages'}
             </GhostButton>
@@ -126,7 +178,7 @@ export function PersistentAgentThreadView({
         )}
         {status === 'ready' && messages.length === 0 && (
           <EmptyStrip testId="thread-empty">
-            {isBridge
+            {isBridge && agent !== null
               ? `No messages yet. Say hello — it reaches ${agent.displayName} the next time it checks in.`
               : 'No messages yet.'}
           </EmptyStrip>
@@ -135,13 +187,27 @@ export function PersistentAgentThreadView({
           <AgentMessageBubble
             key={m.id}
             message={m}
-            agentName={agent.displayName}
-            connectionState={agent.connection?.state ?? null}
+            agentName={agent?.displayName ?? label}
+            connectionState={agent?.connection?.state ?? null}
             now={now}
           />
         ))}
       </div>
-      <ThreadComposer agent={agent} onSend={(text) => send(agentId, text)} onReconnect={onReconnect} />
+      {agent !== null ? (
+        <ThreadComposer
+          agent={agent}
+          lockedReason={lockedReason}
+          onSend={(text) => send(threadId, text)}
+          onReconnect={onReconnect}
+        />
+      ) : (
+        <p
+          data-testid="thread-group-readonly"
+          className="border-t border-border-primary bg-bg-secondary px-7 py-3 text-[11px] text-text-tertiary"
+        >
+          This thread is with several agents. You can read it here; writing in it arrives with the next update.
+        </p>
+      )}
     </div>
   );
 }

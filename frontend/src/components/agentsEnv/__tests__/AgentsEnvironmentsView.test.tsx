@@ -1,10 +1,11 @@
 import React from 'react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
-import { makeAgent, makeStatus, makeHostsStatus, makeLocalHost } from './fixtures';
+import { makeAgent, makeStatus, makeHostsStatus, makeLocalHost, makeThread } from './fixtures';
 
 let unlockMutate: ReturnType<typeof vi.fn>;
 let listAgentsQuery: ReturnType<typeof vi.fn>;
+let listThreadsQuery: ReturnType<typeof vi.fn>;
 
 vi.mock('../../../trpc/client', () => ({
   trpc: {
@@ -24,6 +25,8 @@ vi.mock('../../../trpc/client', () => ({
         status: { query: vi.fn().mockResolvedValue({ devBuild: true, configEnabled: true, enabled: true, killed: false, running: true, bridgeDisabled: false }) },
         listConnectors: { query: vi.fn().mockResolvedValue([]) },
         listAgents: { get query() { return listAgentsQuery; } },
+        listThreads: { get query() { return listThreadsQuery; } },
+        noteThreadOpen: { mutate: vi.fn().mockResolvedValue({ ok: true }) },
         getThread: { query: vi.fn().mockResolvedValue({ agentId: 'a1', messages: [], hasMore: false }) },
         markRead: { mutate: vi.fn().mockResolvedValue({ unread: 0 }) },
         onThreadEvent: { subscribe: vi.fn().mockReturnValue({ unsubscribe: vi.fn() }) },
@@ -38,8 +41,20 @@ import { useNavigationStore } from '../../../stores/navigationStore';
 import { usePersistentAgentsStore } from '../../../stores/persistentAgentsStore';
 import { useHostsStore } from '../../../stores/hostsStore';
 
-function seed(agents: ReturnType<typeof makeAgent>[], status: 'ready' | 'loading' = 'ready'): void {
-  usePersistentAgentsStore.setState({ agents, agentsStatus: status, featureStatus: makeStatus(), threads: {}, connectors: [] });
+function seed(
+  agents: ReturnType<typeof makeAgent>[],
+  status: 'ready' | 'loading' = 'ready',
+  threads: ReturnType<typeof makeThread>[] = [],
+): void {
+  usePersistentAgentsStore.setState({
+    agents,
+    agentsStatus: status,
+    threadList: threads,
+    threadListStatus: status,
+    featureStatus: makeStatus(),
+    threads: {},
+    connectors: [],
+  });
 }
 
 let teardown: (() => void) | null = null;
@@ -51,6 +66,7 @@ afterEach(() => {
 
 beforeEach(() => {
   listAgentsQuery = vi.fn().mockResolvedValue([]);
+  listThreadsQuery = vi.fn().mockResolvedValue([]);
   unlockMutate = vi.fn().mockResolvedValue({ available: false });
   localStorage.clear();
   useNavigationStore.setState({ agentsEnvOpen: true, agentsEnvTab: 'agents', agentsEnvThreadId: null });
@@ -100,9 +116,10 @@ describe('AgentsEnvironmentsView', () => {
     expect(screen.getByTestId('environments-off')).toBeInTheDocument();
   });
 
-  it('a selected agent renders its thread, and All agents goes back', async () => {
+  it('a selected thread renders, and All agents goes back', async () => {
     listAgentsQuery.mockResolvedValue([makeAgent()]);
-    seed([makeAgent()]);
+    listThreadsQuery.mockResolvedValue([makeThread()]);
+    seed([makeAgent()], 'ready', [makeThread()]);
     useNavigationStore.setState({ agentsEnvThreadId: 'a1' });
     teardown = usePersistentAgentsStore.getState().init();
     render(<AgentsEnvironmentsView />);
@@ -115,13 +132,44 @@ describe('AgentsEnvironmentsView', () => {
     expect(screen.getByRole('tablist')).toBeInTheDocument();
   });
 
-  it('an unknown selected agent is cleared once the list is ready', async () => {
+  it('Open thread on an agent card selects that agent\'s home thread', async () => {
+    listAgentsQuery.mockResolvedValue([makeAgent()]);
+    listThreadsQuery.mockResolvedValue([makeThread()]);
+    seed([makeAgent()], 'ready', [makeThread()]);
+    teardown = usePersistentAgentsStore.getState().init();
+    render(<AgentsEnvironmentsView />);
+    fireEvent.click(await screen.findByTestId('agent-open-thread'));
+    expect(useNavigationStore.getState().agentsEnvThreadId).toBe('a1');
+    expect(await screen.findByTestId('persistent-agent-thread')).toBeInTheDocument();
+  });
+
+  it('a thread with several agents opens too, selected by its own id', async () => {
+    const group = makeThread({ id: 'th_g', kind: 'group', title: 'Launch plan', homeAgentId: null });
+    listAgentsQuery.mockResolvedValue([makeAgent()]);
+    listThreadsQuery.mockResolvedValue([group]);
+    seed([makeAgent()], 'ready', [group]);
+    useNavigationStore.setState({ agentsEnvThreadId: 'th_g' });
+    teardown = usePersistentAgentsStore.getState().init();
+    render(<AgentsEnvironmentsView />);
+    expect(await screen.findByTestId('persistent-agent-thread')).toBeInTheDocument();
+    expect(useNavigationStore.getState().agentsEnvThreadId).toBe('th_g');
+  });
+
+  it('an agent that exists but whose thread is not in the list is not opened', async () => {
+    seed([makeAgent()], 'ready', []);
+    useNavigationStore.setState({ agentsEnvThreadId: 'a1' });
+    render(<AgentsEnvironmentsView />);
+    await waitFor(() => expect(useNavigationStore.getState().agentsEnvThreadId).toBeNull());
+    expect(screen.queryByTestId('persistent-agent-thread')).toBeNull();
+  });
+
+  it('an unknown selected thread is cleared once the thread list is ready', async () => {
     useNavigationStore.setState({ agentsEnvThreadId: 'gone' });
     render(<AgentsEnvironmentsView />);
     await waitFor(() => expect(useNavigationStore.getState().agentsEnvThreadId).toBeNull());
   });
 
-  it('an unknown selected agent is kept while the list is still loading', () => {
+  it('an unknown selected thread is kept while the thread list is still loading', () => {
     seed([], 'loading');
     useNavigationStore.setState({ agentsEnvThreadId: 'later' });
     render(<AgentsEnvironmentsView />);

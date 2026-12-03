@@ -1,10 +1,17 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
-import { makeAgent, makeMessage } from './fixtures';
-import type { ThreadEvent } from '../types';
+import {
+  THREAD_BAND_PENDING,
+  THREAD_BAND_SEQUENCED,
+  threadOrderKey,
+} from '../../../../../shared/types/persistentAgents';
+import { makeAgent, makeMember, makeMessage, makeThread } from './fixtures';
+import type { ThreadEvent, ThreadSummaryT } from '../types';
 
 let getThreadQuery: ReturnType<typeof vi.fn>;
+let listThreadsQuery: ReturnType<typeof vi.fn>;
 let markReadMutate: ReturnType<typeof vi.fn>;
+let sendMutate: ReturnType<typeof vi.fn>;
 let threadSubscribe: ReturnType<typeof vi.fn>;
 let threadUnsub: ReturnType<typeof vi.fn>;
 let listAgentsQuery: ReturnType<typeof vi.fn>;
@@ -14,11 +21,13 @@ vi.mock('../../../trpc/client', () => ({
   trpc: {
     cyboflow: {
       persistentAgents: {
-        status: { query: vi.fn().mockResolvedValue({ devBuild: true, configEnabled: true, enabled: true, killed: false, running: true, bridgeDisabled: false }) },
+        status: { query: vi.fn().mockResolvedValue({ devBuild: true, configEnabled: true, enabled: true, killed: false, running: true, bridgeDisabled: false, threadsDisabled: false }) },
         listAgents: { get query() { return listAgentsQuery; } },
+        listThreads: { get query() { return listThreadsQuery; } },
         getThread: { get query() { return getThreadQuery; } },
+        noteThreadOpen: { mutate: vi.fn().mockResolvedValue({ ok: true }) },
         markRead: { get mutate() { return markReadMutate; } },
-        send: { mutate: vi.fn().mockResolvedValue({ ok: true, messageId: 'x' }) },
+        send: { get mutate() { return sendMutate; } },
         onAgentsChanged: { subscribe: vi.fn().mockReturnValue({ unsubscribe: vi.fn() }) },
         onThreadEvent: { get subscribe() { return threadSubscribe; } },
       },
@@ -30,23 +39,53 @@ vi.mock('../../../trpc/client', () => ({
 import { PersistentAgentThreadView } from '../PersistentAgentThreadView';
 import { usePersistentAgentsStore } from '../../../stores/persistentAgentsStore';
 
+/** A sequenced record from the agent at seq i (distinct order keys: the view shows them in this order). */
 const mk = (i: number, over: Parameters<typeof makeMessage>[0] = {}) =>
-  makeMessage({ id: `m${i}`, createdAt: new Date(Date.UTC(2026, 9, 7, 10, 0, i)).toISOString(), body: `body ${i}`, ...over });
+  makeMessage({
+    id: `m${i}`,
+    createdAt: new Date(Date.UTC(2026, 9, 7, 10, 0, i)).toISOString(),
+    body: `body ${i}`,
+    band: THREAD_BAND_SEQUENCED,
+    seq: i,
+    epoch: 1,
+    orderKey: threadOrderKey(THREAD_BAND_SEQUENCED, i, 1),
+    ...over,
+  });
+const mine = (i: number, over: Parameters<typeof makeMessage>[0] = {}) =>
+  mk(i, {
+    direction: 'out',
+    author: 'user',
+    sendState: 'on_bridge',
+    sender: { kind: 'user', agentId: null, handle: null, displayName: null },
+    ...over,
+  });
+const page = (messages: ReturnType<typeof makeMessage>[], over: Record<string, unknown> = {}) => ({
+  agentId: 'a1',
+  threadId: 'a1',
+  messages,
+  hasMore: false,
+  earlierNotKept: false,
+  ...over,
+});
 
 let teardown: (() => void) | null = null;
 
 beforeEach(() => {
   threadHandlers = null;
   threadUnsub = vi.fn();
-  getThreadQuery = vi.fn().mockResolvedValue({ agentId: 'a1', messages: [mk(1)], hasMore: false });
+  getThreadQuery = vi.fn().mockResolvedValue(page([mk(1)]));
   markReadMutate = vi.fn().mockResolvedValue({ unread: 0 });
+  sendMutate = vi.fn().mockResolvedValue({ ok: true, messageId: 'x' });
   listAgentsQuery = vi.fn().mockResolvedValue([makeAgent({ unreadCount: 2 })]);
+  listThreadsQuery = vi.fn().mockResolvedValue([makeThread({ unreadCount: 2 })]);
   threadSubscribe = vi.fn().mockImplementation((_i: { threadId: string }, h: { onData: (e: ThreadEvent) => void }) => {
     threadHandlers = h;
     return { unsubscribe: threadUnsub };
   });
   Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
-  usePersistentAgentsStore.setState({ featureStatus: null, agents: [], agentsStatus: 'idle', threads: {}, connectors: null });
+  usePersistentAgentsStore.setState({
+    featureStatus: null, agents: [], agentsStatus: 'idle', threadList: [], threadListStatus: 'idle', threads: {}, connectors: null,
+  });
 });
 
 afterEach(() => {
@@ -54,14 +93,23 @@ afterEach(() => {
   teardown = null;
 });
 
-async function mount(): Promise<ReturnType<typeof render>> {
+async function mount(threadId = 'a1'): Promise<ReturnType<typeof render>> {
   teardown = usePersistentAgentsStore.getState().init();
-  await waitFor(() => expect(usePersistentAgentsStore.getState().agents).toHaveLength(1));
-  return render(<PersistentAgentThreadView agentId="a1" onBack={vi.fn()} onOpenPairing={vi.fn()} onReconnect={vi.fn()} />);
+  await waitFor(() => {
+    expect(usePersistentAgentsStore.getState().agents.length).toBeGreaterThan(0);
+    expect(usePersistentAgentsStore.getState().threadListStatus).toBe('ready');
+  });
+  return render(<PersistentAgentThreadView threadId={threadId} onBack={vi.fn()} onOpenPairing={vi.fn()} onReconnect={vi.fn()} />);
+}
+
+/** Seed a thread with another set of members (agents a1 and a2 exist). */
+function listThreads(...threads: ThreadSummaryT[]): void {
+  listThreadsQuery.mockResolvedValue(threads);
+  listAgentsQuery.mockResolvedValue([makeAgent(), makeAgent({ id: 'a2', handle: 'muse', displayName: 'Muse' })]);
 }
 
 describe('PersistentAgentThreadView', () => {
-  it('mounting opens the thread subscription and seeds the thread; unmounting closes it', async () => {
+  it('mounting opens the thread subscription by thread id and seeds the thread; unmounting closes it', async () => {
     const { unmount } = await mount();
     expect(threadSubscribe).toHaveBeenCalledTimes(1);
     expect(threadSubscribe.mock.calls[0][0]).toEqual({ threadId: 'a1' });
@@ -70,42 +118,38 @@ describe('PersistentAgentThreadView', () => {
     expect(threadUnsub).toHaveBeenCalledTimes(1);
   });
 
-  it('marks read on mount and again for a new inbound message, but not for an outbound-only change', async () => {
+  it('marks read on mount and again for a new record from someone other than the user, but not for the user\'s own post', async () => {
     await mount();
     await waitFor(() => expect(markReadMutate).toHaveBeenCalledTimes(1), { timeout: 2000 });
     expect(markReadMutate).toHaveBeenCalledWith({ threadId: 'a1' });
 
-    // an outbound-only change
-    getThreadQuery.mockResolvedValue({ agentId: 'a1', messages: [mk(1), mk(2, { direction: 'out', author: 'user', sendState: 'on_bridge' })], hasMore: false });
-    act(() => threadHandlers?.onData({ agentId: 'a1', kind: 'messages', messageIds: ['m2'] }));
+    // the user's own post
+    getThreadQuery.mockResolvedValue(page([mk(1), mine(2)]));
+    act(() => threadHandlers?.onData({ agentId: 'a1', threadId: 'a1', kind: 'messages', messageIds: ['m2'] }));
     await screen.findByText('body 2');
     await new Promise((r) => setTimeout(r, 450));
     expect(markReadMutate).toHaveBeenCalledTimes(1);
 
-    // a new inbound message
-    getThreadQuery.mockResolvedValue({
-      agentId: 'a1',
-      messages: [mk(1), mk(2, { direction: 'out', author: 'user', sendState: 'on_bridge' }), mk(3)],
-      hasMore: false,
-    });
-    act(() => threadHandlers?.onData({ agentId: 'a1', kind: 'messages', messageIds: ['m3'] }));
+    // a new record from the agent
+    getThreadQuery.mockResolvedValue(page([mk(1), mine(2), mk(3)]));
+    act(() => threadHandlers?.onData({ agentId: 'a1', threadId: 'a1', kind: 'messages', messageIds: ['m3'] }));
     await screen.findByText('body 3');
     await waitFor(() => expect(markReadMutate).toHaveBeenCalledTimes(2), { timeout: 2000 });
   });
 
   it('Load earlier is offered when hasMore and pages with before = the oldest id', async () => {
-    getThreadQuery.mockResolvedValue({ agentId: 'a1', messages: [mk(5), mk(6)], hasMore: true });
+    getThreadQuery.mockResolvedValue(page([mk(5), mk(6)], { hasMore: true }));
     await mount();
     const btn = await screen.findByTestId('thread-load-earlier');
-    getThreadQuery.mockResolvedValue({ agentId: 'a1', messages: [mk(3), mk(4)], hasMore: false });
+    getThreadQuery.mockResolvedValue(page([mk(3), mk(4)]));
     fireEvent.click(btn);
     await waitFor(() => expect(getThreadQuery).toHaveBeenLastCalledWith({ threadId: 'a1', before: 'm5', limit: 50 }));
     await screen.findByText('body 3');
     expect(screen.queryByTestId('thread-load-earlier')).toBeNull();
   });
 
-  it('a log region renders the messages in order', async () => {
-    getThreadQuery.mockResolvedValue({ agentId: 'a1', messages: [mk(1), mk(2), mk(3)], hasMore: false });
+  it('a log region renders the messages in the order of their order keys', async () => {
+    getThreadQuery.mockResolvedValue(page([mk(3), mk(1), mk(2)]));
     await mount();
     const log = await screen.findByRole('log');
     await screen.findByText('body 3');
@@ -113,8 +157,22 @@ describe('PersistentAgentThreadView', () => {
     expect(order).toEqual(['body 1', 'body 2', 'body 3']);
   });
 
+  it('a pending post shows after every sequenced record', async () => {
+    getThreadQuery.mockResolvedValue(
+      page([
+        mine(0, { id: 'pend', body: 'pending body', band: THREAD_BAND_PENDING, seq: null, epoch: null, orderKey: threadOrderKey(THREAD_BAND_PENDING, 1), postState: 'pending' }),
+        mk(1),
+        mk(2),
+      ]),
+    );
+    await mount();
+    const log = await screen.findByRole('log');
+    await screen.findByText('pending body');
+    expect(Array.from(log.querySelectorAll('p')).map((p) => p.textContent)).toEqual(['body 1', 'body 2', 'pending body']);
+  });
+
   it('shows the empty state for a Bridge agent with no messages', async () => {
-    getThreadQuery.mockResolvedValue({ agentId: 'a1', messages: [], hasMore: false });
+    getThreadQuery.mockResolvedValue(page([]));
     await mount();
     expect(await screen.findByTestId('thread-empty')).toHaveTextContent(
       'No messages yet. Say hello — it reaches My dot the next time it checks in.',
@@ -125,8 +183,103 @@ describe('PersistentAgentThreadView', () => {
     getThreadQuery.mockRejectedValue(new Error('boom'));
     await mount();
     expect(await screen.findByRole('alert')).toHaveTextContent('boom');
-    getThreadQuery.mockResolvedValue({ agentId: 'a1', messages: [mk(1)], hasMore: false });
+    getThreadQuery.mockResolvedValue(page([mk(1)]));
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
     await screen.findByText('body 1');
+  });
+
+  it('a one-member thread renders as a conversation with that agent: its header, connection line and composer', async () => {
+    await mount();
+    await screen.findByText('body 1');
+    expect(screen.getByRole('button', { name: 'All agents' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'My dot' })).toBeInTheDocument();
+    expect(screen.getByTestId('thread-connection-line')).toBeInTheDocument();
+    expect(screen.getByPlaceholderText('Message My dot…')).toBeEnabled();
+    expect(screen.queryByTestId('thread-title-header')).toBeNull();
+    expect(screen.queryByTestId('thread-group-readonly')).toBeNull();
+    expect(screen.queryByTestId(/^thread-notice-/)).toBeNull();
+  });
+
+  it('sending posts to the thread id', async () => {
+    await mount();
+    fireEvent.change(await screen.findByTestId('thread-composer-input'), { target: { value: 'hello there' } });
+    fireEvent.click(screen.getByTestId('thread-send'));
+    await waitFor(() => expect(sendMutate).toHaveBeenCalledWith({ threadId: 'a1', text: 'hello there' }));
+  });
+
+  it('renders nothing for a thread the list does not have', async () => {
+    const { container } = await mount('nope');
+    expect(container).toBeEmptyDOMElement();
+  });
+
+  it('a thread with several agents shows its title and members, reads, and has no composer yet', async () => {
+    listThreads(
+      makeThread({
+        id: 'th_g',
+        kind: 'group',
+        title: 'Launch plan',
+        homeAgentId: null,
+        members: [makeMember(), makeMember({ agentId: 'a2', handle: 'muse', displayName: 'Muse', vendor: 'meta-muse' })],
+      }),
+    );
+    getThreadQuery.mockResolvedValue(page([mk(1, { threadId: 'th_g' })], { threadId: 'th_g', agentId: 'th_g' }));
+    await mount('th_g');
+    expect(await screen.findByRole('heading', { name: 'Launch plan' })).toBeInTheDocument();
+    expect(screen.getByTestId('thread-title-header')).toHaveTextContent('With My dot, Muse');
+    expect(screen.getByRole('button', { name: 'All agents' })).toBeInTheDocument();
+    await screen.findByText('body 1');
+    expect(screen.getByTestId('thread-group-readonly')).toBeInTheDocument();
+    expect(screen.queryByTestId('thread-composer-input')).toBeNull();
+    expect(threadSubscribe.mock.calls[0][0]).toEqual({ threadId: 'th_g' });
+  });
+
+  describe('thread notices', () => {
+    it('paused: says so, and what is written waits (the composer stays on)', async () => {
+      getThreadQuery.mockResolvedValue(page([mk(1)], { status: 'paused' }));
+      await mount();
+      expect(await screen.findByTestId('thread-notice-paused')).toHaveTextContent('Threads are paused');
+      expect(screen.getByTestId('thread-composer-input')).toBeEnabled();
+    });
+
+    it('no account signed in: says so, and the composer stays on', async () => {
+      getThreadQuery.mockResolvedValue(page([mk(1)], { status: 'not_signed_in' }));
+      await mount();
+      expect(await screen.findByTestId('thread-notice-not_signed_in')).toHaveTextContent('Sign in to cyboflow cloud');
+      expect(screen.getByTestId('thread-composer-input')).toBeEnabled();
+    });
+
+    it('another account: read-only, composer off with a short reason', async () => {
+      listThreadsQuery.mockResolvedValue([makeThread({ otherAccount: true })]);
+      await mount();
+      expect(await screen.findByTestId('thread-notice-other_account')).toHaveTextContent('another cyboflow cloud account');
+      expect(screen.getByTestId('thread-composer-input')).toBeDisabled();
+      expect(screen.getByPlaceholderText('Another account')).toBeInTheDocument();
+    });
+
+    it('deleted everywhere and deleting: composer off', async () => {
+      listThreadsQuery.mockResolvedValue([makeThread({ deletedAt: '2026-12-01T10:00:00.000Z' })]);
+      const first = await mount();
+      expect(await screen.findByTestId('thread-notice-deleted')).toHaveTextContent('deleted everywhere');
+      expect(screen.getByPlaceholderText('Thread deleted')).toBeDisabled();
+      first.unmount();
+      usePersistentAgentsStore.setState({ threadList: [makeThread({ deleting: true })] });
+      render(<PersistentAgentThreadView threadId="a1" onBack={vi.fn()} onOpenPairing={vi.fn()} onReconnect={vi.fn()} />);
+      expect(await screen.findByTestId('thread-notice-deleting')).toBeInTheDocument();
+      expect(screen.getByPlaceholderText('Deleting thread')).toBeDisabled();
+    });
+
+    it('not in your account (kept after a server restore): informs, the composer stays on', async () => {
+      listThreadsQuery.mockResolvedValue([makeThread({ notInAccount: true })]);
+      await mount();
+      expect(await screen.findByTestId('thread-notice-not_in_account')).toHaveTextContent('no longer in your account');
+      expect(screen.getByTestId('thread-composer-input')).toBeEnabled();
+    });
+
+    it('archived: composer off', async () => {
+      listThreadsQuery.mockResolvedValue([makeThread({ archived: true })]);
+      await mount();
+      expect(await screen.findByTestId('thread-notice-archived')).toBeInTheDocument();
+      expect(screen.getByPlaceholderText('Thread archived')).toBeDisabled();
+    });
   });
 });

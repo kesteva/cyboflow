@@ -13,10 +13,13 @@ export function ThreadComposer({
   agent,
   onSend,
   onReconnect,
+  lockedReason = null,
 }: {
   agent: AgentViewT;
   onSend: (text: string) => Promise<SendResult | LocalFailure>;
   onReconnect?: (agentId: string) => void;
+  /** The thread cannot take messages (deleted, another account's, archived): a short reason; the composer is off. */
+  lockedReason?: string | null;
 }): React.JSX.Element {
   const [text, setText] = useState('');
   const [sending, setSending] = useState(false);
@@ -24,7 +27,8 @@ export function ThreadComposer({
   const ref = useRef<HTMLTextAreaElement>(null);
 
   const c = agent.connection;
-  const disabledReason = c === null ? 'Not connected' : c.state === 'revoked' ? 'Connection revoked' : null;
+  const disabledReason =
+    lockedReason ?? (c === null ? 'Not connected' : c.state === 'revoked' ? 'Connection revoked' : null);
   const trimmed = text.trim();
   const bytes = utf8ByteLength(trimmed);
   const tooLong = bytes > PERSISTENT_AGENT_MAX_MESSAGE_BYTES;
