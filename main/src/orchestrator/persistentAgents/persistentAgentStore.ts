@@ -34,6 +34,8 @@ import type {
 } from '../../../../shared/types/persistentAgents';
 import type {
   ThreadHistoryPage,
+  ThreadsDeleteAccepted,
+  ThreadsDeleteKind,
   ThreadsFeedPage,
   ThreadsSnapshot,
   ThreadSyncPage,
@@ -58,6 +60,7 @@ import type {
   PumpTargetRow,
   SettleOutcome,
   SettleResult,
+  DeleteLedgerRow,
   DeliveryRow,
   FeedStateRow,
   ThreadMemberRow,
@@ -79,6 +82,7 @@ import * as threadReads from './store/threadReads';
 import * as threadSyncWrites from './store/threadSyncWrites';
 import * as threadWrites from './store/threadWrites';
 import * as postWrites from './store/postWrites';
+import * as deleteLedgerWrites from './store/deleteLedgerWrites';
 import type { AgentListData, CredentialReferenceRow } from './store/reads';
 import type { DisconnectAgentResult, RemoteRevokeRecord } from './store/connectionWrites';
 
@@ -93,7 +97,9 @@ export {
 export { UNDELIVERABLE_COPY } from './store/storeCore';
 export type { AgentConnectionsData, AgentListData, CredentialReferenceRow } from './store/reads';
 export type { DisconnectAgentResult, RemoteRevokeRecord } from './store/connectionWrites';
-export type { FeedApplyHooks, FeedPageApplyResult, SnapshotApplyResult } from './store/feedWrites';
+export type { FeedPageApplyResult, SnapshotApplyResult } from './store/feedWrites';
+export type { DeleteAcceptResult, DeleteReplayEntry, DeleteReplayRequest } from './store/deleteLedgerWrites';
+export { DELETE_LEDGER_REPLAY_WINDOW_MS, deleteReplayRequest } from './store/deleteLedgerWrites';
 export type { ThreadPageApplyResult } from './store/threadSyncWrites';
 export type { OrderedThreadMessage, ThreadHistoryState, ThreadMessagePage } from './store/threadReads';
 export type { ClaimedPost, NewPostInput, SettlePostOutcome, SettlePostResult } from './store/postWrites';
@@ -500,6 +506,37 @@ export class PersistentAgentStore {
   /** The history pager's next page and the "earlier messages were not kept" marker. */
   getThreadHistoryState(threadId: string, epoch: number): threadReads.ThreadHistoryState {
     return threadReads.getThreadHistoryState(this.core, threadId, epoch);
+  }
+
+  // ---- Delete ledger (store/deleteLedgerWrites.ts) ---------------------------------------------------
+
+  /** The user issued a clear, thread delete or history delete: recorded before it is sent. */
+  recordThreadDeleteIssued(
+    identity: ThreadsIdentity, input: { opId: string; kind: ThreadsDeleteKind; threadId: string | null },
+  ): Promise<DeleteLedgerRow> {
+    return deleteLedgerWrites.recordDeleteIssued(this.core, identity, input);
+  }
+
+  /** The 202: its bound is recorded (the first one sticks) with its state. */
+  recordThreadDeleteAccepted(identity: ThreadsIdentity, accepted: ThreadsDeleteAccepted): Promise<deleteLedgerWrites.DeleteAcceptResult> {
+    return deleteLedgerWrites.recordDeleteAccepted(this.core, identity, accepted);
+  }
+
+  recordThreadDeleteFailed(identity: ThreadsIdentity, opId: string, error: string): Promise<boolean> {
+    return deleteLedgerWrites.recordDeleteFailed(this.core, identity, opId, error);
+  }
+
+  /** After an epoch change: unfinished and recently accepted deletes, with their original bounds. */
+  listThreadDeletesForReplay(identity: ThreadsIdentity, now: Date): deleteLedgerWrites.DeleteReplayEntry[] {
+    return deleteLedgerWrites.listDeletesForReplay(this.core, identity, now);
+  }
+
+  pruneThreadDeleteLedger(identity: ThreadsIdentity, now: Date): Promise<number> {
+    return deleteLedgerWrites.pruneDeleteLedger(this.core, identity, now);
+  }
+
+  listThreadDeleteLedgerRows(identity: ThreadsIdentity): DeleteLedgerRow[] {
+    return deleteLedgerWrites.listDeleteLedgerRows(this.core, identity);
   }
 
   getThreadsFeedState(identity: ThreadsIdentity): FeedStateRow | null {

@@ -10,7 +10,7 @@
  * epoch boundaries.
  *
  * Feed page: the current state of the entities that changed (agents, thread summaries with members, read
- * markers, deletions, the account state). No bodies, no deliveries: those come through thread sync.
+ * markers, deletions, delete operations (into the delete ledger), the account state). No bodies, no deliveries: those come through thread sync.
  *
  * Both are compare-and-set on the stored feed cursor the request was made from: a result that arrives
  * after another apply moved the cursor (or under another epoch) writes nothing and reports `fenced`.
@@ -35,6 +35,7 @@ import {
   stampedFor,
 } from './threadApply';
 import { getFeedStateRow, getThreadRow } from './threadReads';
+import { applyDeleteOperationInTxn } from './deleteLedgerWrites';
 
 export type FeedApplyRefusal = { applied: false; reason: 'fenced' | 'invalid' };
 
@@ -53,12 +54,6 @@ export type SnapshotApplyResult =
 export type FeedPageApplyResult =
   | FeedApplyRefusal
   | { applied: true; cursor: string; more: boolean; deletedThreadIds: string[] };
-
-/** Hooks later steps add to a feed page apply (run inside its transaction). */
-export interface FeedApplyHooks {
-  /** A delete operation row for this account (pending or done). */
-  onOperation?: (core: StoreCore, identity: ThreadsIdentity, row: Extract<ThreadsFeedPage['rows'][number], { type: 'operation' }>, now: string) => void;
-}
 
 function accountColumns(a: ThreadsAccountState): unknown[] {
   return [
@@ -174,7 +169,7 @@ export function applySnapshot(
 }
 
 export function applyFeedPage(
-  core: StoreCore, identity: ThreadsIdentity, page: ThreadsFeedPage, expected: { cursor: string }, hooks: FeedApplyHooks = {},
+  core: StoreCore, identity: ThreadsIdentity, page: ThreadsFeedPage, expected: { cursor: string },
 ): Promise<FeedPageApplyResult> {
   return core.write<FeedPageApplyResult>(THREADS_QUEUE, () => {
     const fs = getFeedStateRow(core, identity);
@@ -214,7 +209,8 @@ export function applyFeedPage(
           break;
         }
         case 'operation':
-          hooks.onOperation?.(core, identity, row, now);
+          // The state of a delete: fills this machine's delete ledger (bound, done).
+          applyDeleteOperationInTxn(core, identity, row, now);
           break;
         case 'account':
           if (isAccountState(row.account)) {
