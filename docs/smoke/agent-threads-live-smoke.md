@@ -1,0 +1,198 @@
+# Agent threads: live smoke matrix
+
+A checklist a person runs against the staging cyboflow cloud with two desktop instances signed in to one
+account, before agent threads are switched on for anyone else. Every step is `do -> expect`; tick the box when
+the expectation held, and write down what you saw when it did not. A and B are the two instances.
+
+The automated tests named under each step cover the behaviour on in-memory doubles (no network). This matrix is
+what they cannot show: the real service, real timing, and what the screen says. Steps marked **look** need a
+person to look at the UI; the rest can be driven and checked with the vendor-side HTTP calls below.
+
+What the service does behind these steps (storage, scheduling, the operator tooling that moves its clock, sets
+its limits or bumps its recovery generation) is described only in the private operations runbook. The steps
+that need an operator action say so; they are not reproduced here.
+
+## Setup
+
+1. **Two devices on one account.** Ask the operator for two test devices of one staging account that has the
+   Bridge entitlement (the private runbook describes how they are minted). You get one device credential per
+   instance.
+2. **Two data directories**, short on purpose (a long path breaks the control socket, whose limit is about 104
+   characters): `~/.cyboflow_th_a` and `~/.cyboflow_th_b`. If a directory was copied from another run, remove
+   `<dir>/electron/Singleton*` and `<dir>/sockets/orch.sock` first. Each gets a `config.json` of
+   `{"agents":{"enabled":true},"cloud":{"origin":"staging"}}` (a dev build already defaults to staging).
+3. **Launch each**, from this checkout after `pnpm build:main` once:
+   - A: `CYBOFLOW_DIR=~/.cyboflow_th_a CYBOFLOW_CDP_PORT=9241 CYBOFLOW_VITE_PORT=4531 CYBOFLOW_INSPECT_PORT=9251 pnpm dev`
+   - B: `CYBOFLOW_DIR=~/.cyboflow_th_b CYBOFLOW_CDP_PORT=9242 CYBOFLOW_VITE_PORT=4532 CYBOFLOW_INSPECT_PORT=9252 pnpm dev`
+4. **Sign each instance in without a browser.** Encrypt that instance's device credential with its own
+   `safeStorage` through its inspector port, insert the `cloud_account` row, and relaunch. Use a fresh data
+   directory: it never shows an unlock prompt, while a directory with saved tracker secrets can freeze the main
+   thread on a keychain prompt.
+5. **Vendors.** Create each agent in the UI as an HTTP connection (`relay-http`). Drive the vendor side with
+   curl, using the connection's base URL and token (`$HTTPBASE`, `cbh_...`):
+   - post a message as the agent: `POST $HTTPBASE/inbox` with `Authorization: Bearer cbh_...`
+   - read what was addressed to it: `GET $HTTPBASE/outbox`
+   - acknowledge it: `POST $HTTPBASE/outbox/<id>/ack`
+
+   Never put a credential in a command you paste anywhere; read it from the connection's pairing view.
+
+## Matrix
+
+### M1. An agent created on A appears on B
+
+- [ ] Create agent `muse` on A. -> B lists `muse` with its home thread within one feed tick, and shows no
+  pairing card (the connection is managed from A).
+- Automated: `threads/__tests__/adoption.test.ts`, `threads/__tests__/directorySync.test.ts`,
+  `__tests__/threads.twoMachines.test.ts`. Also **look** at B's agent card and rail.
+
+### M2. A post and its receipt
+
+- [ ] A posts `hello` in `muse`. -> A shows it pending, then sent; B shows the same message; the vendor's
+  outbox returns one envelope (the vendor sees plain text, with no thread header); after the vendor
+  acknowledges it, the receipt reads "Picked up" on both.
+- Automated: `threads/__tests__/postOutbox.test.ts`, `__tests__/threads.twoMachines.test.ts`. **Look** at the
+  receipt on both screens.
+
+### M3. A vendor reply, read state
+
+- [ ] Post `lantern` to the inbox as `muse`. -> it appears on A and B at the same place in the thread; B's
+  unread count is 1 until A or B reads the thread; reading it on either clears both.
+- Automated: `threads/__tests__/threadFeed.test.ts`, `__tests__/threads.twoMachines.test.ts`.
+
+### M4. A machine that was away catches up without stealing
+
+- [ ] Quit B, post 3 messages on A, post 2 vendor replies, relaunch B. -> B catches up in order with no
+  duplicate, and A is not disturbed (it still shows every message once; nothing went missing from it).
+- Automated: `threads/__tests__/d2Acceptance.test.ts` (a machine offline for 8 days),
+  `threads/__tests__/threadFeed.test.ts`.
+
+### M5. A group thread
+
+- [ ] On A, create the group `Launch plan` with `muse`, `duet` and a third agent. -> the dialog shows the
+  membership text (every member's vendor receives every message, and agents can be influenced by each
+  other's text) and offers "Share the last 20 messages" when adding later. Post `@duet go`. -> `duet`'s
+  envelope is marked as addressed to it; `muse` and the third get the message as context only, with the
+  quoted header; `duet`'s reply is passed to the others as quoted context.
+- Automated: `threads/__tests__/groupThreads.test.ts`, `__tests__/threads.groupMachines.test.ts`; renderer:
+  `NewThreadDialog.test.tsx`, `ThreadComposer.test.tsx`. **Look** at the dialog and the composer's `@` list.
+
+### M6. The receipt line on a group post
+
+- [ ] The post from M5 reads "Picked up by 2 of 3" once two members picked it up, and expands to one row per
+  member with its own state; a skipped member is left out of the count.
+- Automated: `threads/__tests__/groupThreads.test.ts`, `AgentMessageBubble.test.tsx`. **Look** at the line and
+  its expansion.
+
+### M7. Replace a connection from either machine, and the conflict
+
+- [ ] On B, replace `muse`'s connection while on A you repair another agent. -> the old `muse` credential is
+  refused (401) and the new one works; a message the old connection had not picked up moves to the new one; the
+  agent shows exactly one active connection.
+- [ ] Replace the same agent on A and on B at the same moment. -> exactly one wins; the loser shows a conflict
+  and the connection it created is revoked.
+- Automated: `threads/__tests__/agentLifecycle.test.ts`, `MemberPopover.test.tsx`.
+
+### M8. Repair keeps the threads
+
+- [ ] Repair `duet`. -> the vendor's old credentials stop working, the threads and every message stay, and
+  neither machine shows a duplicate.
+- Automated: `threads/__tests__/agentLifecycle.test.ts`.
+
+### M9. The history option
+
+- [ ] With the option off (the default), a new record expires 7 days after it was written (the operator reads
+  the stored expiry with the private runbook's inspection step). Turn it on in Settings, Integrations: the
+  dialog shows the pinned text and the switch flips only after "Keep history". -> a new record has no expiry and
+  older ones keep theirs. Turn it off: new records expire again and kept ones stay. B shows the switch state
+  within one tick.
+- Automated: `threads/__tests__/historySettings.test.ts`, `threads/__tests__/d2Acceptance.test.ts` (off, on,
+  off), `HistorySyncSection.test.tsx`, `historyCopy.test.ts`. **Look** at the dialog on A and the switch on B.
+
+### M10. Delete a thread everywhere
+
+- [ ] Delete `Launch plan` everywhere on A. -> it is gone on B; a vendor message that names it is refused with
+  the list of threads it can still use; `muse`'s home thread offers "Clear thread everywhere" and no delete.
+  The confirmation says what a vendor already read cannot be recalled.
+- Automated: `threads/__tests__/threadDeletes.test.ts`, `threads/__tests__/threadManagement.test.ts`,
+  `ThreadMenu.test.tsx`, `ThreadHeader.test.tsx`. **Look** at the confirmation and at B.
+
+### M11. Delete history in my account
+
+- [ ] In Settings, Integrations, choose "Delete history in my account". -> the kept size drops to 0 and the
+  option is off only if you turned it off; B drops the cleared messages when its feed next applies the
+  account's raised cleared point; a post that B had queued before the delete is refused once as stale, then
+  sent under the new history generation, without re-uploading anything B already held.
+- Automated: `threads/__tests__/threadDeletes.test.ts`, `threads/__tests__/d2Acceptance.test.ts` (a history
+  delete while B is stale), `threads/__tests__/postOutbox.test.ts`, `HistorySyncSection.test.tsx`. **Look** at
+  the confirmation text and at both machines.
+
+### M12. A recovery of the service
+
+- [ ] The operator restores the service from a recovery point with one record removed on the server side (the
+  private runbook's recovery step). -> both machines take a new snapshot; records they hold that the account no
+  longer has stay and are marked "not in your account"; a post attempted before the recovery shows "outcome
+  unknown" with Resend and is never re-sent on its own; nothing is duplicated and nothing is re-uploaded.
+- Automated: `threads/__tests__/recovery.test.ts`, `threads/__tests__/d2Acceptance.test.ts` (a simulated
+  restore).
+
+### M13. The kept quota
+
+- [ ] The operator lowers the kept quota to 4 KB and A posts 5 KB. -> the message is stored with a 7-day
+  expiry, the thread and Settings show "History full", delivery still happens; after the quota is raised the
+  next message is kept.
+- Automated: `threads/__tests__/d2Acceptance.test.ts` (the quota fallback), `HistorySyncSection.test.tsx`.
+
+### M14. An 8-member round
+
+- [ ] Create 8 HTTP vendors and one thread with all of them, set the turn limit to 6, post without a mention,
+  and script every vendor to answer every message it is sent. -> at most 114 envelopes in all, the thread
+  pauses with the same count on A and B, at most 16 messages are held, and "Paused after 6 agent turns" with
+  Continue shows; Continue on B sends one digest per member, then the new message; no 429.
+- Automated: `__tests__/threads.groupMachines.test.ts` (an 8-member round), `ThreadPausedStrip.test.tsx`.
+  **Look** at the paused strip on both machines.
+
+### M15. The upgrade from a build without threads
+
+- [ ] Start from a copy of a data directory made by the previous build (the private runbook says how to make
+  the golden copy). -> the migration runs once and renames the old table; every agent has its home thread; the
+  3 vendor messages not yet pulled are imported in order; queued and ambiguous sends are re-posted under their
+  old ids and the vendor sees each once; a second copy whose handle clashes shows "Rename to use"; an old build
+  pointed at the service is told to update and changes no data; relaunching changes nothing.
+- Automated: `__tests__/bridgeConnector.store.test.ts`, `database/__tests__/migration157.test.ts`,
+  `threads/__tests__/connectionBinder.test.ts`, `__tests__/legacyInboundMirror.test.ts`,
+  `__tests__/threads.twoMachines.test.ts` (the cut-over), `RenameToUseForm.test.tsx`. **Look** at the home
+  threads and at "Rename to use".
+
+### M16. Expiry
+
+- [ ] The operator runs the service's expiry pass with its clock moved 8 days ahead. -> records written with
+  the option off, and the deliveries of messages nobody picked up, are gone; an unpicked envelope shows
+  "Expired"; kept records stay. B shows the gap for the range it no longer has anywhere.
+- Automated: `threads/__tests__/d2Acceptance.test.ts` (a machine offline for 8 days),
+  `threads/__tests__/historyPager.test.ts`.
+
+### M17. Account deleted
+
+- [ ] The operator deletes the test account. -> both devices are refused as revoked and the app says it was
+  signed out, the vendors' credentials stop working, and the service holds nothing for the account.
+- Automated: `__tests__/cloudAccountComposition.test.ts`, `CloudAccountSection.test.tsx`.
+
+### M18. Entitlement removed
+
+- [ ] The operator removes the Bridge entitlement. -> a post is refused as not enabled for the account, the
+  switch cannot be turned on, but turning it off and "Delete history in my account" still work.
+- Automated: `threads/__tests__/historySettings.test.ts`, `HistorySyncSection.test.tsx`.
+
+### M19. Inert with no account
+
+- [ ] A fresh data directory with `agents.enabled` and no account, and a release build. -> no thread rows, no
+  New thread button, no history section in Settings, and no request to the service.
+- Automated: `tests/agents-environments.spec.ts` (a blocking smoke test), `__tests__/agentsWiring.test.ts`,
+  `IntegrationsSettings.test.tsx`.
+
+## Recording the run
+
+For each pass note the build (`git rev-parse --short HEAD` of this checkout), the service's version, the date,
+and the ticked steps. Run the whole matrix twice, once starting from each machine, before agent threads are
+announced beyond the dev accounts. The staging test suite that exercises the same routes without the UI is
+opt-in: `connectors/bridge/__tests__/staging/threads.staging.test.ts` (it needs a device file, never runs in CI).
