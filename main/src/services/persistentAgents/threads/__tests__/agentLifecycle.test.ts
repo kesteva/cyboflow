@@ -204,6 +204,24 @@ describe('AgentLifecycle: replace', () => {
     expect(currentRows(m, agent.agentId)).toEqual([{ id: n }]);
   });
 
+  it('a resume the directory no longer dedupes, after it already switched the agent to n, installs n and revokes nothing', async () => {
+    const { relay, m, lifecycle, spy, revoked, agent, other } = await setup();
+    const { n, relayConnectionId } = await startSwap(m, relay, agent.agentId);
+    await m.store.beginThreadsReplace(n);
+    // The replace was accepted under another clientOpId (the original answer and its dedupe memory are gone).
+    await other.replaceAgent(agent.agentId, { clientOpId: op('lost'), expectGeneration: 1, newConnectionId: relayConnectionId });
+    expect(await lifecycle.resumePending()).toEqual([{ outcome: 'replaced', generation: 2 }]);
+    expect(spy.calls.find((c) => c.route === 'replaceAgent')?.args[1]).toMatchObject({ clientOpId: replaceOpId(n), expectGeneration: 1 });
+    expect(revoked).toEqual([]);
+    expect(relay.connectionInfo(relayConnectionId)).toEqual({ active: true, agentId: agent.agentId });
+    expect(currentRows(m, agent.agentId)).toEqual([{ id: n }]);
+    const nrow = m.store.getConnectionRow(n)!;
+    expect([nrow.state, nrow.swap_state, nrow.swap_error, nrow.remote_revoke_state]).toEqual(['verified', null, null, null]);
+    expect(m.store.getConnectionRow(agent.connectionId)).toMatchObject({ is_current: 0, state: 'revoked' });
+    expect(m.store.getAgentRow(agent.agentId)?.relay_generation).toBe(2);
+    expect((await relayAgent(other, agent.agentId)).connection?.connectionId).toBe(relayConnectionId);
+  });
+
   it('a swap a previous process left in an old local step is resumed as a replace through the directory', async () => {
     const { relay, m, lifecycle, agent } = await setup();
     const { n } = await startSwap(m, relay, agent.agentId);

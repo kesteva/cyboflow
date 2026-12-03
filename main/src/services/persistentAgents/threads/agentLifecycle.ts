@@ -18,7 +18,9 @@
  *   becomes current and the old one is retired; the directory revokes the old connection and writes the system
  *   record. Refused because another machine changed the agent first (generation_conflict), or the connection
  *   cannot be used: this machine fails the swap and revokes the connection it had just created (protocol 1: the
- *   directory never took it). A transient failure leaves the swap in 'activating'; resumePending() retries it.
+ *   directory never took it). A generation_conflict that names the new connection itself means the directory
+ *   already took this replace (its answer was lost): it is installed, not revoked. A transient failure leaves the
+ *   swap in 'activating'; resumePending() retries it.
  * - Repair: the same connection re-pairs under a new generation (POST /agents/:id/repair). The pairing code comes
  *   back once, to this machine only.
  * - Disconnect: revoked here first (the store's disconnect), then POST /agents/:id/disconnect. A transient failure
@@ -226,13 +228,21 @@ export class AgentLifecycle {
     } catch (err) {
       return this.replaceFailure(row, err);
     }
-    if (!(await store.activateThreadsReplace(n, generation))) {
+    return this.installReplaced(row, generation);
+  }
+
+  /** The directory took swap target `n` as the agent's connection at `generation`: promote it here. */
+  private async installReplaced(n: ConnectionRow, generation: number): Promise<ReplaceOutcome> {
+    const { store } = this.deps;
+    if (!(await store.activateThreadsReplace(n.id, generation))) {
       // Cancelled or disconnected here while the directory accepted: the feed brings the directory's state.
-      this.deps.logger.warn('[persistent-agents] replace accepted after the local swap ended', { connectionId: n });
-      await store.recordAgentGeneration(agent.id, generation);
+      this.deps.logger.warn('[persistent-agents] replace accepted after the local swap ended', { connectionId: n.id });
+      await store.recordAgentGeneration(n.agent_id, generation);
       return { outcome: 'skipped' };
     }
-    this.deps.logger.info('[persistent-agents] connection replaced through the directory', { agentId: agent.id, connectionId: n, generation });
+    this.deps.logger.info('[persistent-agents] connection replaced through the directory', {
+      agentId: n.agent_id, connectionId: n.id, generation,
+    });
     return { outcome: 'replaced', generation };
   }
 
@@ -240,6 +250,14 @@ export class AgentLifecycle {
     if (!isThreadsTransportError(err)) {
       this.deps.captureSeamError('threads-lifecycle', err, { errorKind: 'replace' });
       return { outcome: 'retry', code: 'unexpected', retryAfterMs: null };
+    }
+    // A conflict that names n itself: the directory already took this replace (its answer was lost and the resume
+    // fell outside the directory's memory of the clientOpId). n is the agent's connection: install it, never revoke.
+    const conflict = err.detailsOf(CODE.generation_conflict);
+    if (conflict && n.remote_id !== null && conflict.connectionId === n.remote_id) {
+      const g = conflict.generation;
+      const held = this.deps.store.getAgentRow(n.agent_id)?.relay_generation ?? 0;
+      return this.installReplaced(n, typeof g === 'number' && Number.isSafeInteger(g) && g >= 0 ? g : held);
     }
     const lost = err.hasCode(CODE.generation_conflict) || err.hasCode(CODE.connection_unavailable)
       || err.kind === 'not_found' || err.kind === 'gone';
