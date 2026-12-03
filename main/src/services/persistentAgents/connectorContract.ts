@@ -202,6 +202,12 @@ export interface AgentConnector {
   disconnect(h: ConnectionHandle, o: ConnectorCallOptions): Promise<void>;
   control?(h: ConnectionHandle, verb: ControlVerb, o: ConnectorCallOptions): Promise<void>;
   repairPairing?(h: ConnectionHandle, o: ConnectorCallOptions): Promise<RepairOutcome>;
+  /**
+   * Sync, no network: the pairing payload for a re-pairing the account directory performed on this connection
+   * (its new pairing code, and token when the transport uses one). Null when the connection is not this
+   * connector's shape.
+   */
+  pairingFor?(h: ConnectionHandle, p: { pairingCode: string; token: string | null; issuedAtMs: number }): PairingPayload | null;
   /** Live stream while the app runs (native connectors). Not used by the Bridge. */
   subscribe?(h: ConnectionHandle, sink: InboundSink): () => void;
   /** Terminal synchronous teardown (sockets, timers). Quit drain only (registry.disposeAll). */

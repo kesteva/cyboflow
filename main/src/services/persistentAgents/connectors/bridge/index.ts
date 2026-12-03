@@ -40,7 +40,7 @@ export interface BridgeInstance {
   runtime: BridgeRuntime;
   doorbell: Doorbell;
   relay: RelayClient;
-  /** The thread API on the same pipeline (no caller yet). */
+  /** The thread API on the same pipeline (the agent-thread workers' transport). */
   threads: ThreadsRelayClient;
   /** Idempotent while running; restarts after stop(). */
   start(): void;
@@ -113,7 +113,8 @@ export function createBridge(deps: CreateBridgeDeps): BridgeInstance {
     random: deps.random,
   });
 
-  const threads = new ThreadsRelayClient({ relay, runtime, env: deps.env });
+  // Thread calls follow the same boot rule as the doorbell: none while stopped or inside the start delay.
+  const threads = new ThreadsRelayClient({ relay, runtime, env: deps.env, canRun: () => running && delayElapsed });
 
   const connector = new BridgeConnector({
     relay,

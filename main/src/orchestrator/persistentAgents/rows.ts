@@ -737,6 +737,14 @@ export function parseSystemView(json: string | null): ThreadSystemView | null {
   }
 }
 
+/**
+ * True when the account directory knows this agent (registered here, or adopted from another computer): its
+ * connection lifecycle and its posts go through the directory and its home thread on cyboflow cloud.
+ */
+export function isDirectoryAgent(row: Pick<AgentRow, 'relay_generation' | 'directory_state'>): boolean {
+  return typeof row.relay_generation === 'number' && (row.directory_state ?? 'local') !== 'local';
+}
+
 /** True for a home thread row (its id is an agent id and the row says so). */
 export function isHomeThreadRow(row: Pick<ThreadRow, 'id' | 'is_home'>): boolean {
   return row.is_home === 1 && isAgentId(row.id);

@@ -133,7 +133,16 @@ export interface ThreadsRelayClientDeps {
   runtime: { availabilityDetail(gate?: RelayGateKind): BridgeAvailabilityDetail };
   /** Read per call (the agent-threads kill switch). */
   env?: NodeJS.ProcessEnv;
+  /**
+   * False while the Bridge is stopped or still inside its start delay (no request is made during it, the same
+   * boot rule the doorbell follows): calls are then refused without network. Absent = always true.
+   */
+  canRun?: () => boolean;
 }
+
+/** The local code of a call refused because the Bridge is stopped or still starting. */
+export const THREADS_NOT_STARTED_CODE = 'not_started';
+const THREADS_NOT_STARTED_MESSAGE = 'Connecting to cyboflow cloud…';
 
 interface CallInput {
   params?: Record<string, string>;
@@ -153,7 +162,11 @@ export class ThreadsRelayClient implements ThreadsTransport {
     if (isThreadsKilled(this.deps.env ?? process.env)) {
       return { state: 'disabled', message: THREADS_KILLED_MESSAGE, retryAt: null };
     }
-    return this.deps.runtime.availabilityDetail(o?.lifecycle ? 'lifecycle' : 'threads').availability;
+    const a = this.deps.runtime.availabilityDetail(o?.lifecycle ? 'lifecycle' : 'threads').availability;
+    if (a.state === 'ok' && this.deps.canRun && !this.deps.canRun()) {
+      return { state: 'unavailable', message: THREADS_NOT_STARTED_MESSAGE, retryAt: null };
+    }
+    return a;
   }
 
   identity(): ThreadsTransportIdentity | null {
@@ -274,6 +287,9 @@ export class ThreadsRelayClient implements ThreadsTransport {
   ): Promise<ThreadsResponse<N>> {
     if (isThreadsKilled(this.deps.env ?? process.env)) {
       throw new ThreadsTransportError({ kind: 'paused', code: THREADS_KILLED_CODE, maybeReachedServer: false });
+    }
+    if (this.deps.canRun && !this.deps.canRun()) {
+      throw new ThreadsTransportError({ kind: 'paused', code: THREADS_NOT_STARTED_CODE, maybeReachedServer: false });
     }
     const params = input.params ?? {};
     if ((params.threadId !== undefined && !isThreadId(params.threadId))

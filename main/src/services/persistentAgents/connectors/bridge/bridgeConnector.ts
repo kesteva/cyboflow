@@ -691,6 +691,16 @@ export class BridgeConnector implements AgentConnector {
     });
   }
 
+  /**
+   * The pairing payload of a re-pairing the account directory performed (POST /agents/:id/repair answered with
+   * a new code, and a new token for relay-http). Null when the row is not a Bridge connection.
+   */
+  pairingFor(h: ConnectionHandle, p: { pairingCode: string; token: string | null; issuedAtMs: number }): BridgePairingPayload | null {
+    const remote = parseBridgeRemote(h.remote);
+    if (remote === null) return null;
+    return this.pairingPayload(h.connectionId, remote, p.issuedAtMs, p.pairingCode, p.token, h.agentHandle);
+  }
+
   // ---- periodic refresh --------------------------------------------------------------------------
 
   /** Relay-side revokes and pairedClient changes for this account's connections. Never throws. */

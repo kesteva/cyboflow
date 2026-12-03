@@ -103,6 +103,12 @@ export function getThreadMessagePage(
   return { rows: rows.slice(0, n).reverse().map(toOrdered), hasMore };
 }
 
+/** The order key a thread message sorts by (null for an unknown id). */
+export function getThreadMessageOrderKey(core: StoreCore, id: string): string | null {
+  const r = core.stmt(`SELECT m.*, ${ORDER_COLUMNS} FROM persistent_agent_thread_messages m WHERE m.id = ?`).get(id) as KeyedRow | undefined;
+  return r ? toOrdered(r).orderKey : null;
+}
+
 export function getThreadRow(core: StoreCore, id: string): ThreadRow | null {
   return (core.stmt('SELECT * FROM persistent_agent_threads WHERE id = ?').get(id) as ThreadRow | undefined) ?? null;
 }

@@ -25,9 +25,7 @@ import {
   GLOBAL_QUEUE,
   MAX_ERROR_CHARS,
   a,
-  th,
   insertConnectionRow,
-  insertOutboundRow,
   mergeRemoteJson,
   failSwapInTxn,
   type StoreCore,
@@ -43,8 +41,6 @@ import {
   requireConnection,
   queueKeyForConnection,
 } from './reads';
-
-const PROBE_WINDOW_MS = 10 * 60_000;
 
 export interface DisconnectAgentResult { connectionId: string; credentialId: string | null; lastReference: boolean }
 
@@ -142,8 +138,8 @@ export async function abortConnectionCreate(
     const row = getConnectionRow(core, connectionId);
     if (!row) return { result: { agentDeleted: false }, emits: [] };
     const count = (sql: string, ...p: unknown[]): number => (core.stmt(sql).get(...p) as { n: number }).n;
-    const connMessages = count('SELECT COUNT(*) AS n FROM persistent_agent_messages WHERE connection_id = ?', connectionId);
-    const agentMessages = count('SELECT COUNT(*) AS n FROM persistent_agent_messages WHERE agent_id = ?', row.agent_id);
+    const connMessages = count('SELECT COUNT(*) AS n FROM persistent_agent_thread_messages WHERE legacy_connection_id = ?', connectionId);
+    const agentMessages = count('SELECT COUNT(*) AS n FROM persistent_agent_thread_messages WHERE thread_id = ?', row.agent_id);
     const others = count('SELECT COUNT(*) AS n FROM persistent_agent_connections WHERE agent_id = ? AND id != ?', row.agent_id, connectionId);
     if (row.is_current === 1 && others === 0 && agentMessages === 0) {
       core.stmt('DELETE FROM persistent_agents WHERE id = ?').run(row.agent_id);
@@ -240,20 +236,9 @@ export async function applyVerifyOutcome(
         WHERE id = ?`,
     ).run(mergeRemoteJson(conn.remote_json, v.remotePatch), JSON.stringify(v.facts ?? []), JSON.stringify(caps), now, connectionId);
     const emits: Emit[] = [a('connection', conn.agent_id)];
-    let probeQueued = false;
-    if (v.probe && typeof v.probe.body === 'string' && v.probe.body !== '') {
-      const since = new Date(core.now().getTime() - PROBE_WINDOW_MS).toISOString();
-      const recent = core.stmt(
-        `SELECT 1 FROM persistent_agent_messages WHERE connection_id = ? AND is_probe = 1 AND created_at > ? LIMIT 1`,
-      ).get(connectionId, since);
-      if (recent === undefined) {
-        const id = insertOutboundRow(core, conn.agent_id, connectionId, {
-          kind: 'text', body: v.probe.body, links: [], isProbe: true, author: 'local',
-        }, now);
-        probeQueued = true;
-        emits.push(th(conn.agent_id, 'messages', [id]));
-      }
-    }
+    // A probe is no longer queued here: the account directory sends one (POST /agents/:id/probe), and a
+    // connection not in the directory yet gets its evidence from what its own mailbox reports.
+    const probeQueued = false;
     return { result: { probeQueued }, emits };
   });
 }

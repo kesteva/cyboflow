@@ -192,11 +192,5 @@ export function failSwapInTxn(core: StoreCore, n: ConnectionRow, reason: string,
             updated_at = ?
       WHERE id = ? AND swap_state = ?`,
   ).run(cut(reason, MAX_ERROR_CHARS), revokeNew ? 1 : 0, revokeNew ? 1 : 0, revokeNew ? 1 : 0, now, now, n.id, n.swap_state);
-  if (r.changes !== 1) return false;
-  core.stmt(
-    `UPDATE persistent_agent_messages
-        SET send_state = 'failed', last_error = 'Switch cancelled', next_attempt_at = NULL, updated_at = ?
-      WHERE connection_id = ? AND direction = 'out' AND is_probe = 1 AND send_state = 'queued'`,
-  ).run(now, n.id);
-  return true;
+  return r.changes === 1;
 }

@@ -31,10 +31,10 @@ import {
   type ThreadsTransport,
 } from '../../../threadsContract';
 import { THREADS_KILL_SWITCH_ENV } from '../../../flags';
-import { OFFLINE_GRACE_MS } from '../constants';
+import { BRIDGE_START_DELAY_MS, OFFLINE_GRACE_MS } from '../constants';
 import { wireBridgeConnector } from '../index';
 import { RelayHttpError, toConnectorError, type RelayErrorKind } from '../relayErrors';
-import { THREADS_KILLED_CODE, toThreadsTransportError } from '../threadsClient';
+import { THREADS_KILLED_CODE, THREADS_NOT_STARTED_CODE, toThreadsTransportError } from '../threadsClient';
 import { FakeCore, setupBridge, type BridgeHarness } from './fakeCore';
 import { FakeCloud, fakeDevice } from './fakeCloud';
 import { FakeRelay } from './fakeRelay';
@@ -172,6 +172,8 @@ function setup(env: NodeJS.ProcessEnv = {}): ThreadsTransport {
     return relay.fetch(input, init);
   }) as typeof fetch;
   h = setupBridge({ relay, fetch: routedFetch, env });
+  // Thread calls wait out the Bridge's start delay (the boot rule).
+  vi.advanceTimersByTime(BRIDGE_START_DELAY_MS);
   return h.bridge.threads;
 }
 
@@ -402,6 +404,18 @@ describe('ThreadsRelayClient gates', () => {
     expect(v2.requests).toHaveLength(0);
     // the Bridge itself is unaffected
     expect(h.bridge.runtime.availability().state).toBe('ok');
+  });
+
+  it('inside the Bridge\'s start delay thread calls are refused without network', async () => {
+    const client = setup();
+    h.bridge.stop();
+    h.bridge.start();
+    expect(client.availability()).toMatchObject({ state: 'unavailable' });
+    const e = await failure(client.getSnapshot());
+    expect(e).toMatchObject({ kind: 'paused', code: THREADS_NOT_STARTED_CODE });
+    expect(v2.requests).toHaveLength(0);
+    vi.advanceTimersByTime(BRIDGE_START_DELAY_MS);
+    expect(client.availability().state).toBe('ok');
   });
 
   it('a stopped Bridge refuses thread calls without network', async () => {

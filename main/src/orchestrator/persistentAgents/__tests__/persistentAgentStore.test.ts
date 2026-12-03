@@ -489,26 +489,6 @@ describe('settleOutbound', () => {
     expect(msg(c.id).connection_id).toBe(o);
   });
 
-  it('late on_bridge settle after swap does not pull the row back to the revoked old connection', async () => {
-    const { agentId, connectionId: o } = await seedAgent();
-    await store.enqueueOutbound(agentId, { kind: 'text', body: 'x', links: [] });
-    const c = await store.claimOutbound(agentId, clock.now());
-    if (!c) throw new Error('no claim');
-    const n = await seedSwap(agentId);
-    await toActivating(n);
-    await store.demoteInFlightToAmbiguous(o);
-    expect(await store.activateSwap(n)).toBe(true);
-    expect(msg(c.id).connection_id).toBe(n);
-    expect(msg(c.id).send_state).toBe('queued');
-    const res = await store.settleOutbound(c.id, { connectionId: o, generation: c.claim_generation }, {
-      ok: true, receipt: { state: 'on_bridge', acceptedAt: clock.now().toISOString() },
-    });
-    expect(res).toBe('late_receipt');
-    expect(msg(c.id).send_state).toBe('queued');
-    expect(msg(c.id).connection_id).toBe(n);
-    expect(count(`SELECT COUNT(*) AS n FROM persistent_agent_events WHERE type = 'late_receipt'`)).toBe(1);
-  });
-
   it('late success on a re-claimed row records late_receipt', async () => {
     const { agentId, connectionId } = await seedAgent();
     await store.enqueueOutbound(agentId, { kind: 'text', body: 'x', links: [] });
@@ -530,69 +510,25 @@ describe('settleOutbound', () => {
 });
 
 describe('swap', () => {
-  async function swapFixture(oConn: NewConnectionRow): Promise<{ agentId: string; o: string; n: string; ids: Record<string, string> }> {
-    const { agentId, connectionId: o } = await seedAgent(oConn);
-    const mk = async (body: string): Promise<string> => (await store.enqueueOutbound(agentId, { kind: 'text', body, links: [] })).messageId;
-    const ids = { queued: await mk('q'), ambiguous: await mk('a'), sent: await mk('s'), failed: await mk('f'), unpicked: await mk('u'), picked: await mk('p') };
-    setMsg(ids.ambiguous, { send_state: 'ambiguous' });
-    setMsg(ids.sent, { send_state: 'sent', sent_at: clock.now().toISOString() });
-    setMsg(ids.failed, { send_state: 'failed' });
-    setMsg(ids.unpicked, { send_state: 'on_bridge', sent_at: clock.now().toISOString() });
-    setMsg(ids.picked, { send_state: 'on_bridge', sent_at: clock.now().toISOString(), picked_up_at: clock.now().toISOString() });
-    const n = await seedSwap(agentId);
-    await toActivating(n);
-    return { agentId, o, n, ids };
-  }
-
-  it('activateSwap moves only queued (native o), terminalizes ambiguous, and writes the note once', async () => {
-    const { o, n, ids } = await swapFixture(nativeConn());
-    expect(await store.activateSwap(n)).toBe(true);
-    expect(conn(o).is_current).toBe(0);
-    expect(conn(o).state).toBe('revoked');
-    expect(conn(n).is_current).toBe(1);
-    expect(conn(n).swap_state).toBeNull();
-    expect(msg(ids.queued).connection_id).toBe(n);
-    for (const k of ['sent', 'failed', 'unpicked', 'picked'] as const) expect(msg(ids[k]).connection_id).toBe(o);
-    expect(count(`SELECT COUNT(*) AS n FROM persistent_agent_messages WHERE remote_event_id = ?`, `swap:${n}`)).toBe(1);
-    // re-run on a finished swap is a no-op
-    expect(await store.activateSwap(n)).toBe(false);
-    expect(count(`SELECT COUNT(*) AS n FROM persistent_agent_messages WHERE direction = 'local'`)).toBe(1);
-  });
-
-  it('native swap terminalizes leftover ambiguous rows', async () => {
-    const { o, n, ids } = await swapFixture(nativeConn());
-    await store.activateSwap(n);
-    expect(msg(ids.ambiguous).send_state).toBe('failed');
-    expect(msg(ids.ambiguous).last_error).toBe('Delivery could not be confirmed');
-    expect(msg(ids.ambiguous).connection_id).toBe(o);
-  });
-
-  it('bridge swap moves ambiguous rows to n', async () => {
-    const { n, ids } = await swapFixture(BRIDGE_CONN);
-    await store.activateSwap(n);
-    expect(msg(ids.ambiguous).connection_id).toBe(n);
-    expect(msg(ids.ambiguous).send_state).toBe('queued');
-  });
-
-  it('activateSwap moves on_bridge-unpicked rows for bridge', async () => {
-    const { o, n, ids } = await swapFixture(BRIDGE_CONN);
-    await store.activateSwap(n);
-    expect(msg(ids.unpicked).connection_id).toBe(n);
-    expect(msg(ids.unpicked).send_state).toBe('queued');
-    expect(msg(ids.unpicked).sent_at).toBeNull();
-    expect(msg(ids.picked).connection_id).toBe(o);
-    expect(msg(ids.picked).send_state).toBe('on_bridge');
-  });
-
-  it('no due rows remain on o after activation', async () => {
+  it('activateSwap promotes n and retires o in one transaction, moves no message, and writes the note once into the home thread', async () => {
     for (const oConn of [BRIDGE_CONN, nativeConn()]) {
-      const { o, n } = await swapFixture(oConn);
-      await store.activateSwap(n);
-      expect(count(`SELECT COUNT(*) AS n FROM persistent_agent_messages WHERE connection_id = ? AND send_state IN ('queued','ambiguous')`, o)).toBe(0);
-      const due = raw.prepare(
-        `SELECT COUNT(*) AS n FROM persistent_agent_messages WHERE connection_id = ? AND direction = 'out' AND send_state IN ('queued','ambiguous')`,
-      ).get(o) as { n: number };
-      expect(due.n).toBe(0);
+      const { agentId, connectionId: o } = await seedAgent(oConn);
+      const { messageId } = await store.enqueueOutbound(agentId, { kind: 'text', body: 'q', links: [] });
+      const n = await seedSwap(agentId);
+      await toActivating(n);
+      expect(await store.activateSwap(n)).toBe(true);
+      expect(conn(o)).toMatchObject({ is_current: 0, state: 'revoked' });
+      expect(conn(n)).toMatchObject({ is_current: 1, swap_state: null });
+      expect(msg(messageId).connection_id).toBe(o);
+      const notes = () => raw.prepare(
+        `SELECT body, legacy_direction FROM persistent_agent_thread_messages WHERE thread_id = ? AND legacy_remote_event_id = ?`,
+      ).all(agentId, `swap:${n}`) as Array<{ body: string; legacy_direction: string }>;
+      expect(notes()).toHaveLength(1);
+      expect(notes()[0]).toMatchObject({ legacy_direction: 'local' });
+      expect(notes()[0].body).toMatch(/^Switched to /);
+      // re-run on a finished swap is a no-op
+      expect(await store.activateSwap(n)).toBe(false);
+      expect(notes()).toHaveLength(1);
     }
   });
 

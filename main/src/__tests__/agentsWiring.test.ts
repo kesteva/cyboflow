@@ -3,10 +3,11 @@
  * wireBridgeConnector and a cloud account handle.
  *
  * - the Bridge is registered when a cloud handle exists, and nothing is registered without one;
- * - start() with zero connections makes no relay request (no network on boot);
+ * - start() makes no request inside the Bridge's start delay (no network on boot), then only reads the
+ *   account's threads (nothing protocol-1 with zero connections);
  * - stop() leaves no timer behind (quit drain);
- * - the Settings toggle off → on restarts the Bridge without a restart of the app: a pull reaches the
- *   relay again and the vendor's message lands in the store.
+ * - the Settings toggle off → on restarts the Bridge without a restart of the app: nothing is asked while off,
+ *   and requests resume after the start delay.
  *
  * Each composition owns its own ConnectorRegistry, so two compositions in one file need no global reset.
  */
@@ -20,11 +21,11 @@ import {
   type PersistentAgentsCompositionDeps,
 } from '../persistentAgentsComposition';
 import { _resetPersistentAgentsFacadeForTesting } from '../orchestrator/persistentAgentsBridge';
-import type { ConnectorWiringContext } from '../services/persistentAgents/connectorContract';
 import { wireBridgeConnector } from '../services/persistentAgents/connectors/bridge';
 import { FakeCloud } from '../services/persistentAgents/connectors/bridge/__tests__/fakeCloud';
-import { FakeRelay } from '../services/persistentAgents/connectors/bridge/__tests__/fakeRelay';
-import { makeLogger, makeTestDb } from '../services/persistentAgents/__tests__/fakeConnector';
+import { BRIDGE_START_DELAY_MS } from '../services/persistentAgents/connectors/bridge/constants';
+import { makeLogger } from '../services/persistentAgents/__tests__/fakeConnector';
+import { makeThreadsTestDb } from '../services/persistentAgents/__tests__/threadsFixtures';
 import type { FetchLike } from '../services/cloud/fetchLike';
 
 class FakeConfig extends EventEmitter {
@@ -47,14 +48,12 @@ class ForbiddenWebSocket {
   }
 }
 
-let raw: Database.Database;
 let raws: Database.Database[];
 let comps: PersistentAgentsComposition[];
 let config: FakeConfig;
 
 function compose(over: Partial<PersistentAgentsCompositionDeps>): PersistentAgentsComposition {
-  const t = makeTestDb();
-  raw = t.raw;
+  const t = makeThreadsTestDb();
   raws.push(t.raw);
   const c = composePersistentAgents({
     db: t.db,
@@ -68,14 +67,6 @@ function compose(over: Partial<PersistentAgentsCompositionDeps>): PersistentAgen
   });
   comps.push(c);
   return c;
-}
-
-async function until(cond: () => boolean, maxMs = 60_000): Promise<void> {
-  for (let t = 0; t <= maxMs; t += 250) {
-    if (cond()) return;
-    await vi.advanceTimersByTimeAsync(250);
-  }
-  if (!cond()) throw new Error('condition not reached in fake time');
 }
 
 beforeEach(() => {
@@ -95,8 +86,8 @@ afterEach(() => {
 });
 
 describe('agents wiring (composePersistentAgents + wireBridgeConnector)', () => {
-  it('registers the Bridge, makes no request on boot with zero connections, and stop() leaves no timers', async () => {
-    const fetch = vi.fn<FetchLike>(() => Promise.reject(new Error('no request expected')));
+  it('registers the Bridge, makes no request inside the start delay, then only reads the account threads; stop() leaves no timers', async () => {
+    const fetch = vi.fn<FetchLike>(() => Promise.reject(new Error('offline')));
     const cloud = new FakeCloud({ fetch });
     const c = compose({ cloud, wireConnectors: wireBridgeConnector });
     expect(c.service.listConnectors().map((v) => v.definition.id)).toContain('bridge');
@@ -104,9 +95,14 @@ describe('agents wiring (composePersistentAgents + wireBridgeConnector)', () => 
 
     c.start();
     expect(c.service.status()).toMatchObject({ running: true });
-    await vi.advanceTimersByTimeAsync(60_000);
+    await vi.advanceTimersByTimeAsync(BRIDGE_START_DELAY_MS - 1_000);
     expect(fetch).not.toHaveBeenCalled();
     expect(cloud.tokenCalls).toBe(tokenCallsBefore);
+    await vi.advanceTimersByTimeAsync(60_000);
+    // With zero connections nothing protocol-1 is asked; the feed bootstraps the account's threads.
+    const urls = fetch.mock.calls.map((call) => String(call[0]));
+    expect(urls.length).toBeGreaterThan(0);
+    expect(urls.every((u) => u.includes('/bridge/v2/'))).toBe(true);
 
     c.stop();
     expect(vi.getTimerCount()).toBe(0);
@@ -125,48 +121,24 @@ describe('agents wiring (composePersistentAgents + wireBridgeConnector)', () => 
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it('config toggle off → on → a Bridge pull reaches the relay again', async () => {
-    const relay = new FakeRelay();
-    const cloud = new FakeCloud({ fetch: relay.fetch });
-    let ctx: ConnectorWiringContext | null = null;
-    const c = compose({
-      cloud,
-      wireConnectors: (wctx) => {
-        ctx = wctx;
-        return wireBridgeConnector(wctx, { createWebSocket: null, env: {}, random: () => 1 });
-      },
-    });
+  it('config toggle off → on: no request while off, requests resume after the start delay', async () => {
+    const fetch = vi.fn<FetchLike>(() => Promise.reject(new Error('offline')));
+    const cloud = new FakeCloud({ fetch });
+    const c = compose({ cloud, wireConnectors: (wctx) => wireBridgeConnector(wctx, { createWebSocket: null, env: {}, random: () => 1 }) });
     c.start();
-    const kick = (id: string): void => {
-      if (ctx === null) throw new Error('no wiring context');
-      ctx.kick(id);
-    };
-    const { agentId, connectionId } = await c.service.connect({
-      agent: { displayName: 'Scout', vendor: 'openai-dots' },
-      connection: { kind: 'bridge', connectorId: 'bridge', transport: 'relay-mcp' },
-    });
-    const relayId = (raw.prepare('SELECT remote_id FROM persistent_agent_connections WHERE id = ?').get(connectionId) as { remote_id: string }).remote_id;
-    const bodies = (): string[] => c.service.getThread({ agentId, limit: 50 }).messages
-      .filter((m) => m.direction === 'in').map((m) => m.body);
-
-    relay.vendorSend(relayId, { body: 'before off' });
-    kick(connectionId);
-    await until(() => bodies().includes('before off'));
+    await vi.advanceTimersByTimeAsync(BRIDGE_START_DELAY_MS + 10_000);
+    expect(fetch.mock.calls.length).toBeGreaterThan(0);
 
     config.toggle(false);
     expect(c.service.status().running).toBe(false);
-    const pullsWhileOff = relay.count(/\/inbound(\?|$)/);
-    expect(pullsWhileOff).toBeGreaterThan(0);
-    relay.vendorSend(relayId, { body: 'after on' });
+    const whileOff = fetch.mock.calls.length;
     await vi.advanceTimersByTimeAsync(120_000);
-    expect(relay.count(/\/inbound(\?|$)/)).toBe(pullsWhileOff);
-    expect(bodies()).not.toContain('after on');
+    expect(fetch.mock.calls.length).toBe(whileOff);
 
     config.toggle(true);
     expect(c.service.status().running).toBe(true);
-    kick(connectionId);
-    await until(() => bodies().includes('after on'));
-    expect(relay.count(/\/inbound(\?|$)/)).toBeGreaterThan(pullsWhileOff);
-    expect(relay.inboundRows(relayId)).toEqual([]);
+    await vi.advanceTimersByTimeAsync(BRIDGE_START_DELAY_MS + 10_000);
+    expect(fetch.mock.calls.length).toBeGreaterThan(whileOff);
+    c.stop();
   });
 });

@@ -4,7 +4,7 @@
  * Part of the persistent-agents store (storeCore.ts has the write discipline): each function takes the
  * StoreCore; a write runs as one queued transaction and emits after it commits.
  */
-import { REVOKE_SURFACE_AFTER } from '../../../../../shared/types/persistentAgents';
+import { REVOKE_SURFACE_AFTER, THREAD_BAND_LEGACY } from '../../../../../shared/types/persistentAgents';
 import { ConnectionNotFoundError } from '../errors';
 import type { AgentRow, ConnectionRow, CredentialRow, EventRow, MessageRow, PumpTargetRow, UsageRow } from '../rows';
 import { GLOBAL_QUEUE, type StoreCore } from './storeCore';
@@ -27,6 +27,22 @@ export interface AgentListData {
 export interface CredentialReferenceRow { credential_id: string; connection_id: string; agent_id: string; display_name: string }
 
 const UNREAD_PREDICATE = `direction = 'in' AND read_at IS NULL AND author = 'agent' AND kind IN ('text', 'delivery_report')`;
+
+/** A pre-cut-over row of a home thread that is unread here (unread on those rows stays local). */
+const LEGACY_UNREAD_PREDICATE = `band = ${THREAD_BAND_LEGACY} AND legacy_direction = 'in' AND read_at IS NULL
+  AND legacy_author = 'agent' AND legacy_kind IN ('text', 'delivery_report')`;
+
+/**
+ * An agent's unread count: its home thread's account-level unread (sequenced records, as the relay reports
+ * it) plus its pre-cut-over rows nobody read on this machine.
+ */
+export function homeThreadUnread(core: StoreCore, agentId: string): number {
+  const t = core.stmt('SELECT unread_count FROM persistent_agent_threads WHERE id = ?').get(agentId) as { unread_count: number } | undefined;
+  const legacy = (core.stmt(
+    `SELECT COUNT(*) AS n FROM persistent_agent_thread_messages WHERE thread_id = ? AND ${LEGACY_UNREAD_PREDICATE}`,
+  ).get(agentId) as { n: number }).n;
+  return (t?.unread_count ?? 0) + legacy;
+}
 
 /** The claim's predicates (claimOutbound, hasClaimable, peekClaimableConnection). Plain `?` params: agent, now, now. */
 export const CLAIM_INNER_SELECT = `
@@ -87,6 +103,7 @@ export function listConnectionsForConnector(core: StoreCore, connectorId: string
   return core.stmt('SELECT * FROM persistent_agent_connections WHERE connector_id = ?').all(connectorId) as ConnectionRow[];
 }
 
+/** The pre-thread table's unread count (retired with that table; kept for its own tests). */
 export function unreadCount(core: StoreCore, agentId: string): number {
   return (core.stmt(`SELECT COUNT(*) AS n FROM persistent_agent_messages WHERE agent_id = ? AND ${UNREAD_PREDICATE}`)
     .get(agentId) as { n: number }).n;
@@ -122,14 +139,26 @@ export function listAgentsWithConnections(core: StoreCore, includeArchived: bool
       entry.lastSwitchError = c.swap_error;
     }
   }
+  // From each agent's home thread (thread id = agent id).
   const unread = new Map<string, number>();
   for (const r of core.stmt(
-    `SELECT agent_id, COUNT(*) AS n FROM persistent_agent_messages WHERE ${UNREAD_PREDICATE} GROUP BY agent_id`,
-  ).all() as Array<{ agent_id: string; n: number }>) unread.set(r.agent_id, r.n);
-  const lastMessageAt = new Map<string, string>();
+    `SELECT home_agent_id AS agent_id, unread_count AS n FROM persistent_agent_threads WHERE is_home = 1 AND home_agent_id IS NOT NULL`,
+  ).all() as Array<{ agent_id: string; n: number }>) if (r.n > 0) unread.set(r.agent_id, r.n);
   for (const r of core.stmt(
-    'SELECT agent_id, MAX(created_at) AS at FROM persistent_agent_messages GROUP BY agent_id',
-  ).all() as Array<{ agent_id: string; at: string }>) lastMessageAt.set(r.agent_id, r.at);
+    `SELECT thread_id AS agent_id, COUNT(*) AS n FROM persistent_agent_thread_messages WHERE ${LEGACY_UNREAD_PREDICATE} GROUP BY thread_id`,
+  ).all() as Array<{ agent_id: string; n: number }>) unread.set(r.agent_id, (unread.get(r.agent_id) ?? 0) + r.n);
+  const lastMessageAt = new Map<string, string>();
+  const later = (agentId: string, at: string | null): void => {
+    if (at === null) return;
+    const cur = lastMessageAt.get(agentId);
+    if (cur === undefined || at > cur) lastMessageAt.set(agentId, at);
+  };
+  for (const r of core.stmt(
+    `SELECT thread_id AS agent_id, MAX(COALESCE(at, created_at)) AS at FROM persistent_agent_thread_messages GROUP BY thread_id`,
+  ).all() as Array<{ agent_id: string; at: string | null }>) later(r.agent_id, r.at);
+  for (const r of core.stmt(
+    `SELECT home_agent_id AS agent_id, head_at AS at FROM persistent_agent_threads WHERE is_home = 1 AND home_agent_id IS NOT NULL`,
+  ).all() as Array<{ agent_id: string; at: string | null }>) later(r.agent_id, r.at);
   const credentials = new Map<string, CredentialRow>();
   for (const c of listCredentialRows(core)) credentials.set(c.id, c);
   return { agents, connections, unread, lastMessageAt, credentials };
@@ -249,12 +278,17 @@ export function hasQueuedProbe(core: StoreCore, connectionId: string): boolean {
   ).get(connectionId) !== undefined;
 }
 
+/**
+ * Protocol-1 revokes that are due. The current connection of an agent the account directory knows is left out:
+ * its revoke goes through the directory's disconnect (lifecycleWrites.listRelayRevokesDue).
+ */
 export function listRevokeDue(core: StoreCore, nowIso: string): ConnectionRow[] {
   return core.stmt(
-    `SELECT * FROM persistent_agent_connections c
-      WHERE remote_revoke_state = 'pending' AND (remote_revoke_next_at IS NULL OR remote_revoke_next_at <= ?)
+    `SELECT c.* FROM persistent_agent_connections c JOIN persistent_agents ag ON ag.id = c.agent_id
+      WHERE c.remote_revoke_state = 'pending' AND (c.remote_revoke_next_at IS NULL OR c.remote_revoke_next_at <= ?)
         AND COALESCE(CASE WHEN json_valid(c.remote_json) THEN json_extract(c.remote_json, '$.directoryMirror') END, 0) != 1
-      ORDER BY remote_revoke_next_at ASC`,
+        AND NOT (c.is_current = 1 AND ag.relay_generation IS NOT NULL AND ag.directory_state != 'local')
+      ORDER BY c.remote_revoke_next_at ASC`,
   ).all(nowIso) as ConnectionRow[];
 }
 

@@ -1,7 +1,9 @@
-import { describe, it, expect, afterEach } from 'vitest';
-import { PersistentAgentsService } from '../persistentAgentsService';
+import { describe, it, expect, afterEach, vi } from 'vitest';
+import { PersistentAgentsService, type PersistentAgentsThreadsDeps } from '../persistentAgentsService';
 import { InvalidAgentInputError, PersistentAgentsDisabledError } from '../errors';
 import type { PersistentAgentsFacade } from '../../../orchestrator/persistentAgentsBridge';
+import type { ThreadsTransport, ThreadsTransportIdentity } from '../threadsContract';
+import { THREAD_MESSAGE_MAX_BYTES } from '../../../../../shared/types/relayProtocol';
 import { createFakeConnector, makeHarness, type Harness } from './fakeConnector';
 
 let h: Harness;
@@ -9,10 +11,34 @@ afterEach(() => { h?.raw.close(); });
 
 interface Flags { available: boolean; configEnabled: boolean; enabled: boolean; killed: boolean; bridgeKilled: boolean; threadsKilled: boolean }
 
-function makeService(flags: Flags): PersistentAgentsService {
+const IDENTITY: ThreadsTransportIdentity = { origin: 'https://cloud.test', accountId: 'acct_1', deviceId: 'dev_1' };
+
+function stubThreads(identity: ThreadsTransportIdentity | null = IDENTITY): PersistentAgentsThreadsDeps & {
+  transport: ThreadsTransport & { markRead: ReturnType<typeof vi.fn> };
+} {
+  const transport = {
+    identity: () => identity,
+    availability: () => ({ state: 'ok', message: null, retryAt: null }),
+    markRead: vi.fn(async () => ({ readThrough: { epoch: 1, seq: 1 }, unread: 0 })),
+  } as unknown as ThreadsTransport & { markRead: ReturnType<typeof vi.fn> };
+  return {
+    transport,
+    feed: { kick: vi.fn(), noteActivity: vi.fn() },
+    outbox: { kick: vi.fn() },
+    pager: { view: vi.fn(() => ({ hasMore: false, earlierNotKept: false, ranges: [] })) },
+    directory: { registerPending: vi.fn(async () => ({ outcome: 'done' as const, registered: [], conflicts: [], refused: [] })) },
+    lifecycle: {
+      disconnect: vi.fn(async () => ({ connectionId: 'c', remoteRevoke: 'done' as const, offerForgetCredentialId: null, supersededBy: null })),
+      repair: vi.fn(),
+      probe: vi.fn(async () => ({ probeId: 'pb', queuedAt: 1 })),
+    },
+  };
+}
+
+function makeService(flags: Flags, threads: PersistentAgentsThreadsDeps | null = null): PersistentAgentsService {
   return new PersistentAgentsService({
     store: h.store, registry: h.registry, connections: h.connections, credentials: h.credentials,
-    pump: h.pump, outbox: h.outbox, now: h.clock.now, logger: h.logger,
+    threads, now: h.clock.now, logger: h.logger,
     isAvailable: () => flags.available,
     isConfigEnabled: () => flags.configEnabled,
     isEnabled: () => flags.enabled,
@@ -22,45 +48,42 @@ function makeService(flags: Flags): PersistentAgentsService {
   });
 }
 const ON: Flags = { available: true, configEnabled: true, enabled: true, killed: false, bridgeKilled: false, threadsKilled: false };
+const BRIDGE = { kind: 'bridge', connectorId: 'bridge', transport: 'relay-mcp' } as const;
 
 describe('PersistentAgentsService', () => {
   it('status() derives every field from its own input', () => {
-    h = makeHarness();
+    h = makeHarness({ cutover: true });
     expect(makeService(ON).status()).toEqual({
       devBuild: true, configEnabled: true, enabled: true, killed: false, running: true, bridgeDisabled: false,
       threadsDisabled: false,
     });
     expect(makeService({ ...ON, available: false }).status().devBuild).toBe(false);
     expect(makeService({ ...ON, configEnabled: false }).status().configEnabled).toBe(false);
-    const disabled = makeService({ ...ON, enabled: false }).status();
-    expect(disabled).toMatchObject({ enabled: false, running: false });
-    const killed = makeService({ ...ON, killed: true }).status();
-    expect(killed).toMatchObject({ enabled: true, killed: true, running: false });
+    expect(makeService({ ...ON, enabled: false }).status()).toMatchObject({ enabled: false, running: false });
+    expect(makeService({ ...ON, killed: true }).status()).toMatchObject({ enabled: true, killed: true, running: false });
     expect(makeService({ ...ON, bridgeKilled: true }).status()).toMatchObject({ bridgeDisabled: true, running: true });
     expect(makeService({ ...ON, threadsKilled: true }).status()).toMatchObject({ threadsDisabled: true, running: true });
   });
 
   it('status().threadsDisabled reads the threads switch on every call', () => {
-    h = makeHarness();
+    h = makeHarness({ cutover: true });
     const flags: Flags = { ...ON };
     const svc = makeService(flags);
     expect(svc.status().threadsDisabled).toBe(false);
     flags.threadsKilled = true;
     expect(svc.status().threadsDisabled).toBe(true);
-    flags.threadsKilled = false;
-    expect(svc.status().threadsDisabled).toBe(false);
   });
 
   it('every mutation refuses when not running; reads still answer', async () => {
-    h = makeHarness({ connectors: [createFakeConnector()] });
+    h = makeHarness({ connectors: [createFakeConnector()], cutover: true });
     const live = makeService(ON);
-    const { agentId, connectionId } = await live.connect({ agent: { displayName: 'Dot', vendor: 'openai-dots' }, connection: { kind: 'bridge', connectorId: 'bridge', transport: 'relay-mcp' } });
+    const { agentId, connectionId } = await live.connect({ agent: { displayName: 'Dot', vendor: 'openai-dots' }, connection: BRIDGE });
     const off = makeService({ ...ON, killed: true });
     const mutations: Array<[string, (f: PersistentAgentsFacade) => Promise<unknown>]> = [
       ['send', (f) => f.send({ agentId, text: 'x' })],
-      ['connect', (f) => f.connect({ agent: { displayName: 'X', vendor: 'other' }, connection: { kind: 'bridge', connectorId: 'bridge', transport: 'relay-mcp' } })],
+      ['connect', (f) => f.connect({ agent: { displayName: 'X', vendor: 'other' }, connection: BRIDGE })],
       ['verify', (f) => f.verify({ connectionId })],
-      ['switchConnection', (f) => f.switchConnection({ agentId, connection: { kind: 'bridge', connectorId: 'bridge', transport: 'relay-mcp' } })],
+      ['switchConnection', (f) => f.switchConnection({ agentId, connection: BRIDGE })],
       ['cancelSwitch', (f) => f.cancelSwitch({ agentId })],
       ['disconnect', (f) => f.disconnect({ agentId })],
       ['archiveAgent', (f) => f.archiveAgent({ agentId })],
@@ -75,36 +98,101 @@ describe('PersistentAgentsService', () => {
       await expect(call(off), name).rejects.toBeInstanceOf(PersistentAgentsDisabledError);
     }
     expect(off.listAgents({ includeArchived: false })).toHaveLength(1);
-    expect(off.getThread({ agentId, limit: 10 }).messages).toEqual([]);
+    expect(off.getThread({ agentId, limit: 10 })).toMatchObject({ threadId: agentId, messages: [] });
     expect(off.listCredentials()).toEqual([]);
-    expect(off.listConnectors().map((c) => c.definition.id)).toEqual(['bridge']);
   });
 
-  it('send over the connector byte limit → too_large on text', async () => {
-    const fake = createFakeConnector({ definition: { limits: { maxMessageBytes: 10, maxLinks: 2 } } });
-    h = makeHarness({ connectors: [fake] });
-    const svc = makeService(ON);
-    const { agentId } = await svc.connect({ agent: { displayName: 'Dot', vendor: 'openai-dots' }, connection: { kind: 'bridge', connectorId: 'bridge', transport: 'relay-mcp' } });
-    // 'é' is 2 UTF-8 bytes: 6 chars = 12 bytes > 10
-    await expect(svc.send({ agentId, text: 'éééééé' })).rejects.toMatchObject({ name: 'InvalidAgentInputError', reason: 'too_large', field: 'text' });
-    await expect(svc.send({ agentId, text: '' })).rejects.toBeInstanceOf(InvalidAgentInputError);
+  it('send is a pending post in the home thread under the signed-in account; limits are the thread limits', async () => {
+    h = makeHarness({ connectors: [createFakeConnector()], cutover: true });
+    const threads = stubThreads();
+    const svc = makeService(ON, threads);
+    const { agentId } = await svc.connect({ agent: { displayName: 'Dot', vendor: 'openai-dots' }, connection: BRIDGE });
+    expect(threads.directory.registerPending).toHaveBeenCalled();
+    await expect(svc.send({ agentId, text: 'x'.repeat(THREAD_MESSAGE_MAX_BYTES + 1) }))
+      .rejects.toMatchObject({ name: 'InvalidAgentInputError', reason: 'too_large', field: 'text' });
+    await expect(svc.send({ agentId, text: '   ' })).rejects.toBeInstanceOf(InvalidAgentInputError);
     await expect(svc.send({ agentId, text: 'ok', links: ['javascript:alert(1)'] })).rejects.toBeInstanceOf(InvalidAgentInputError);
-    await expect(svc.send({ agentId, text: 'ok', links: ['https://a.test', 'https://b.test', 'https://c.test'] })).rejects.toBeInstanceOf(InvalidAgentInputError);
-    const ok = await svc.send({ agentId, text: 'éééee' });
-    expect(ok.messageId).toBeTruthy();
+    const { messageId } = await svc.send({ agentId, text: 'hello', links: ['https://a.test'] });
+    const row = h.raw.prepare('SELECT * FROM persistent_agent_thread_messages WHERE id = ?').get(messageId) as Record<string, unknown>;
+    expect(row).toMatchObject({
+      thread_id: agentId, band: 2, post_state: 'pending', body: 'hello', account_id: 'acct_1', origin: 'https://cloud.test',
+    });
+    expect(threads.outbox.kick).toHaveBeenCalled();
+    expect(threads.feed.noteActivity).toHaveBeenCalled();
+    const page = svc.getThread({ agentId, limit: 10 });
+    expect(page.messages.map((m) => [m.id, m.postState, m.sendState])).toEqual([[messageId, 'pending', 'queued']]);
   });
 
-  it('listAgents orders by most recent message, else creation', async () => {
-    h = makeHarness({ connectors: [createFakeConnector()] });
-    const svc = makeService(ON);
-    const mk = (name: string) => svc.connect({ agent: { displayName: name, vendor: 'openai-dots' }, connection: { kind: 'bridge', connectorId: 'bridge', transport: 'relay-mcp' } });
+  it('send with nobody signed in and an unstamped agent asks to sign in; nothing is stored', async () => {
+    h = makeHarness({ connectors: [createFakeConnector()], cutover: true });
+    const svc = makeService(ON, stubThreads(null));
+    const { agentId } = await svc.connect({ agent: { displayName: 'Dot', vendor: 'openai-dots' }, connection: BRIDGE });
+    await expect(svc.send({ agentId, text: 'hi' })).rejects.toMatchObject({ name: 'ConnectorError', kind: 'paused', code: 'signed_out' });
+    expect(h.raw.prepare('SELECT COUNT(*) AS n FROM persistent_agent_thread_messages').get()).toEqual({ n: 0 });
+  });
+
+  it('getThread pages in display order and accepts a message id as the page boundary; reading marks the thread opened', async () => {
+    h = makeHarness({ connectors: [createFakeConnector()], cutover: true });
+    const threads = stubThreads();
+    const svc = makeService(ON, threads);
+    const { agentId } = await svc.connect({ agent: { displayName: 'Dot', vendor: 'openai-dots' }, connection: BRIDGE });
+    const ids: string[] = [];
+    for (const t of ['one', 'two', 'three']) ids.push((await svc.send({ agentId, text: t })).messageId);
+    const newest = svc.getThread({ agentId, limit: 2 });
+    expect(newest.messages.map((m) => m.body)).toEqual(['two', 'three']);
+    expect(newest.hasMore).toBe(true);
+    const older = svc.getThread({ agentId, limit: 2, before: newest.messages[0].id });
+    expect(older.messages.map((m) => m.body)).toEqual(['one']);
+    expect(svc.getThread({ agentId, limit: 2, before: 'not-a-message' }).messages).toEqual([]);
+    await vi.waitFor(() => expect(threads.feed.kick).toHaveBeenCalled());
+    expect(h.store.getThreadRow(agentId)?.opened_at).not.toBeNull();
+  });
+
+  it('markRead marks pre-cut-over rows read here and sends the account read marker for a sequenced head', async () => {
+    h = makeHarness({ connectors: [createFakeConnector()], cutover: true });
+    const threads = stubThreads();
+    const svc = makeService(ON, threads);
+    const { agentId } = await svc.connect({ agent: { displayName: 'Dot', vendor: 'openai-dots' }, connection: BRIDGE });
+    const NOW = '2026-10-07T12:00:00.000Z';
+    h.raw.prepare(
+      `INSERT INTO persistent_agent_thread_messages (id, thread_id, band, order_key, record_kind, sender_kind, body,
+         legacy_direction, legacy_author, legacy_kind, created_at, updated_at)
+       VALUES ('old-in', ?, 0, 1, 'message', 'agent', 'hi', 'in', 'agent', 'text', ?, ?)`,
+    ).run(agentId, NOW, NOW);
+    h.raw.prepare(`UPDATE persistent_agent_threads SET account_id = 'acct_1', origin = 'https://cloud.test', head_epoch = 1, head_seq = 1 WHERE id = ?`).run(agentId);
+    h.raw.prepare(`INSERT INTO persistent_agent_feed_state (origin, account_id, epoch, created_at, updated_at) VALUES ('https://cloud.test', 'acct_1', 1, ?, ?)`).run(NOW, NOW);
+    expect(svc.listAgents({ includeArchived: false })[0].unreadCount).toBe(1);
+    const res = await svc.markRead({ agentId });
+    expect(res.unread).toBe(0);
+    expect(svc.listAgents({ includeArchived: false })[0].unreadCount).toBe(0);
+    await vi.waitFor(() => expect(threads.transport.markRead).toHaveBeenCalledWith(agentId, { epoch: 1, seq: 1 }, expect.anything()));
+  });
+
+  it('a directory agent is disconnected through the directory, a local one through its connector', async () => {
+    h = makeHarness({ connectors: [createFakeConnector()], cutover: true });
+    const threads = stubThreads();
+    const svc = makeService(ON, threads);
+    const { agentId } = await svc.connect({ agent: { displayName: 'Dot', vendor: 'openai-dots' }, connection: BRIDGE });
+    h.raw.prepare(`UPDATE persistent_agents SET relay_generation = 1, directory_state = 'registered' WHERE id = ?`).run(agentId);
+    await svc.disconnect({ agentId });
+    expect(threads.lifecycle.disconnect).toHaveBeenCalledWith(agentId);
+    const other = await svc.connect({ agent: { displayName: 'Muse', vendor: 'other' }, connection: BRIDGE });
+    const out = await svc.disconnect({ agentId: other.agentId });
+    expect(threads.lifecycle.disconnect).toHaveBeenCalledTimes(1);
+    expect(out.connectionId).toBe(other.connectionId);
+  });
+
+  it('listAgents orders by the newest message of the home thread, else creation', async () => {
+    h = makeHarness({ connectors: [createFakeConnector()], cutover: true });
+    const svc = makeService(ON, stubThreads());
+    const mk = (name: string) => svc.connect({ agent: { displayName: name, vendor: 'openai-dots' }, connection: BRIDGE });
     const a = await mk('First');
     h.clock.advance(1_000);
     const b = await mk('Second');
     h.clock.advance(1_000);
     const c = await mk('Third');
     h.clock.advance(1_000);
-    await h.store.enqueueOutbound(a.agentId, { kind: 'text', body: 'bump', links: [] });
+    await svc.send({ agentId: a.agentId, text: 'bump' });
     expect(svc.listAgents({ includeArchived: false }).map((v) => v.id)).toEqual([a.agentId, c.agentId, b.agentId]);
   });
 });

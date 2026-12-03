@@ -1,13 +1,13 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { ConnectorError } from '../connectorErrors';
-import { REVOKE_BACKOFF_MS, REVOKE_MAX_ATTEMPTS } from '../connectionService';
+import { ConnectionService, REVOKE_BACKOFF_MS, REVOKE_MAX_ATTEMPTS } from '../connectionService';
 import {
   ConnectorUnavailableError,
   ControlNotSupportedError,
   CredentialUndecryptableError,
   NoSwapInProgressError,
 } from '../errors';
-import type { ConnectRequest, InboundBatch, ReconcileResult, SendReceipt } from '../connectorContract';
+import type { ConnectRequest, InboundBatch, SendReceipt } from '../connectorContract';
 import { buildConnectionView } from '../../../orchestrator/persistentAgents/views';
 import type { SwapState } from '../../../../../shared/types/persistentAgents';
 import { createFakeConnector, emptyBatch, makeHarness, type Harness } from './fakeConnector';
@@ -188,19 +188,33 @@ describe('swap', () => {
     expect(msg(messageId).connection_id).toBe(o);
   });
 
-  it('in-flight older than 60 s becomes ambiguous and is reconciled on the old connector', async () => {
+  it('a swap reconciles nothing on the old connection (posts belong to the home thread)', async () => {
     const fake = createFakeConnector({ kind: 'native' });
-    h = makeHarness({ connectors: [fake] });
+    h = makeHarness({ connectors: [fake], cutover: true });
     const { agentId, connectionId: o } = await connectNative();
-    const { messageId } = await h.store.enqueueOutbound(agentId, { kind: 'text', body: 'stuck', links: [] });
-    await h.store.claimOutbound(agentId, h.clock.now()); // never settles
-    fake.script.setDefaultReconcile('found');
     const n = await startSwitch(agentId, 'native', credOf(o));
     setConn(n, { state: 'verified' });
     await h.connections.onConnectionVerified(n);
-    const rec = fake.calls.find((c) => c.method === 'reconcile');
-    expect(rec?.handle?.connectionId).toBe(o);
-    expect(msg(messageId)).toMatchObject({ send_state: 'sent', connection_id: o });
+    expect(fake.calls.some((c) => c.method === 'reconcile')).toBe(false);
+    expect(conn(n)).toMatchObject({ is_current: 1, swap_state: null });
+    expect(conn(o)).toMatchObject({ is_current: 0, state: 'revoked' });
+  });
+
+  it('a directory-managed agent\'s swap is left to the directory: neither verification nor boot recovery advances it', async () => {
+    const fake = createFakeConnector();
+    h = makeHarness({ connectors: [fake], cutover: true });
+    const { agentId } = await connectBridge();
+    const n = await startSwitch(agentId);
+    setConn(n, { state: 'verified' });
+    const managed = new ConnectionService({
+      store: h.store, registry: h.registry, credentials: h.credentials, buildHandle: h.buildHandle, budget: h.budget,
+      pump: { kick: () => undefined, noteActive: () => undefined, drainNow: async () => ({ pages: 0, complete: true }) },
+      outbox: { kick: () => undefined }, now: h.clock.now, sleep: async () => undefined, logger: h.logger,
+      captureSeamError: () => undefined, directoryManaged: (id) => id === agentId,
+    });
+    await managed.onConnectionVerified(n);
+    await managed.recoverOnBoot();
+    expect(conn(n)).toMatchObject({ is_current: 0, swap_state: 'awaiting_verify' });
   });
 
   it('a remote revoke that keeps failing does not block activation and is retried', async () => {
@@ -320,23 +334,20 @@ describe('swap', () => {
 
   it('swap chain stops when a CAS fails', async () => {
     const fake = createFakeConnector();
-    h = makeHarness({ connectors: [fake] });
+    h = makeHarness({ connectors: [fake], cutover: true });
     const { agentId, connectionId: o } = await connectBridge();
-    const { messageId } = await h.store.enqueueOutbound(agentId, { kind: 'text', body: 'amb', links: [] });
-    h.raw.prepare(`UPDATE persistent_agent_messages SET send_state = 'ambiguous' WHERE id = ?`).run(messageId);
     const n = await startSwitch(agentId);
     let release: () => void = () => undefined;
-    fake.script.pushReconcile(() => new Promise<ReconcileResult[]>((r) => { release = () => r([{ messageId, outcome: 'unknown' }]); }));
+    fake.script.pushDisconnect(() => new Promise<void>((r) => { release = r; }));
     setConn(n, { state: 'verified' });
     const chain = h.connections.onConnectionVerified(n);
-    await vi.waitFor(() => expect(fake.calls.some((c) => c.method === 'reconcile')).toBe(true));
+    await vi.waitFor(() => expect(fake.calls.some((c) => c.method === 'disconnect' && c.handle?.connectionId === o)).toBe(true));
     // the swap is failed underneath the chain (e.g. a disconnect)
-    expect(await h.store.failSwap(n, 'Disconnected', { revokeNew: true, fromStates: ['reconciling'] })).toBe(true);
+    expect(await h.store.failSwap(n, 'Disconnected', { revokeNew: true, fromStates: ['revoking_remote'] })).toBe(true);
     release();
     await chain;
     expect(conn(n)).toMatchObject({ is_current: 0, swap_state: null });
-    expect(conn(o)).toMatchObject({ is_current: 1, remote_revoke_state: null });
-    expect(fake.calls.some((c) => c.method === 'disconnect' && c.handle?.connectionId === o)).toBe(false);
+    expect(conn(o)).toMatchObject({ is_current: 1 });
   });
 });
 

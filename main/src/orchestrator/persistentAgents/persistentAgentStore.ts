@@ -34,6 +34,7 @@ import type {
 } from '../../../../shared/types/persistentAgents';
 import type {
   DirectoryAgentView,
+  MarkReadResponse,
   ThreadHistoryPage,
   ThreadsDeleteAccepted,
   ThreadsDeleteKind,
@@ -516,6 +517,29 @@ export class PersistentAgentStore {
   /** The user opened the thread here: its records are synced from now on. */
   markThreadOpened(threadId: string): Promise<boolean> {
     return threadWrites.markThreadOpened(this.core, threadId);
+  }
+
+  /** The order key a thread message sorts by (null for an unknown id): a page boundary named by a message id. */
+  getThreadMessageOrderKey(messageId: string): string | null {
+    return threadReads.getThreadMessageOrderKey(this.core, messageId);
+  }
+
+  /**
+   * Mark a thread read up to a message (null = all) on this machine; returns the unread count after it and the
+   * newest sequenced position covered (for the account-level read marker).
+   */
+  markThreadReadLocally(threadId: string, upToMessageId: string | null): Promise<threadWrites.LocalReadResult> {
+    return threadWrites.markThreadReadLocally(this.core, threadId, upToMessageId);
+  }
+
+  /** POST /threads/:id/read answered under account epoch `epoch` (nothing written when it moved). */
+  applyThreadReadResponse(identity: ThreadsIdentity, threadId: string, epoch: number, res: MarkReadResponse): Promise<boolean> {
+    return threadWrites.applyThreadReadResponse(this.core, identity, threadId, epoch, res);
+  }
+
+  /** An agent's unread count from its home thread (account unread plus local pre-cut-over unread). */
+  homeThreadUnread(agentId: string): number {
+    return reads.homeThreadUnread(this.core, agentId);
   }
 
   /** The history pager's next page and the "earlier messages were not kept" marker. */

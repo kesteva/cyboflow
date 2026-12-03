@@ -40,7 +40,7 @@ import { OutboxWorker } from '../outbox';
 import { InboundPump } from '../inboundPump';
 import { ConnectionService } from '../connectionService';
 import { CredentialService } from '../credentialService';
-import { THREADS_MIGRATIONS, readThreadsMigration } from './threadsFixtures';
+import { PRE_CUTOVER_MIGRATIONS, makeThreadsTestDb, readThreadsMigration } from './threadsFixtures';
 
 export const T0 = new Date('2026-10-07T12:00:00.000Z');
 export const ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
@@ -48,7 +48,7 @@ export const ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 export function makeTestDb(): { raw: Database.Database; db: DatabaseLike } {
   const raw = new Database(':memory:');
   raw.pragma('foreign_keys = ON');
-  for (const name of THREADS_MIGRATIONS) raw.exec(readThreadsMigration(name));
+  for (const name of PRE_CUTOVER_MIGRATIONS) raw.exec(readThreadsMigration(name));
   return { raw, db: dbAdapter(raw) };
 }
 
@@ -280,8 +280,10 @@ export function makeHarness(opts: {
   encrypt?: (p: string) => Buffer;
   decrypt?: (c: Buffer) => string;
   clock?: ReturnType<typeof makeClock>;
+  /** A database with the cut-over applied (no pre-thread message table): for what runs after the cut-over. */
+  cutover?: boolean;
 } = {}): Harness {
-  const { raw, db } = makeTestDb();
+  const { raw, db } = opts.cutover ? makeThreadsTestDb() : makeTestDb();
   const clock = opts.clock ?? makeClock();
   const logger = makeLogger();
   let n = 0;
@@ -344,6 +346,8 @@ export function allTimestampValues(raw: Database.Database): Array<{ table: strin
     'persistent_agent_thread_messages', 'persistent_agent_deliveries', 'persistent_agent_feed_state',
     'persistent_agent_thread_ranges', 'persistent_agent_delete_ledger'];
   for (const table of tables) {
+    // The pre-thread message table is gone after the cut-over (migration 157).
+    if (raw.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?`).get(table) === undefined) continue;
     const cols = (raw.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>)
       .map((c) => c.name)
       .filter((c) => c.endsWith('_at') || c === 'rate_limited_until');
