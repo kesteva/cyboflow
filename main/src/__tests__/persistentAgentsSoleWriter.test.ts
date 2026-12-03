@@ -31,6 +31,14 @@ const TABLES = [
   'persistent_agent_messages',
   'persistent_agent_events',
   'persistent_agent_usage',
+  // migration 154: agent threads
+  'persistent_agent_threads',
+  'persistent_agent_thread_members',
+  'persistent_agent_thread_messages',
+  'persistent_agent_deliveries',
+  'persistent_agent_feed_state',
+  'persistent_agent_thread_ranges',
+  'persistent_agent_delete_ledger',
 ] as const;
 
 /** Migration files that create or change persistent-agents tables. */

@@ -52,6 +52,8 @@ const FILES = [
   'main/src/database/migrations/150_cloud_account.sql',
   'main/src/database/migrations/151_persistent_agents.sql',
   'main/src/database/migrations/152_hosts.sql',
+  'main/src/database/migrations/154_persistent_agent_threads.sql',
+  'main/src/database/__tests__/migration154.test.ts',
   'main/src/__tests__/agentsWiring.test.ts',
   'main/src/__tests__/bridgeConnector.store.test.ts',
   'main/src/__tests__/cloudAccountComposition.test.ts',
