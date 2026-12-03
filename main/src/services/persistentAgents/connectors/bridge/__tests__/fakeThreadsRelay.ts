@@ -422,6 +422,11 @@ function fail<C extends ThreadsErrorCode>(code: C, details?: Partial<ThreadsErro
   });
 }
 
+/** A title the relay takes: a string of at most THREAD_TITLE_MAX_CHARS characters, no control characters. */
+function isTitle(v: unknown): v is string {
+  return typeof v === 'string' && v.length <= THREAD_TITLE_MAX_CHARS && !/[\u0000-\u001f\u007f]/.test(v);
+}
+
 function invalid(field: string): never {
   return fail(CODE.invalid_request, { field });
 }
@@ -1045,7 +1050,7 @@ export class FakeThreadsRelay {
       return this.summaryOf(existing);
     }
     this.expect(body);
-    if (typeof body.title !== 'string' || body.title.length > THREAD_TITLE_MAX_CHARS) invalid('title');
+    if (!isTitle(body.title)) invalid('title');
     const members = body.memberAgentIds;
     if (!Array.isArray(members) || members.length === 0 || new Set(members).size !== members.length) {
       invalid('memberAgentIds');
@@ -1077,7 +1082,7 @@ export class FakeThreadsRelay {
     this.expect(body);
     if (body.title !== undefined) {
       if (t.isHome) fail(CODE.home_thread, { threadId });
-      if (typeof body.title !== 'string' || body.title.length > THREAD_TITLE_MAX_CHARS) invalid('title');
+      if (!isTitle(body.title)) invalid('title');
     }
     if (body.archived !== undefined && typeof body.archived !== 'boolean') invalid('archived');
     const turnLimit = this.turnLimitOf(body.turnLimit);

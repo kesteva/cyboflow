@@ -79,6 +79,16 @@ import type { ThreadDeletes } from './threadDeletes';
 import { THREADS_ACTION_COPY, acceptedEarlier, threadsActionError } from './threadsErrors';
 import { pinnedTo, storeIdentity, threadsWorkGate } from './threadsWork';
 
+/** Control characters (C0 and DEL): cyboflow cloud refuses a title that holds one. */
+const TITLE_CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/;
+
+/** Why cyboflow cloud would refuse this thread title (null when it takes it): its length or a control character. */
+export function threadTitleProblem(title: unknown): string | null {
+  if (typeof title !== 'string' || title.length > THREAD_TITLE_MAX_CHARS) return `A title has at most ${THREAD_TITLE_MAX_CHARS} characters.`;
+  if (TITLE_CONTROL_CHARS_RE.test(title)) return 'A title cannot contain line breaks, tabs or other control characters.';
+  return null;
+}
+
 /** How many times one action is sent when its answer is lost or the service is briefly unavailable. */
 export const THREAD_ACTION_ATTEMPTS = 3;
 
@@ -271,9 +281,8 @@ export class ThreadManagement {
     const threadId = input.threadId ?? this.deps.newThreadId?.() ?? mintThreadId();
     const members = [...input.memberAgentIds];
     if (!isGroupThreadId(threadId)) throw new InvalidAgentInputError('Invalid thread id.');
-    if (typeof input.title !== 'string' || input.title.length > THREAD_TITLE_MAX_CHARS) {
-      throw new InvalidAgentInputError(`A title has at most ${THREAD_TITLE_MAX_CHARS} characters.`);
-    }
+    const titleProblem = threadTitleProblem(input.title);
+    if (titleProblem !== null) throw new InvalidAgentInputError(titleProblem);
     if (members.length < 1 || members.length > THREAD_MEMBERS_MAX || new Set(members).size !== members.length || !members.every(isAgentId)) {
       throw new InvalidAgentInputError(`A thread has 1 to ${THREAD_MEMBERS_MAX} different agents.`);
     }
@@ -300,9 +309,8 @@ export class ThreadManagement {
   async update(input: UpdateThreadInput): Promise<void> {
     const { title, archived, turnLimit } = input;
     if (title === undefined && archived === undefined && turnLimit === undefined) throw new InvalidAgentInputError('Nothing to change.');
-    if (title !== undefined && (typeof title !== 'string' || title.length > THREAD_TITLE_MAX_CHARS)) {
-      throw new InvalidAgentInputError(`A title has at most ${THREAD_TITLE_MAX_CHARS} characters.`);
-    }
+    const titleProblem = title === undefined ? null : threadTitleProblem(title);
+    if (titleProblem !== null) throw new InvalidAgentInputError(titleProblem);
     if (!validTurnLimit(turnLimit)) throw new InvalidAgentInputError(`The turn limit is between ${TURN_LIMIT_MIN} and ${TURN_LIMIT_MAX}.`);
     if (title !== undefined && isHomeThreadId(input.threadId)) throw new InvalidAgentInputError("An agent's private thread has no title.");
     const { identity, call } = this.pin(false);

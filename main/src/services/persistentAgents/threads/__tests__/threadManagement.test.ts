@@ -11,7 +11,7 @@ import { THREADS_ROUTE_NAMES as ROUTE } from '../../threadsContract';
 import { ConnectorError } from '../../connectorErrors';
 import { InvalidAgentInputError, ThreadNotWritableError } from '../../errors';
 import { POST_FAILURE_COPY } from '../postOutbox';
-import { createThreadOpId, mintThreadId } from '../threadManagement';
+import { createThreadOpId, mintThreadId, threadTitleProblem } from '../threadManagement';
 import { isGroupThreadId } from '../../../../../../shared/types/relayProtocol';
 import {
   AGENT_A,
@@ -78,6 +78,22 @@ describe('several threads per agent', () => {
   it('a thread of several agents is refused without a request unless the membership disclosure was acknowledged', async () => {
     const from = relay.requests.length;
     await expect(a.management.create({ memberAgentIds: [AGENT_A, AGENT_B], title: 'Group' })).rejects.toBeInstanceOf(InvalidAgentInputError);
+    expect(routesSince(relay, a.device.deviceId, from)).toEqual([]);
+  });
+
+  it('a title with a control character or over the limit is refused here with a plain message, without a request', async () => {
+    const { threadId } = await a.management.create({ memberAgentIds: [AGENT_A], title: 'Fine' });
+    const from = relay.requests.length;
+    for (const title of ['Line\nbreak', 'Tab\there', 'Nul\u0000', 'Del\u007f']) {
+      await expect(a.management.create({ memberAgentIds: [AGENT_A], title })).rejects.toThrow(
+        new InvalidAgentInputError(threadTitleProblem(title) ?? ''),
+      );
+      await expect(a.management.update({ threadId, title })).rejects.toBeInstanceOf(InvalidAgentInputError);
+    }
+    expect(threadTitleProblem('Line\nbreak')).toBe('A title cannot contain line breaks, tabs or other control characters.');
+    expect(threadTitleProblem('x'.repeat(201))).toBe('A title has at most 200 characters.');
+    expect(threadTitleProblem('Plan \u00e9t\u00e9 \u2014 v2')).toBeNull();
+    await expect(a.management.update({ threadId, title: 'x'.repeat(201) })).rejects.toBeInstanceOf(InvalidAgentInputError);
     expect(routesSince(relay, a.device.deviceId, from)).toEqual([]);
   });
 

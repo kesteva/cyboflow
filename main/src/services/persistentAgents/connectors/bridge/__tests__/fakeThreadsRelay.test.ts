@@ -1081,6 +1081,17 @@ describe('fake thread store: group threads', () => {
       .hasCode(CODE.move_source_invalid)).toBe(true);
   });
 
+  it('refuses a thread title with a control character, on create and on rename, like the real relay', async () => {
+    const acc = await account([A]);
+    for (const title of ['two\nlines', 'tab\t', 'nul\u0000', 'del\u007f']) {
+      expect((await failure(acc.d1.createThread({ threadId: G, clientOpId: op('ct'), title, memberAgentIds: [A], ...acc.w() }))).code)
+        .toBe(CODE.invalid_request);
+    }
+    await acc.d1.createThread({ threadId: G, clientOpId: op('ct'), title: 'ok \u00e9', memberAgentIds: [A], ...acc.w() });
+    expect((await failure(acc.d1.patchThread(G, { clientOpId: op('pt'), title: 'a\rb', ...acc.w() }))).code).toBe(CODE.invalid_request);
+    expect(acc.relay.summary(G)?.title).toBe('ok \u00e9');
+  });
+
   it('creating threads checks members, limits and the client-minted id', async () => {
     const acc = await account([A]);
     expect((await failure(acc.d1.createThread({ threadId: 'th_bad', clientOpId: op('ct'), title: 'x', memberAgentIds: [A], ...acc.w() })))
