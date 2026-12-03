@@ -27,6 +27,8 @@ import { contentHashOf, cut } from './sanitize';
 
 export const GLOBAL_QUEUE = '__global__';
 export const CREDENTIALS_QUEUE = '__credentials__';
+/** Every agent-thread write (snapshot, feed, thread sync, history, posts, the delete ledger) runs in this order. */
+export const THREADS_QUEUE = '__threads__';
 export const MAX_ERROR_CHARS = 500;
 export const UNDELIVERABLE_COPY = 'Delivery could not be confirmed';
 
@@ -50,6 +52,18 @@ export function a(kind: PersistentAgentsChangedEvent['kind'], agentId: string | 
 /** A thread event. */
 export function th(agentId: string, kind: PersistentAgentThreadEvent['kind'], messageIds: string[]): Emit {
   return { t: 'thread', ev: { agentId, kind, messageIds } };
+}
+
+/**
+ * An agent-thread event. agentId carries the home agent for a home thread (the renderer is still keyed by
+ * agent); a group thread has none, so it carries the thread id there.
+ */
+export function threadEmit(
+  thread: { id: string; home_agent_id: string | null },
+  kind: PersistentAgentThreadEvent['kind'],
+  messageIds: string[],
+): Emit {
+  return { t: 'thread', ev: { agentId: thread.home_agent_id ?? thread.id, threadId: thread.id, kind, messageIds } };
 }
 
 export class StoreCore {

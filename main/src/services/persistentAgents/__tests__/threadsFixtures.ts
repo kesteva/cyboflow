@@ -1,6 +1,6 @@
 /**
  * Test database for the agent-thread tables: an in-memory SQLite with migrations 151 (the persistent-agents
- * core) and 154 (agent threads) applied, foreign keys on.
+ * core), 154 (agent threads) and 155 (frozen post position) applied, foreign keys on.
  */
 import Database from 'better-sqlite3';
 import { readFileSync } from 'node:fs';
@@ -9,7 +9,11 @@ import { dbAdapter } from '../../../orchestrator/__test_fixtures__/dbAdapter';
 import type { DatabaseLike } from '../../../orchestrator/types';
 
 const MIGRATIONS_DIR = join(__dirname, '..', '..', '..', 'database', 'migrations');
-export const THREADS_MIGRATIONS = ['151_persistent_agents.sql', '154_persistent_agent_threads.sql'] as const;
+export const THREADS_MIGRATIONS = [
+  '151_persistent_agents.sql',
+  '154_persistent_agent_threads.sql',
+  '155_persistent_agent_frozen_posts.sql',
+] as const;
 
 export function readThreadsMigration(name: (typeof THREADS_MIGRATIONS)[number]): string {
   return readFileSync(join(MIGRATIONS_DIR, name), 'utf-8');

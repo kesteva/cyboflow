@@ -1,7 +1,8 @@
 /**
  * PersistentAgentStore — the facade of the persistent-agents store: the SOLE writer of the persistent-agents
  * tables (migration 151: vendor_credentials, persistent_agents, persistent_agent_connections,
- * persistent_agent_messages, persistent_agent_events, persistent_agent_usage). It holds no SQL: every method
+ * persistent_agent_messages, persistent_agent_events, persistent_agent_usage; migrations 154/155: the
+ * agent-thread tables). It holds no SQL: every method
  * delegates to a domain module in ./store/, and only that directory may write those tables (enforced by
  * persistentAgentsSoleWriter.test.ts).
  *
@@ -32,6 +33,12 @@ import type {
   VendorCredentialVendor,
 } from '../../../../shared/types/persistentAgents';
 import type {
+  ThreadHistoryPage,
+  ThreadsFeedPage,
+  ThreadsSnapshot,
+  ThreadSyncPage,
+} from '../../../../shared/types/relayProtocol';
+import type {
   ConnectOutcome,
   InboundBatch,
   ReconcileResult,
@@ -51,6 +58,12 @@ import type {
   PumpTargetRow,
   SettleOutcome,
   SettleResult,
+  DeliveryRow,
+  FeedStateRow,
+  ThreadMemberRow,
+  ThreadRangeRow,
+  ThreadRow,
+  ThreadsIdentity,
   UsageRow,
 } from './rows';
 import { StoreCore, type StoreCoreOptions } from './store/storeCore';
@@ -61,6 +74,9 @@ import * as eventWrites from './store/eventWrites';
 import * as legacyMessageWrites from './store/legacyMessageWrites';
 import * as reads from './store/reads';
 import * as swapWrites from './store/swapWrites';
+import * as feedWrites from './store/feedWrites';
+import * as threadReads from './store/threadReads';
+import * as threadSyncWrites from './store/threadSyncWrites';
 import type { AgentListData, CredentialReferenceRow } from './store/reads';
 import type { DisconnectAgentResult, RemoteRevokeRecord } from './store/connectionWrites';
 
@@ -75,6 +91,9 @@ export {
 export { UNDELIVERABLE_COPY } from './store/storeCore';
 export type { AgentConnectionsData, AgentListData, CredentialReferenceRow } from './store/reads';
 export type { DisconnectAgentResult, RemoteRevokeRecord } from './store/connectionWrites';
+export type { FeedApplyHooks, FeedPageApplyResult, SnapshotApplyResult } from './store/feedWrites';
+export type { ThreadPageApplyResult } from './store/threadSyncWrites';
+export type { OrderedThreadMessage, ThreadMessagePage } from './store/threadReads';
 
 export type PersistentAgentStoreOptions = StoreCoreOptions;
 
@@ -406,6 +425,75 @@ export class PersistentAgentStore {
   /** Non-revoked connections using a credential (undecryptable fan-out). */
   listConnectionIdsForCredential(credentialId: string): string[] {
     return reads.listConnectionIdsForCredential(this.core, credentialId);
+  }
+
+  // ---- Agent threads ------------------------------------------------------------------------------
+  // Every thread write is ONE transaction on the threads queue, compare-and-set on what the request was
+  // made from (store/feedWrites.ts, store/threadSyncWrites.ts). Nothing here is wired in yet.
+
+  /** Apply GET /snapshot (expected.cursor = the stored feed cursor when it was requested; null = none). */
+  applyThreadsSnapshot(
+    identity: ThreadsIdentity, snapshot: ThreadsSnapshot, expected: { cursor: string | null },
+  ): Promise<feedWrites.SnapshotApplyResult> {
+    return feedWrites.applySnapshot(this.core, identity, snapshot, expected);
+  }
+
+  /** Apply one GET /events page requested with expected.cursor. */
+  applyThreadsFeedPage(
+    identity: ThreadsIdentity, page: ThreadsFeedPage, expected: { cursor: string },
+  ): Promise<feedWrites.FeedPageApplyResult> {
+    return feedWrites.applyFeedPage(this.core, identity, page, expected);
+  }
+
+  /** A resync / reset answer: forget the feed cursor so the next round takes a snapshot. */
+  dropThreadsFeedCursor(identity: ThreadsIdentity, error: string | null): Promise<void> {
+    return feedWrites.dropFeedCursor(this.core, identity, error);
+  }
+
+  applyThreadSyncPage(
+    identity: ThreadsIdentity, threadId: string, page: ThreadSyncPage,
+    expected: { epoch: number; afterSeq: number; deliveriesSince: number },
+  ): Promise<threadSyncWrites.ThreadPageApplyResult> {
+    return threadSyncWrites.applyThreadSyncPage(this.core, identity, threadId, page, expected);
+  }
+
+  applyThreadHistoryPage(
+    identity: ThreadsIdentity, threadId: string, page: ThreadHistoryPage, expected: { epoch: number },
+  ): Promise<threadSyncWrites.ThreadPageApplyResult> {
+    return threadSyncWrites.applyHistoryPage(this.core, identity, threadId, page, expected);
+  }
+
+  getThreadsFeedState(identity: ThreadsIdentity): FeedStateRow | null {
+    return threadReads.getFeedStateRow(this.core, identity);
+  }
+
+  getThreadRow(threadId: string): ThreadRow | null {
+    return threadReads.getThreadRow(this.core, threadId);
+  }
+
+  listThreadRows(identity: ThreadsIdentity, includeDeleted = false): ThreadRow[] {
+    return threadReads.listThreadRows(this.core, identity, includeDeleted);
+  }
+
+  listThreadMemberRows(threadIds: readonly string[]): ThreadMemberRow[] {
+    return threadReads.listThreadMemberRows(this.core, threadIds);
+  }
+
+  /**
+   * The newest `limit` messages of a thread before `before` (an order key), oldest → newest, each with the
+   * order key the screen sorts by (pre-cut-over rows, then sequenced records, then pending posts; a stopped
+   * post frozen where it was).
+   */
+  getThreadMessagePage(threadId: string, before: string | null, limit: number): threadReads.ThreadMessagePage {
+    return threadReads.getThreadMessagePage(this.core, threadId, before, limit);
+  }
+
+  listThreadDeliveryRows(recordIds: readonly string[]): DeliveryRow[] {
+    return threadReads.listDeliveryRows(this.core, recordIds);
+  }
+
+  listThreadRangeRows(threadId: string, epoch: number): ThreadRangeRow[] {
+    return threadReads.listThreadRangeRows(this.core, threadId, epoch);
   }
 
   /** Swap states every disconnect may cancel. */

@@ -64,7 +64,7 @@ function record(over: Partial<ThreadMessageRow> = {}): ThreadMessageRow {
     last_error: null, attempted_epoch: 1, not_in_account: 0, legacy_direction: null, legacy_author: null,
     legacy_kind: null, legacy_connection_id: null, legacy_send_state: null, legacy_remote_event_id: null,
     legacy_sent_at: null, legacy_picked_up_at: null, legacy_remote_ack: null, legacy_remote_ack_at: null, is_probe: 0,
-    read_at: null, created_at: NOW, updated_at: NOW,
+    read_at: null, created_at: NOW, updated_at: NOW, frozen_after_epoch: null, frozen_after_seq: null,
     ...over,
   };
 }
@@ -280,6 +280,19 @@ describe('buildThreadMessageViewFromRecord', () => {
     const keys = [threadOrderKey(1, 8, 1), threadOrderKey(1, 7, 2), threadOrderKey(1, 7, 1)].sort();
     expect(keys).toEqual([threadOrderKey(1, 7, 1), threadOrderKey(1, 7, 2), threadOrderKey(1, 8, 1)]);
     expect(threadOrderKey(1, -3, Number.NaN)).toBe(threadOrderKey(1, 0, 0));
+  });
+
+  it('a frozen post keys right after the record it followed, before the next one; the read decides the key', () => {
+    const frozen = threadOrderKey(1, 7, 1, 3);
+    const keys = [threadOrderKey(1, 8, 1), frozen, threadOrderKey(1, 7, 1), threadOrderKey(1, 7, 2)].sort();
+    expect(keys).toEqual([threadOrderKey(1, 7, 1), frozen, threadOrderKey(1, 7, 2), threadOrderKey(1, 8, 1)]);
+    expect(threadOrderKey(1, 7, 1, 0)).toBe(threadOrderKey(1, 7, 1));
+    const v = buildThreadMessageViewFromRecord(
+      record({ band: 2, order_key: 3, record_id: null, epoch: null, seq: null, post_state: 'failed' }),
+      { deliveries: [], agents, orderKey: frozen },
+    );
+    expect(v.orderKey).toBe(frozen);
+    expect(v.band).toBe(2);
   });
 });
 

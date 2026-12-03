@@ -413,6 +413,11 @@ export interface ThreadMessageViewContext {
   /** This record's deliveries (any order; deliveries of other records are ignored). */
   deliveries: readonly DeliveryRow[];
   agents: AgentRowLookup;
+  /**
+   * The order key the thread read decided for this row (store/threadReads.ts): it alone knows where a post
+   * that stopped was frozen. Absent: derived from the band and position.
+   */
+  orderKey?: string;
 }
 
 /**
@@ -468,7 +473,8 @@ export function buildThreadMessageViewFromRecord(row: ThreadMessageRow, ctx: Thr
     threadId: row.thread_id,
     recordId: row.record_id,
     band,
-    orderKey: threadOrderKey(band, position, band === THREAD_BAND_LEGACY || band === THREAD_BAND_PENDING ? null : row.epoch),
+    orderKey: ctx.orderKey
+      ?? threadOrderKey(band, position, band === THREAD_BAND_LEGACY || band === THREAD_BAND_PENDING ? null : row.epoch),
     epoch: row.epoch,
     seq: row.seq,
     sender: {

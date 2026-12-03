@@ -1,0 +1,146 @@
+/**
+ * Agent-thread reads: thread rows, members, deliveries, feed state, held ranges, and the thread message page
+ * with the order key each row takes on screen.
+ *
+ * Display order is decided here, never by a clock: pre-cut-over rows (band 0) in their old order, then the
+ * sequenced records (band 1) by seq and then epoch, then pending posts (band 2) in insert order. A post that
+ * stopped (failed, or outcome unknown after a server restore) is frozen at the place it had: it keys right
+ * after the sequenced position recorded in frozen_after_epoch / frozen_after_seq, before anything that came
+ * later (threadOrderKey's `after` part). Reads are synchronous and unqueued.
+ */
+import {
+  THREAD_BAND_LEGACY,
+  THREAD_BAND_PENDING,
+  THREAD_BAND_SEQUENCED,
+  threadOrderKey,
+  type ThreadBand,
+} from '../../../../../shared/types/persistentAgents';
+import type {
+  DeliveryRow,
+  FeedStateRow,
+  ThreadMemberRow,
+  ThreadMessageRow,
+  ThreadRangeRow,
+  ThreadRow,
+  ThreadsIdentity,
+} from '../rows';
+import { toThreadBand } from '../rows';
+import type { StoreCore } from './storeCore';
+
+/** A thread message with the order key the screen sorts it by (compare as strings, ascending). */
+export interface OrderedThreadMessage {
+  row: ThreadMessageRow;
+  orderKey: string;
+}
+
+export interface ThreadMessagePage {
+  /** Oldest → newest. */
+  rows: OrderedThreadMessage[];
+  /** Older rows exist locally below the first one. */
+  hasMore: boolean;
+}
+
+/** The parts of an order key (threadOrderKey), as the page query compares them. */
+interface OrderKeyParts {
+  band: number;
+  position: number;
+  epoch: number;
+  after: number;
+}
+
+const ORDER_KEY_RE = /^([0-2]):(\d{16}):(\d{16})(?::(\d{16}))?$/;
+
+/** The parts of a key threadOrderKey produced, or null for anything else. */
+export function parseThreadOrderKey(key: string): OrderKeyParts | null {
+  const m = ORDER_KEY_RE.exec(key);
+  if (!m) return null;
+  return { band: Number(m[1]), position: Number(m[2]), epoch: Number(m[3]), after: m[4] === undefined ? 0 : Number(m[4]) };
+}
+
+/**
+ * The sort columns of a message row, in SQL. A frozen post (band 2 with frozen_after_seq set) sorts in the
+ * sequenced band at the position it followed, after that position's record (k_after = insert order + 1 > 0).
+ */
+const ORDER_COLUMNS = `
+  CASE WHEN band = ${THREAD_BAND_PENDING} AND frozen_after_seq IS NOT NULL THEN ${THREAD_BAND_SEQUENCED} ELSE band END AS k_band,
+  CASE WHEN band = ${THREAD_BAND_SEQUENCED} THEN COALESCE(seq, order_key)
+       WHEN band = ${THREAD_BAND_PENDING} AND frozen_after_seq IS NOT NULL THEN frozen_after_seq
+       ELSE order_key END AS k_pos,
+  CASE WHEN band = ${THREAD_BAND_SEQUENCED} THEN COALESCE(epoch, 0)
+       WHEN band = ${THREAD_BAND_PENDING} AND frozen_after_seq IS NOT NULL THEN COALESCE(frozen_after_epoch, 0)
+       ELSE 0 END AS k_epoch,
+  CASE WHEN band = ${THREAD_BAND_PENDING} AND frozen_after_seq IS NOT NULL THEN order_key + 1 ELSE 0 END AS k_after`;
+
+type KeyedRow = ThreadMessageRow & { k_band: number; k_pos: number; k_epoch: number; k_after: number };
+
+function toOrdered(r: KeyedRow): OrderedThreadMessage {
+  const { k_band, k_pos, k_epoch, k_after, ...row } = r;
+  const band: ThreadBand = toThreadBand(k_band);
+  const epoch = band === THREAD_BAND_LEGACY || band === THREAD_BAND_PENDING ? null : k_epoch;
+  return { row, orderKey: threadOrderKey(band, k_pos, epoch, k_after) };
+}
+
+/**
+ * The newest `limit` messages of a thread before `before` (an order key from an earlier page; null = from
+ * the newest), returned oldest → newest with their order keys.
+ */
+export function getThreadMessagePage(
+  core: StoreCore, threadId: string, before: string | null, limit: number,
+): ThreadMessagePage {
+  const n = Math.max(1, Math.floor(limit));
+  const cursor = before === null ? null : parseThreadOrderKey(before);
+  const where = cursor === null ? '' : 'WHERE (k_band, k_pos, k_epoch, k_after) < (?, ?, ?, ?)';
+  const params: unknown[] = [threadId];
+  if (cursor !== null) params.push(cursor.band, cursor.position, cursor.epoch, cursor.after);
+  params.push(n + 1);
+  const rows = core.stmt(
+    `SELECT * FROM (SELECT m.*, ${ORDER_COLUMNS} FROM persistent_agent_thread_messages m WHERE m.thread_id = ?)
+      ${where}
+      ORDER BY k_band DESC, k_pos DESC, k_epoch DESC, k_after DESC
+      LIMIT ?`,
+  ).all(...params) as KeyedRow[];
+  const hasMore = rows.length > n;
+  return { rows: rows.slice(0, n).reverse().map(toOrdered), hasMore };
+}
+
+export function getThreadRow(core: StoreCore, id: string): ThreadRow | null {
+  return (core.stmt('SELECT * FROM persistent_agent_threads WHERE id = ?').get(id) as ThreadRow | undefined) ?? null;
+}
+
+/** The account's threads, newest activity first (deleted ones only when asked). */
+export function listThreadRows(core: StoreCore, identity: ThreadsIdentity, includeDeleted = false): ThreadRow[] {
+  return core.stmt(
+    `SELECT * FROM persistent_agent_threads
+      WHERE origin = ? AND account_id = ? AND (? = 1 OR deleted_at IS NULL)
+      ORDER BY COALESCE(head_at, relay_created_at, created_at) DESC, id`,
+  ).all(identity.origin, identity.accountId, includeDeleted ? 1 : 0) as ThreadRow[];
+}
+
+export function listThreadMemberRows(core: StoreCore, threadIds: readonly string[]): ThreadMemberRow[] {
+  const out: ThreadMemberRow[] = [];
+  const s = core.stmt('SELECT * FROM persistent_agent_thread_members WHERE thread_id = ? ORDER BY joined_seq, agent_id');
+  for (const id of new Set(threadIds)) out.push(...(s.all(id) as ThreadMemberRow[]));
+  return out;
+}
+
+export function listDeliveryRows(core: StoreCore, recordIds: readonly string[]): DeliveryRow[] {
+  const out: DeliveryRow[] = [];
+  const s = core.stmt('SELECT * FROM persistent_agent_deliveries WHERE record_id = ? ORDER BY agent_id');
+  for (const id of new Set(recordIds)) out.push(...(s.all(id) as DeliveryRow[]));
+  return out;
+}
+
+export function getFeedStateRow(core: StoreCore, identity: ThreadsIdentity): FeedStateRow | null {
+  return (core.stmt('SELECT * FROM persistent_agent_feed_state WHERE origin = ? AND account_id = ?')
+    .get(identity.origin, identity.accountId) as FeedStateRow | undefined) ?? null;
+}
+
+/** The held ranges and gaps of a thread fetched under one account epoch, by from_seq. */
+export function listThreadRangeRows(core: StoreCore, threadId: string, epoch: number): ThreadRangeRow[] {
+  return core.stmt('SELECT * FROM persistent_agent_thread_ranges WHERE thread_id = ? AND epoch = ? ORDER BY from_seq')
+    .all(threadId, epoch) as ThreadRangeRow[];
+}
+
+export function getThreadMessageRow(core: StoreCore, id: string): ThreadMessageRow | null {
+  return (core.stmt('SELECT * FROM persistent_agent_thread_messages WHERE id = ?').get(id) as ThreadMessageRow | undefined) ?? null;
+}

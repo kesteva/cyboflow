@@ -1,12 +1,10 @@
 /**
  * Test fixtures for the persistent-agents core: a scriptable fake connector, an in-memory database with
- * migration 151 applied, and a small harness that wires the real store / registry / outbox / pump /
+ * the persistent-agents migrations applied (151, and the agent-thread ones in threadsFixtures), and a small harness that wires the real store / registry / outbox / pump /
  * connection service together (no electron, no network).
  */
 import { vi } from 'vitest';
 import Database from 'better-sqlite3';
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { dbAdapter } from '../../../orchestrator/__test_fixtures__/dbAdapter';
 import type { DatabaseLike, LoggerLike } from '../../../orchestrator/types';
 import { PersistentAgentStore } from '../../../orchestrator/persistentAgents/persistentAgentStore';
@@ -42,19 +40,15 @@ import { OutboxWorker } from '../outbox';
 import { InboundPump } from '../inboundPump';
 import { ConnectionService } from '../connectionService';
 import { CredentialService } from '../credentialService';
+import { THREADS_MIGRATIONS, readThreadsMigration } from './threadsFixtures';
 
 export const T0 = new Date('2026-10-07T12:00:00.000Z');
 export const ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 
-const MIGRATION = readFileSync(
-  join(__dirname, '..', '..', '..', 'database', 'migrations', '151_persistent_agents.sql'),
-  'utf-8',
-);
-
 export function makeTestDb(): { raw: Database.Database; db: DatabaseLike } {
   const raw = new Database(':memory:');
   raw.pragma('foreign_keys = ON');
-  raw.exec(MIGRATION);
+  for (const name of THREADS_MIGRATIONS) raw.exec(readThreadsMigration(name));
   return { raw, db: dbAdapter(raw) };
 }
 
@@ -346,7 +340,9 @@ export function makeHarness(opts: {
 export function allTimestampValues(raw: Database.Database): Array<{ table: string; column: string; value: string }> {
   const out: Array<{ table: string; column: string; value: string }> = [];
   const tables = ['vendor_credentials', 'persistent_agents', 'persistent_agent_connections', 'persistent_agent_messages',
-    'persistent_agent_events', 'persistent_agent_usage'];
+    'persistent_agent_events', 'persistent_agent_usage', 'persistent_agent_threads', 'persistent_agent_thread_members',
+    'persistent_agent_thread_messages', 'persistent_agent_deliveries', 'persistent_agent_feed_state',
+    'persistent_agent_thread_ranges', 'persistent_agent_delete_ledger'];
   for (const table of tables) {
     const cols = (raw.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>)
       .map((c) => c.name)

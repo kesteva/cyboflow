@@ -315,6 +315,9 @@ export interface ThreadMessageRow {
   read_at: string | null;
   created_at: string;
   updated_at: string;
+  /** Migration 155: a post that stopped (failed, or outcome unknown) stays right after this position. */
+  frozen_after_epoch: number | null;
+  frozen_after_seq: number | null;
 }
 
 export interface DeliveryRow {
@@ -380,6 +383,12 @@ export interface DeleteLedgerRow {
 // ---------------------------------------------------------------------------
 // Store operation shapes
 // ---------------------------------------------------------------------------
+
+/** The cloud account a thread write or read belongs to (agent-thread rows carry it). */
+export interface ThreadsIdentity {
+  origin: string;
+  accountId: string;
+}
 
 /** What createAgent / createPendingConnection insert for the new connection row. */
 export interface NewConnectionRow {

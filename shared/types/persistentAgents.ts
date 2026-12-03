@@ -850,9 +850,15 @@ function orderKeyPart(n: number): string {
  * sequenced records, then pending posts), then the position inside the band (old order, seq, insert order),
  * then the epoch (a record a restore left behind sorts just before a newer one that reuses its seq). No
  * clock is involved. Negative or non-integer parts count as 0.
+ *
+ * `after` > 0 places a row right AFTER the sequenced record whose key the first three parts spell: a post
+ * that stopped (failed, or outcome unknown) keeps the place it had, so it is keyed in the sequenced band
+ * with the position it followed and its insert order as `after` (a longer key with the same prefix sorts
+ * after it, and before the next position).
  */
-export function threadOrderKey(band: ThreadBand, position: number, epoch: number | null = null): string {
-  return `${band}:${orderKeyPart(position)}:${orderKeyPart(epoch ?? 0)}`;
+export function threadOrderKey(band: ThreadBand, position: number, epoch: number | null = null, after = 0): string {
+  const key = `${band}:${orderKeyPart(position)}:${orderKeyPart(epoch ?? 0)}`;
+  return after > 0 ? `${key}:${orderKeyPart(after)}` : key;
 }
 
 // ---- Send labels (never a "read"/"seen"/"delivered" state) ---------------------------------
