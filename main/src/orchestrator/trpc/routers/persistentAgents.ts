@@ -81,11 +81,11 @@ import {
   PERSISTENT_AGENT_MAX_THREAD_MESSAGE_BYTES,
   PERSISTENT_AGENT_VENDORS,
   PERSISTENT_AGENTS_ERROR_NAMES as N,
+  THREAD_CREATE_MEMBERS_MAX,
   VENDOR_CREDENTIAL_VENDORS,
 } from '../../../../../shared/types/persistentAgents';
 import {
   THREAD_ID_PATTERN,
-  THREAD_MEMBERS_MAX,
   THREAD_TITLE_MAX_CHARS,
   TURN_LIMIT_MAX,
   TURN_LIMIT_MIN,
@@ -494,7 +494,8 @@ export const persistentAgentsRouter = router({
 
   createThread: protectedProcedure
     .input(z.object({
-      memberAgentIds: z.array(agentId).min(1).max(THREAD_MEMBERS_MAX)
+      // One agent until the group-membership disclosure exists (THREAD_CREATE_MEMBERS_MAX).
+      memberAgentIds: z.array(agentId).min(1).max(THREAD_CREATE_MEMBERS_MAX)
         .refine((ids) => new Set(ids).size === ids.length, 'An agent is listed twice'),
       title: threadTitle,
       turnLimit: turnLimit.optional(),

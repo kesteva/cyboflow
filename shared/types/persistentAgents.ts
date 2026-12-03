@@ -660,6 +660,12 @@ export interface GetThreadInput extends ThreadRef { before?: string; limit: numb
 export interface SendInput extends ThreadRef { text: string; links?: string[]; mentions?: string[] }
 export interface MarkReadInput extends ThreadRef { upTo?: string }
 /** Create a thread on cyboflow cloud; threadId (a client-minted `th_` id) repeats an earlier create instead. */
+/**
+ * How many agents a thread created from this desktop may have. One until group chat ships: creating or adding to a
+ * group must first state what membership means (every message, other agents' replies included, goes to each
+ * member's vendor), and that disclosure is not built yet. Raise it together with that disclosure.
+ */
+export const THREAD_CREATE_MEMBERS_MAX = 1;
 export interface AgentThreadCreateInput { memberAgentIds: string[]; title: string; turnLimit?: number; threadId?: string }
 /** Rename (not a home thread), archive or restore, or set the turn limit; at least one field. */
 export interface AgentThreadUpdateInput { threadId: string; title?: string; archived?: boolean; turnLimit?: number }

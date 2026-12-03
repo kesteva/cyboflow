@@ -3,7 +3,8 @@
  * it, set its turn limit, and "Delete thread everywhere" ("Clear" for an agent's home thread, which is never
  * deleted).
  *
- * - Create: the thread id is minted here (`th_` + 26 base32 characters), and the clientOpId is derived from it, so
+ * - Create: one agent per thread until group chat ships with its membership disclosure (THREAD_CREATE_MEMBERS_MAX).
+ *   The thread id is minted here (`th_` + 26 base32 characters), and the clientOpId is derived from it, so
  *   a retry after a lost answer (or a caller that passes the same id again) creates nothing new: the relay answers
  *   with the existing thread. The answer's summary is stored at once; the feed then brings the same state to every
  *   machine of the account.
@@ -38,7 +39,7 @@ import {
   type ThreadsDeleteKind,
   type ThreadsWriteExpectation,
 } from '../../../../../shared/types/relayProtocol';
-import type { DeleteLedgerState } from '../../../../../shared/types/persistentAgents';
+import { THREAD_CREATE_MEMBERS_MAX, type DeleteLedgerState } from '../../../../../shared/types/persistentAgents';
 import { InvalidAgentInputError, ThreadNotWritableError } from '../errors';
 import { ConnectorError } from '../connectorErrors';
 import {
@@ -223,6 +224,11 @@ export class ThreadManagement {
     }
     if (members.length < 1 || members.length > THREAD_MEMBERS_MAX || new Set(members).size !== members.length || !members.every(isAgentId)) {
       throw new InvalidAgentInputError(`A thread has 1 to ${THREAD_MEMBERS_MAX} different agents.`);
+    }
+    // One agent until group chat ships with its membership disclosure (THREAD_CREATE_MEMBERS_MAX): a group sends
+    // every message, other agents' replies included, to each member's vendor, and nothing has said so yet.
+    if (members.length > THREAD_CREATE_MEMBERS_MAX) {
+      throw new InvalidAgentInputError('A thread has one agent for now: group threads are not available yet.');
     }
     if (!validTurnLimit(input.turnLimit)) {
       throw new InvalidAgentInputError(`The turn limit is between ${TURN_LIMIT_MIN} and ${TURN_LIMIT_MAX}.`);

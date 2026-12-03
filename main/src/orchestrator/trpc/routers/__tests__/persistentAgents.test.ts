@@ -356,6 +356,8 @@ describe('thread actions through the router', () => {
       pa.updateThread({ threadId: TH }),
       pa.createThread({ memberAgentIds: [], title: 'x' }),
       pa.createThread({ memberAgentIds: [AG, AG], title: 'x' }),
+      // Two different agents: a group thread, refused until its membership disclosure exists.
+      pa.createThread({ memberAgentIds: [AG, AG.replace(/5$/, '6')], title: 'x' }),
       pa.createThread({ memberAgentIds: ['not-an-agent'], title: 'x' }),
       pa.createThread({ memberAgentIds: Array.from({ length: 9 }, (_, i) => AG.replace(/5$/, String(i))), title: 'x' }),
       pa.createThread({ memberAgentIds: [AG], title: 'x'.repeat(201) }),

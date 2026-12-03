@@ -75,6 +75,12 @@ describe('several threads per agent', () => {
     expect(b.store.listThreadRows(b.identity).map((t) => t.id).sort()).toEqual([AGENT_A, AGENT_B, threadId].sort());
   });
 
+  it('a thread of several agents is refused without a request until group chat has its membership disclosure', async () => {
+    const from = relay.requests.length;
+    await expect(a.management.create({ memberAgentIds: [AGENT_A, AGENT_B], title: 'Group' })).rejects.toBeInstanceOf(InvalidAgentInputError);
+    expect(routesSince(relay, a.device.deviceId, from)).toEqual([]);
+  });
+
   it('a create whose answer is lost is sent again with the same id and creates one thread', async () => {
     relay.inject({ route: ROUTE.createThread }, { kind: 'lost_response' });
     const threadId = mintThreadId();
@@ -133,7 +139,7 @@ describe('several threads per agent', () => {
 
 describe('Delete thread everywhere', () => {
   it('recorded in the ledger with its opId and bound, completed from the feed; the other machine drops the thread', async () => {
-    const { threadId } = await a.management.create({ memberAgentIds: [AGENT_A, AGENT_B], title: 'Doomed' });
+    const { threadId } = await a.management.create({ memberAgentIds: [AGENT_A], title: 'Doomed' });
     await b.feed.runNow();
     await b.feed.noteThreadOpen(threadId);
     // B writes a post the relay will never take (it does not know about the delete yet).
