@@ -18,7 +18,9 @@ import type {
   VerifyOutcome,
 } from '../../../services/persistentAgents/connectorContract';
 import { AgentNotFoundError, AgentNotSendableError, ConnectionNotFoundError, SwapInProgressError } from '../errors';
-import { parseCapabilities, type ConnectionPatch, type NewConnectionRow } from '../rows';
+import {
+  SWAP_BASE_GENERATION_KEY, parseCapabilities, swapBaseGenerationOf, type ConnectionPatch, type NewConnectionRow,
+} from '../rows';
 import {
   GLOBAL_QUEUE,
   MAX_ERROR_CHARS,
@@ -62,7 +64,11 @@ function isFlagDeclared(flag: VerifiedFlag, d: ConnectorCapabilities): boolean {
   }
 }
 
-/** A swap target: inserted non-current with swap_state 'connecting'. */
+/**
+ * A swap target: inserted non-current with swap_state 'connecting'. For an agent the account directory knows,
+ * the generation it holds now is recorded on the target (rows.swapBaseGenerationOf): the replace that installs
+ * the target names it, so a change another computer made meanwhile makes the replace lose.
+ */
 export async function createPendingConnection(
   core: StoreCore,
   agentId: string,
@@ -83,6 +89,10 @@ export async function createPendingConnection(
         WHERE agent_id = ? AND swap_error IS NOT NULL`,
     ).run(now, agentId);
     insertConnectionRow(core, connectionId, agentId, conn, now, { isCurrent: 0, swapState: 'connecting', swapFrom: current.id });
+    if (typeof agent.relay_generation === 'number' && (agent.directory_state ?? 'local') !== 'local') {
+      core.stmt('UPDATE persistent_agent_connections SET remote_json = ? WHERE id = ?')
+        .run(mergeRemoteJson(null, { [SWAP_BASE_GENERATION_KEY]: agent.relay_generation }), connectionId);
+    }
     return { result: { connectionId }, emits: [a('connection', agentId)] };
   });
 }
@@ -95,7 +105,11 @@ export async function completeConnectionCreate(
   return core.write(queueKeyForConnection(core, connectionId), () => {
     const now = core.iso();
     const row = requireConnection(core, connectionId);
-    const remoteJson = JSON.stringify({ ...o.remote, remoteId: o.remoteId, transport: o.transport });
+    // A swap target keeps the generation it was started under (createPendingConnection).
+    const base = swapBaseGenerationOf(row);
+    const remoteJson = JSON.stringify({
+      ...o.remote, remoteId: o.remoteId, transport: o.transport, ...(base !== null ? { [SWAP_BASE_GENERATION_KEY]: base } : {}),
+    });
     // A row cancelled while its remote create was outstanding is already 'revoked': the remote object
     // that now exists is queued for revoke in the same statement, so it is never orphaned.
     const r = core.stmt(

@@ -68,7 +68,7 @@ async function setup(opts: { verified?: string[] } = {}) {
   const agent = await seedLocalAgent(m, relay, { displayName: 'Muse' });
   await directory.registerPending();
   const other = relay.device({ deviceId: 'dev_other' });
-  return { relay, clock, m, lifecycle, spy, revoked, agent, other, verified };
+  return { relay, clock, m, lifecycle, deps, spy, revoked, agent, other, verified };
 }
 
 /** A swap target created over protocol 1 on this machine, its connection verified (waiting for the replace). */
@@ -123,6 +123,74 @@ describe('AgentLifecycle: replace', () => {
     expect(currentRows(m, agent.agentId)).toEqual([{ id: agent.connectionId }]);
     expect((await relayAgent(other, agent.agentId)).connection?.connectionId).toBe(winner);
     expect(m.store.getAgentRow(agent.agentId)?.relay_generation).toBe(2);
+  });
+
+  it('another computer replaces while the swap pairs: the feed fails the swap, its candidate is revoked, the winner stays', async () => {
+    const { relay, clock, m, lifecycle, deps, spy, revoked, agent, other } = await setup();
+    m.feed.start();
+    const { n, relayConnectionId } = await startSwap(m, relay, agent.agentId);
+    // A report of the unchanged current connection leaves the swap waiting.
+    await m.feed.runNow();
+    expect(m.store.getConnectionRow(n)?.swap_state).toBe('awaiting_verify');
+    const winner = relay.createConnection();
+    await other.replaceAgent(agent.agentId, { clientOpId: op('re'), expectGeneration: 1, newConnectionId: winner });
+    await m.feed.runNow();
+    const nrow = m.store.getConnectionRow(n)!;
+    expect([nrow.is_current, nrow.state, nrow.swap_state, nrow.swap_error, nrow.remote_revoke_state])
+      .toEqual([0, 'revoked', null, REPLACE_LOST_COPY, 'pending']);
+    expect(m.store.getCurrentConnection(agent.agentId)?.remote_id).toBe(winner);
+    expect(m.store.getAgentRow(agent.agentId)?.relay_generation).toBe(2);
+    // Verification arriving now finds no swap: nothing is sent to the directory.
+    expect(await lifecycle.onConnectionVerified(n)).toEqual({ outcome: 'skipped' });
+    expect(spy.calls.filter((c) => c.route === 'replaceAgent')).toEqual([]);
+    // The protocol-1 revoke retries pick the candidate up.
+    expect(m.store.listRevokeDue(clock.now().toISOString()).map((r) => r.id)).toEqual([n]);
+    await deps.revokeUnregistered(n);
+    expect(revoked).toEqual([n]);
+    expect(relay.connectionInfo(relayConnectionId)?.active).toBe(false);
+    expect(relay.connectionInfo(winner)?.active).toBe(true);
+    expect((await relayAgent(other, agent.agentId)).connection?.connectionId).toBe(winner);
+    expect(currentRows(m, agent.agentId).map((r) => m.store.getConnectionRow(r.id)?.remote_id)).toEqual([winner]);
+    m.feed.stop();
+  });
+
+  it('another computer disconnects while the swap pairs: the feed fails the swap, the agent is not reconnected', async () => {
+    const { relay, m, lifecycle, spy, agent, other } = await setup();
+    m.feed.start();
+    const { n } = await startSwap(m, relay, agent.agentId);
+    await other.disconnectAgent(agent.agentId, { clientOpId: op('dis'), expectGeneration: 1 });
+    await m.feed.runNow();
+    expect(m.store.getConnectionRow(n)).toMatchObject({ swap_state: null, swap_error: REPLACE_LOST_COPY, state: 'revoked' });
+    expect(await lifecycle.onConnectionVerified(n)).toEqual({ outcome: 'skipped' });
+    expect(spy.calls.filter((c) => c.route === 'replaceAgent')).toEqual([]);
+    expect((await relayAgent(other, agent.agentId)).connection).toBeNull();
+    m.feed.stop();
+  });
+
+  it('the replace names the generation the swap began under, not one the feed raised since', async () => {
+    const { relay, m, lifecycle, spy, revoked, agent, other } = await setup();
+    m.feed.start();
+    const { n, relayConnectionId } = await startSwap(m, relay, agent.agentId);
+    // Re-paired elsewhere: same connection, new generation. The feed raises the generation held here.
+    await other.repairAgent(agent.agentId, { clientOpId: op('rp'), expectGeneration: 1 });
+    await m.feed.runNow();
+    expect(m.store.getAgentRow(agent.agentId)?.relay_generation).toBe(2);
+    expect(m.store.getConnectionRow(n)?.swap_state).toBe('awaiting_verify');
+    expect(await lifecycle.onConnectionVerified(n)).toEqual({ outcome: 'lost', code: 'generation_conflict' });
+    expect(spy.calls.find((c) => c.route === 'replaceAgent')?.args[1]).toMatchObject({ expectGeneration: 1 });
+    expect(revoked).toEqual([n]);
+    expect(relay.connectionInfo(relayConnectionId)?.active).toBe(false);
+    expect((await relayAgent(other, agent.agentId)).connection?.connectionId).toBe(agent.relayConnectionId);
+    expect(currentRows(m, agent.agentId)).toEqual([{ id: agent.connectionId }]);
+    m.feed.stop();
+  });
+
+  it('this machine\'s own repair during a swap does not make its own replace lose', async () => {
+    const { relay, m, lifecycle, spy, agent } = await setup();
+    const { n } = await startSwap(m, relay, agent.agentId);
+    expect((await lifecycle.repair(agent.agentId)).generation).toBe(2);
+    expect(await lifecycle.onConnectionVerified(n)).toEqual({ outcome: 'replaced', generation: 3 });
+    expect(spy.calls.find((c) => c.route === 'replaceAgent')?.args[1]).toMatchObject({ expectGeneration: 2 });
   });
 
   it('a lost answer leaves the swap activating; resuming it gets the original answer, not a second replace', async () => {

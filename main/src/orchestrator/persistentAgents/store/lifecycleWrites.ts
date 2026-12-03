@@ -12,9 +12,12 @@
  * StoreCore; a write runs as one queued transaction and emits after it commits.
  */
 import type { SwapState } from '../../../../../shared/types/persistentAgents';
-import type { ConnectionRow } from '../rows';
+import { SWAP_BASE_GENERATION_KEY, swapBaseGenerationOf, type ConnectionRow } from '../rows';
 import { a, mergeRemoteJson, type StoreCore } from './storeCore';
-import { getConnectionRow, queueKeyForConnection } from './reads';
+import { getConnectionRow, getSwapTarget, queueKeyForConnection } from './reads';
+
+/** The reason a replace another computer won leaves on the swap. */
+export const REPLACE_LOST_COPY = 'Another computer changed this agent first.';
 
 /** Swap states a replace through the directory starts or resumes from (the old local steps included). */
 export const THREADS_REPLACE_FROM: readonly SwapState[] = [
@@ -81,9 +84,13 @@ export function recordAgentGeneration(core: StoreCore, agentId: string, generati
 
 /**
  * The directory re-paired the connection under a new generation: the row is pending again with its pairing
- * facts cleared (a new pairing code was issued at `issuedAt`), and the agent takes the generation.
+ * facts cleared (a new pairing code was issued at `issuedAt`), and the agent takes the generation. The repair
+ * was this machine's own (it named `fromGeneration`), so a swap target started under that generation moves to
+ * the new one: this machine's own change never makes its own pending replace lose.
  */
-export function recordThreadsRepair(core: StoreCore, connectionId: string, generation: number, issuedAt: string): Promise<void> {
+export function recordThreadsRepair(
+  core: StoreCore, connectionId: string, generation: number, issuedAt: string, fromGeneration: number | null = null,
+): Promise<void> {
   return core.write(queueKeyForConnection(core, connectionId), () => {
     const now = core.iso();
     const row = getConnectionRow(core, connectionId);
@@ -98,6 +105,11 @@ export function recordThreadsRepair(core: StoreCore, connectionId: string, gener
       now, connectionId,
     );
     raiseGenerationInTxn(core, row.agent_id, generation, now);
+    const swap = getSwapTarget(core, row.agent_id);
+    if (swap && fromGeneration !== null && isGeneration(generation) && swapBaseGenerationOf(swap) === fromGeneration) {
+      core.stmt('UPDATE persistent_agent_connections SET remote_json = ?, updated_at = ? WHERE id = ?')
+        .run(mergeRemoteJson(swap.remote_json, { [SWAP_BASE_GENERATION_KEY]: generation }), now, swap.id);
+    }
     return { result: undefined, emits: [a('connection', row.agent_id)] };
   });
 }

@@ -11,7 +11,10 @@
  * - Replace: the new connection is created over protocol 1 on this machine (ConnectionService.switchConnection,
  *   unchanged), and waits for evidence that it works (awaiting_verify). Once it is verified, the swap goes to
  *   'activating' and asks the directory to replace (POST /agents/:id/replace, named by a clientOpId derived from
- *   the swap target, so a resume after a crash or a lost answer gets the original answer). Accepted: the new row
+ *   the swap target, so a resume after a crash or a lost answer gets the original answer). The compare-and-set
+ *   names the generation the swap was STARTED under (recorded on the target), never one the feed raised since: a
+ *   change another computer made while the new connection was pairing makes this replace lose, and the feed
+ *   already fails a swap whose agent another computer replaced or disconnected. Accepted: the new row
  *   becomes current and the old one is retired; the directory revokes the old connection and writes the system
  *   record. Refused because another machine changed the agent first (generation_conflict), or the connection
  *   cannot be used: this machine fails the swap and revokes the connection it had just created (protocol 1: the
@@ -28,10 +31,11 @@
 import { randomUUID } from 'node:crypto';
 import type { LoggerLike } from '../../../orchestrator/types';
 import {
+  REPLACE_LOST_COPY,
   THREADS_REPLACE_FROM,
   type PersistentAgentStore,
 } from '../../../orchestrator/persistentAgents/persistentAgentStore';
-import type { AgentRow, ConnectionRow } from '../../../orchestrator/persistentAgents/rows';
+import { swapBaseGenerationOf, type AgentRow, type ConnectionRow } from '../../../orchestrator/persistentAgents/rows';
 import type { DisconnectOutcome } from '../../../orchestrator/persistentAgentsBridge';
 import { AgentNotFoundError, AgentNotSendableError } from '../errors';
 import { ConnectorError } from '../connectorErrors';
@@ -46,8 +50,8 @@ import {
 import { THREADS_ACTION_COPY, threadsActionError } from './threadsErrors';
 import { errorName, pinnedTo, threadsWorkGate, type ThreadsWorkPauseReason } from './threadsWork';
 
-/** The reason a replace another machine won leaves on the swap. */
-export const REPLACE_LOST_COPY = 'Another computer changed this agent first.';
+/** The reason a replace another machine won leaves on the swap (kept by the store, which also writes it). */
+export { REPLACE_LOST_COPY };
 
 export type AgentLifecycleStore = Pick<
   PersistentAgentStore,
@@ -215,7 +219,8 @@ export class AgentLifecycle {
     let generation: number;
     try {
       const res = await transport.replaceAgent(agent.id, {
-        clientOpId: replaceOpId(n), expectGeneration: agent.relay_generation, newConnectionId: row.remote_id,
+        clientOpId: replaceOpId(n), expectGeneration: swapBaseGenerationOf(row) ?? agent.relay_generation,
+        newConnectionId: row.remote_id,
       }, pinnedTo(gate.identity));
       generation = res.generation;
     } catch (err) {
@@ -240,7 +245,10 @@ export class AgentLifecycle {
       || err.kind === 'not_found' || err.kind === 'gone';
     if (!lost) return { outcome: 'retry', code: err.code, retryAfterMs: err.retryAfterMs };
     await this.noteConflictGeneration(n.agent_id, err);
-    await this.deps.store.failSwap(n.id, REPLACE_LOST_COPY, { revokeNew: true, fromStates: ['activating'] });
+    // Revoke only a candidate this call failed: one the feed promoted (or failed) meanwhile is not this call's.
+    if (!(await this.deps.store.failSwap(n.id, REPLACE_LOST_COPY, { revokeNew: true, fromStates: ['activating'] }))) {
+      return { outcome: 'skipped' };
+    }
     try {
       await this.deps.revokeUnregistered(n.id);
     } catch (revokeErr) {
@@ -277,7 +285,7 @@ export class AgentLifecycle {
       if (isThreadsTransportError(err)) await this.noteConflictGeneration(agentId, err);
       throw threadsActionError(err);
     }
-    await this.deps.store.recordThreadsRepair(cur.id, res.generation, this.nowIso());
+    await this.deps.store.recordThreadsRepair(cur.id, res.generation, this.nowIso(), agent.relay_generation);
     this.deps.logger.info('[persistent-agents] connection re-paired through the directory', { agentId, generation: res.generation });
     return { connectionId: cur.id, generation: res.generation, pairingCode: res.pairingCode, token: res.token ?? null };
   }

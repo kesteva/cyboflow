@@ -108,7 +108,7 @@ export type { OrderedThreadMessage, ThreadHistoryState, ThreadMessagePage } from
 export type { ClaimedPost, NewPostInput, SettlePostOutcome, SettlePostResult } from './store/postWrites';
 export type { AgentToRegister } from './store/directoryWrites';
 export { HANDLE_CONFLICT_COPY } from './store/directoryWrites';
-export { THREADS_REPLACE_FROM } from './store/lifecycleWrites';
+export { REPLACE_LOST_COPY, THREADS_REPLACE_FROM } from './store/lifecycleWrites';
 
 export type PersistentAgentStoreOptions = StoreCoreOptions;
 
@@ -570,8 +570,8 @@ export class PersistentAgentStore {
   }
 
   /** The directory re-paired the connection: pending again, pairing facts cleared, new generation. */
-  recordThreadsRepair(connectionId: string, generation: number, issuedAt: string): Promise<void> {
-    return lifecycleWrites.recordThreadsRepair(this.core, connectionId, generation, issuedAt);
+  recordThreadsRepair(connectionId: string, generation: number, issuedAt: string, fromGeneration: number | null = null): Promise<void> {
+    return lifecycleWrites.recordThreadsRepair(this.core, connectionId, generation, issuedAt, fromGeneration);
   }
 
   /** Due disconnects whose revoke goes through the directory. */

@@ -558,6 +558,19 @@ export function parseRemote(json: string | null): Record<string, unknown> {
   }
 }
 
+/**
+ * The remote_json key of a swap target that holds the agent's directory generation when the swap began: a
+ * replace through the directory is a compare-and-set on it, so a change another computer made while the new
+ * connection was pairing makes the replace lose instead of overwriting that change.
+ */
+export const SWAP_BASE_GENERATION_KEY = 'swapBaseGeneration';
+
+/** The directory generation a swap target was started under (null when none was recorded). */
+export function swapBaseGenerationOf(row: Pick<ConnectionRow, 'remote_json'>): number | null {
+  const v = parseRemote(row.remote_json)[SWAP_BASE_GENERATION_KEY];
+  return typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 ? v : null;
+}
+
 /** remote_status_json {status, at} → RemoteStatus | null. */
 export function parseRemoteStatus(json: string | null): RemoteStatus | null {
   if (!json) return null;

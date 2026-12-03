@@ -23,10 +23,11 @@ import {
 import { PERSISTENT_AGENT_HANDLE_RE, isOneOf } from '../../../../../shared/types/persistentAgents';
 import { AgentNotFoundError, HandleTakenError, InvalidAgentInputError } from '../errors';
 import { parseRemote, type AgentRow, type ConnectionRow, type ThreadsIdentity } from '../rows';
-import { MAX_ERROR_CHARS, a, mergeRemoteJson, type StoreCore } from './storeCore';
+import { MAX_ERROR_CHARS, a, failSwapInTxn, mergeRemoteJson, type StoreCore } from './storeCore';
 import { ensureHomeThreadInTxn } from './threadWrites';
 import { cut } from './sanitize';
-import { getAgentRow } from './reads';
+import { getAgentRow, getSwapTarget } from './reads';
+import { REPLACE_LOST_COPY, THREADS_REPLACE_FROM } from './lifecycleWrites';
 
 /** Shown on an adopted agent whose directory handle another agent on this machine already uses. */
 export const HANDLE_PLACEHOLDER_COPY =
@@ -350,6 +351,9 @@ export function adoptAgentInTxn(core: StoreCore, identity: ThreadsIdentity, agen
  * - Another connection is now the agent's (replaced elsewhere, or this machine's own replace whose answer was
  *   lost): the current row is retired (revoked by the directory) and the row for that connection becomes current,
  *   inserted as a mirror when this machine has none. The summary itself is mirrored afterwards.
+ * - Either way, a swap this machine has waiting for its replace (a new connection it created, not the one the
+ *   directory now names) lost to that change: it fails in this transaction and its connection, which the
+ *   directory never took, is queued for the protocol-1 revoke. Replacing it later would overwrite the change.
  */
 export function applyDirectoryChangesInTxn(
   core: StoreCore, before: AgentRow, agent: DirectoryAgentView, now: string, identity: ThreadsIdentity,
@@ -375,6 +379,9 @@ export function applyDirectoryChangesInTxn(
   const cur = core.stmt('SELECT * FROM persistent_agent_connections WHERE agent_id = ? AND is_current = 1').get(before.id) as
     ConnectionRow | undefined;
   const c = agent.connection;
+  const reported = c === null ? null
+    : c && typeof c.connectionId === 'string' && c.connectionId !== '' ? c.connectionId : undefined;
+  if (reported !== undefined) failSupersededSwapInTxn(core, before.id, cur, reported, now);
   if (c === null) {
     if (cur && cur.remote_id !== null) {
       core.stmt(
@@ -403,5 +410,27 @@ export function applyDirectoryChangesInTxn(
     ).run(now, known.id);
   } else {
     insertMirrorConnectionInTxn(core, identity, before.id, c, now);
+  }
+}
+
+/**
+ * The directory reports `reported` (null: no connection) as the agent's connection while this machine has a swap
+ * waiting to replace it with another one. When the report is a change (a different connection than the current
+ * row, or a disconnect of a live one), another computer changed the agent first: the swap fails as a lost replace
+ * and its connection is queued for the protocol-1 revoke. A report of the swap's own connection is this machine's
+ * replace (its answer lost), promoted by the caller; a report of the unchanged current connection changes nothing.
+ */
+function failSupersededSwapInTxn(
+  core: StoreCore, agentId: string, cur: ConnectionRow | undefined, reported: string | null, now: string,
+): void {
+  const swap = getSwapTarget(core, agentId);
+  if (!swap || !(THREADS_REPLACE_FROM as readonly string[]).includes(swap.swap_state ?? '') || swap.remote_id === null
+    || swap.remote_id === reported) {
+    return;
+  }
+  const changed = reported === null ? cur !== undefined && cur.state !== 'revoked' : cur?.remote_id !== reported;
+  if (!changed) return;
+  if (failSwapInTxn(core, swap, REPLACE_LOST_COPY, true, now)) {
+    core.logger?.info('[persistent-agents] a pending replace lost to a change another computer made', { connectionId: swap.id });
   }
 }
