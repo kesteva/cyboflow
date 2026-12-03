@@ -78,6 +78,8 @@ describe('MemberPopover', () => {
     fireEvent.click(screen.getByTestId('member-remove'));
     expect(removeMutate).not.toHaveBeenCalled();
     expect(screen.getByText('Remove Muse from this thread?')).toBeInTheDocument();
+    expect(screen.getByText(/Messages not yet delivered to Muse are withdrawn/)).toBeInTheDocument();
+    expect(screen.getByText(/What it has already read cannot be taken back/)).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Remove' }));
     await waitFor(() => expect(removeMutate).toHaveBeenCalledWith({ threadId: 'th_g', agentId: 'a2' }));
     await waitFor(() => expect(onClose).toHaveBeenCalled());

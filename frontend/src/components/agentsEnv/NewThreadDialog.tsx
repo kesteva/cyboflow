@@ -10,12 +10,9 @@ import { THREAD_TITLE_MAX_CHARS } from '../../../../shared/types/relayProtocol';
 import { useNavigationStore } from '../../stores/navigationStore';
 import { usePersistentAgentsStore } from '../../stores/persistentAgentsStore';
 import { defaultThreadTitle, validateThreadTitle } from './agentsEnvFormat';
-import { THREAD_JOIN_CONSENT, failureCopyAndUnlock } from './agentsVocabulary';
+import { MEMBER_LIMIT_HINT, THREAD_JOIN_CONSENT, failureCopyAndUnlock } from './agentsVocabulary';
 import { VendorAvatar } from './VendorAvatar';
 import type { AgentViewT } from './types';
-
-/** Shown under the list once it holds as many agents as a thread can. */
-export const MEMBER_LIMIT_HINT = `A thread has at most ${PERSISTENT_AGENT_MAX_THREAD_MEMBERS} agents.`;
 
 function NewThreadForm({
   agents,

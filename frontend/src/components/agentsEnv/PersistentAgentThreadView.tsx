@@ -5,6 +5,7 @@ import { EmptyStrip, GhostButton } from '../landing/QueuePrimitives';
 import { useNow } from '../../hooks/useNow';
 import { THREAD_PAGE_SIZE, usePersistentAgentsStore } from '../../stores/persistentAgentsStore';
 import { AgentMessageBubble } from './AgentMessageBubble';
+import { ManageMembersDialog } from './ManageMembersDialog';
 import { ThreadBanner } from './ThreadBanner';
 import { ThreadComposer } from './ThreadComposer';
 import { ThreadHeader } from './ThreadHeader';
@@ -41,6 +42,7 @@ export function PersistentAgentThreadView({
   const resendPost = usePersistentAgentsStore((s) => s.resendPost);
   const now = useNow(30_000);
   const [reloadKey, setReloadKey] = useState(0);
+  const [addMemberOpen, setAddMemberOpen] = useState(false);
   const [resendError, setResendError] = useState<string | null>(null);
   // null = following the newest messages; else the window starts at this message and stays put as new ones arrive.
   const [historyAnchorId, setHistoryAnchorId] = useState<string | null>(null);
@@ -198,7 +200,9 @@ export function PersistentAgentThreadView({
         onBack={onBack}
         onOpenPairing={onOpenPairing}
         onReconnect={onReconnect}
+        onAddMember={() => setAddMemberOpen(true)}
       />
+      <ManageMembersDialog isOpen={addMemberOpen} thread={summary} onClose={() => setAddMemberOpen(false)} />
       <ThreadBanner members={memberAgents} onOpenPairing={onOpenPairing} onReconnect={onReconnect} />
       {notices.map((n) => (
         <div

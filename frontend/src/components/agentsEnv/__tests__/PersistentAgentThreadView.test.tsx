@@ -230,6 +230,23 @@ describe('PersistentAgentThreadView', () => {
     expect(screen.getByTestId('thread-continue')).toBeInTheDocument();
   });
 
+  it('the thread menu\'s Add member… opens the add dialog for that thread', async () => {
+    listThreads(
+      makeThread({
+        id: 'th_g',
+        kind: 'group',
+        title: 'Launch plan',
+        homeAgentId: null,
+        members: [makeMember(), makeMember({ agentId: 'a2', handle: 'muse', displayName: 'Muse', vendor: 'meta-muse' })],
+      }),
+    );
+    getThreadQuery.mockResolvedValue(page([mk(1, { threadId: 'th_g' })], { threadId: 'th_g', agentId: 'th_g' }));
+    await mount('th_g');
+    fireEvent.click(await screen.findByTestId('thread-menu'));
+    fireEvent.click(await screen.findByText('Add member…'));
+    expect(await screen.findByTestId('add-member-dialog')).toBeInTheDocument();
+  });
+
   it('a post in a group thread carries the agents it names, and none when it names nobody', async () => {
     listThreads(
       makeThread({

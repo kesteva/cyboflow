@@ -7,6 +7,7 @@ import {
   type PersistentAgentsErrorCode,
   type BridgeTransport,
   type ThreadGapReason,
+  PERSISTENT_AGENT_MAX_THREAD_MEMBERS,
 } from '../../../../shared/types/persistentAgents';
 
 export interface VendorMeta {
@@ -203,3 +204,6 @@ export const THREAD_JOIN_CONSENT =
 export function removeMemberCopy(name: string): string {
   return `Messages not yet delivered to ${name} are withdrawn, and it stops getting this thread's messages. What it has already read cannot be taken back.`;
 }
+
+/** Shown when a thread already has as many agents as it can. */
+export const MEMBER_LIMIT_HINT = `A thread has at most ${PERSISTENT_AGENT_MAX_THREAD_MEMBERS} agents.`;

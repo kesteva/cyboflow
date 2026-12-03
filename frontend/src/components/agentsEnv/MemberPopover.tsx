@@ -3,7 +3,7 @@ import { Button } from '../ui/Button';
 import { ConfirmDialog } from '../ConfirmDialog';
 import { usePersistentAgentsStore } from '../../stores/persistentAgentsStore';
 import { MemberControls } from './MemberControls';
-import { MEMBER_NOT_HERE_COPY, failureCopyAndUnlock } from './agentsVocabulary';
+import { MEMBER_NOT_HERE_COPY, failureCopyAndUnlock, removeMemberCopy } from './agentsVocabulary';
 import type { AgentViewT, ThreadMemberT } from './types';
 
 /**
@@ -95,7 +95,7 @@ export function MemberPopover({
         onClose={() => setConfirming(false)}
         onConfirm={() => void doRemove()}
         title={`Remove ${name} from this thread?`}
-        message={`${name} stops getting this thread's messages. What it has already read cannot be taken back.`}
+        message={removeMemberCopy(name)}
         confirmText="Remove"
       />
     </div>
