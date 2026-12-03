@@ -1,9 +1,10 @@
 import { useState } from 'react';
 import { Info } from 'lucide-react';
-import { deriveSendLabel, type ConnectionState } from '../../../../shared/types/persistentAgents';
+import type { ConnectionState } from '../../../../shared/types/persistentAgents';
 import { GhostButton } from '../landing/QueuePrimitives';
 import { formatClock, linkParts } from './agentsEnvFormat';
-import type { ThreadMessage } from './types';
+import { deriveMessageMarkers, deriveMessageReceipt, systemNoteText } from './threadDerive';
+import type { ThreadMessage, ThreadStatusT } from './types';
 
 /**
  * One message in an agent thread.
@@ -22,27 +23,41 @@ const TONE_CLASS = {
   error: 'text-status-error',
 } as const;
 
-/** Outbound receipt line: the truthful send state, never "read" or "seen". */
+/**
+ * Receipt line of the user's own post: the truthful state of the post and of its delivery, never "read" or "seen".
+ * A failed post gives its reason and an outcome-unknown one explains itself; both can be sent again.
+ */
 export function ReceiptLabel({
   message,
   connectionState,
+  threadStatus = null,
   now,
+  onResend,
 }: {
   message: ThreadMessage;
   connectionState: ConnectionState | null;
+  threadStatus?: ThreadStatusT | null;
   now: number;
+  onResend?: (messageId: string) => void;
 }): React.JSX.Element | null {
-  const r = deriveSendLabel(message, connectionState, new Date(now));
+  const r = deriveMessageReceipt(message, { connectionState, threadStatus, now: new Date(now) });
   if (r.label === '') return null;
   const at = r.at !== null ? formatClock(r.at, new Date(now)) : '';
   return (
-    <span
-      data-testid={`receipt-${message.id}`}
-      title={message.lastError ?? undefined}
-      className={TONE_CLASS[r.tone]}
-    >
-      {at !== '' ? `${r.label} ${at}` : r.label}
-    </span>
+    <>
+      <span
+        data-testid={`receipt-${message.id}`}
+        title={r.detail ?? message.lastError ?? undefined}
+        className={TONE_CLASS[r.tone]}
+      >
+        {at !== '' ? `${r.label} ${at}` : r.label}
+      </span>
+      {r.canResend && onResend !== undefined && (
+        <GhostButton data-testid={`resend-${message.id}`} onClick={() => onResend(message.id)}>
+          Resend
+        </GhostButton>
+      )}
+    </>
   );
 }
 
@@ -81,8 +96,8 @@ export function LinkList({ links }: { links: ReadonlyArray<{ url: string }> }): 
   );
 }
 
-/** A note cyboflow or the Bridge wrote into the thread (swap note, expired-message note). Plain text. */
-export function SystemNote({ message }: { message: ThreadMessage }): React.JSX.Element {
+/** A note cyboflow or the Bridge wrote into the thread (pairing, membership, a digest, an expired-message note). Plain text. */
+export function SystemNote({ message, text }: { message: ThreadMessage; text: string }): React.JSX.Element {
   return (
     <div
       data-testid={`message-${message.id}`}
@@ -90,7 +105,7 @@ export function SystemNote({ message }: { message: ThreadMessage }): React.JSX.E
       className="flex items-start justify-center gap-1.5 text-center text-[11px] text-text-tertiary"
     >
       <Info className="mt-0.5 h-3 w-3 shrink-0" aria-hidden />
-      <span className="min-w-0 whitespace-pre-wrap break-words">{message.body}</span>
+      <span className="min-w-0 whitespace-pre-wrap break-words">{text}</span>
     </div>
   );
 }
@@ -100,17 +115,33 @@ export function AgentMessageBubble({
   agentName,
   connectionState,
   now,
+  threadStatus = null,
+  onResend,
+  nameOf = () => null,
 }: {
   message: ThreadMessage;
+  /** Fallback sender name for a record whose agent this machine has no row for. */
   agentName: string;
   connectionState: ConnectionState | null;
   now: number;
+  /** What the thread said about this machine's ability to post; a pending post says why it waits. */
+  threadStatus?: ThreadStatusT | null;
+  /** Resend a failed post or one whose outcome is unknown. Without it no Resend button shows. */
+  onResend?: (messageId: string) => void;
+  /** Names an agent by id for system notes ("Muse joined the thread"). */
+  nameOf?: (agentId: string) => string | null;
 }): React.JSX.Element {
   const [expanded, setExpanded] = useState(false);
 
-  if (message.kind === 'system' || message.direction === 'local') return <SystemNote message={message} />;
+  if (message.kind === 'system' || message.direction === 'local') {
+    return <SystemNote message={message} text={systemNoteText(message, nameOf)} />;
+  }
 
-  const outbound = message.direction === 'out';
+  // Only the user is "outbound": sender.kind is authoritative (an agent, the relay and a moved message are not).
+  const outbound = message.sender.kind === 'user';
+  const senderName = message.sender.displayName ?? message.sender.handle ?? agentName;
+  const markers = deriveMessageMarkers(message, new Date(now));
+  const receipt = outbound ? deriveMessageReceipt(message, { connectionState, threadStatus, now: new Date(now) }) : null;
   const shown =
     message.body.length > BODY_COLLAPSE_AT && !expanded ? `${message.body.slice(0, BODY_COLLAPSE_AT)}…` : message.body;
   const links =
@@ -122,8 +153,8 @@ export function AgentMessageBubble({
       ? 'Brief'
       : null
     : message.kind === 'delivery_report'
-      ? `${agentName} reported a pull request`
-      : agentName;
+      ? `${senderName} reported a pull request`
+      : senderName;
 
   return (
     <div
@@ -150,10 +181,33 @@ export function AgentMessageBubble({
         {outbound && (
           <>
             <span aria-hidden>·</span>
-            <ReceiptLabel message={message} connectionState={connectionState} now={now} />
+            <ReceiptLabel
+              message={message}
+              connectionState={connectionState}
+              threadStatus={threadStatus}
+              now={now}
+              onResend={onResend}
+            />
           </>
         )}
+        {markers.map((m) => (
+          <span key={m.id} className="contents">
+            <span aria-hidden>·</span>
+            <span
+              data-testid={`marker-${m.id}-${message.id}`}
+              title={m.title ?? undefined}
+              className={TONE_CLASS[m.tone]}
+            >
+              {m.label}
+            </span>
+          </span>
+        ))}
       </div>
+      {receipt?.detail != null && (
+        <p data-testid={`receipt-detail-${message.id}`} className={`mt-0.5 break-words text-[11px] ${TONE_CLASS[receipt.tone]}`}>
+          {receipt.detail}
+        </p>
+      )}
     </div>
   );
 }

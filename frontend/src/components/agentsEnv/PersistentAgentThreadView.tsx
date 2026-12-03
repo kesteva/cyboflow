@@ -8,6 +8,7 @@ import { AgentMessageBubble } from './AgentMessageBubble';
 import { ThreadBanner } from './ThreadBanner';
 import { ThreadComposer } from './ThreadComposer';
 import { ThreadHeader } from './ThreadHeader';
+import { failureCopyAndUnlock } from './agentsVocabulary';
 import { composerLockReason, deriveThreadNotices } from './threadNotices';
 import type { AgentViewT, ThreadSummaryT } from './types';
 
@@ -52,8 +53,10 @@ export function PersistentAgentThreadView({
   const loadEarlier = usePersistentAgentsStore((s) => s.loadEarlier);
   const send = usePersistentAgentsStore((s) => s.send);
   const markRead = usePersistentAgentsStore((s) => s.markRead);
+  const resendPost = usePersistentAgentsStore((s) => s.resendPost);
   const now = useNow(30_000);
   const [reloadKey, setReloadKey] = useState(0);
+  const [resendError, setResendError] = useState<string | null>(null);
 
   // A one-member thread reads exactly as a conversation with that agent: its header, banner and composer.
   const onlyMember = summary !== null && summary.members.length === 1 ? summary.members[0] : null;
@@ -61,6 +64,16 @@ export function PersistentAgentThreadView({
     onlyMember !== null ? (agents.find((a) => a.id === onlyMember.agentId) ?? null) : null;
 
   useEffect(() => openThread(threadId), [openThread, threadId, reloadKey]);
+  useEffect(() => setResendError(null), [threadId]);
+
+  const onResend = useCallback(
+    async (messageId: string): Promise<void> => {
+      setResendError(null);
+      const res = await resendPost(messageId);
+      if (!res.ok) setResendError(failureCopyAndUnlock(res).copy);
+    },
+    [resendPost],
+  );
 
   const messages = thread?.messages ?? [];
   let latestOtherId: string | null = null;
@@ -119,6 +132,10 @@ export function PersistentAgentThreadView({
   const notices = deriveThreadNotices(summary, thread?.pageStatus ?? null);
   const lockedReason = composerLockReason(notices);
   const label = threadLabel(summary);
+  const memberName = (id: string): string | null => {
+    const m = summary.members.find((x) => x.agentId === id);
+    return m !== undefined ? (m.displayName ?? m.handle) : null;
+  };
   const isBridge = agent?.connection?.kind === 'bridge';
 
   return (
@@ -190,9 +207,17 @@ export function PersistentAgentThreadView({
             agentName={agent?.displayName ?? label}
             connectionState={agent?.connection?.state ?? null}
             now={now}
+            threadStatus={thread?.pageStatus ?? null}
+            onResend={(id) => void onResend(id)}
+            nameOf={memberName}
           />
         ))}
       </div>
+      {resendError !== null && (
+        <div role="alert" data-testid="thread-resend-error" className="border-t border-border-primary px-7 py-2 text-[11px] text-status-error">
+          {resendError}
+        </div>
+      )}
       {agent !== null ? (
         <ThreadComposer
           agent={agent}

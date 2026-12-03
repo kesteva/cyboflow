@@ -1,0 +1,154 @@
+import { describe, it, expect } from 'vitest';
+import {
+  THREAD_BAND_LEGACY,
+  THREAD_BAND_PENDING,
+  THREAD_DELIVERY_STATES,
+  THREAD_SKIP_REASONS,
+} from '../../../../../shared/types/persistentAgents';
+import {
+  deriveDeliveryLabel,
+  deriveMessageMarkers,
+  deriveMessageReceipt,
+  formatExpiresIn,
+  systemNoteText,
+} from '../threadDerive';
+import { makeDelivery, makeMessage, makeUserPost } from './fixtures';
+
+const NOW = new Date('2026-10-07T12:00:00Z');
+const ctx = { connectionState: 'verified' as const, threadStatus: null, now: NOW };
+
+describe('deriveDeliveryLabel', () => {
+  it('labels every delivery state with non-empty text and skipped reasons with their own', () => {
+    for (const state of THREAD_DELIVERY_STATES) {
+      expect(deriveDeliveryLabel(makeDelivery({ state }), 'verified').label, state).not.toBe('');
+    }
+    const seen = new Set<string>();
+    for (const reason of THREAD_SKIP_REASONS) {
+      seen.add(deriveDeliveryLabel(makeDelivery({ state: 'skipped', reason }), 'verified').label);
+    }
+    expect(seen.size).toBe(THREAD_SKIP_REASONS.length);
+  });
+
+  it('uses the pre-thread wording where a state existed', () => {
+    const label = (state: (typeof THREAD_DELIVERY_STATES)[number]): string =>
+      deriveDeliveryLabel(makeDelivery({ state }), 'verified').label;
+    expect(label('on_bridge')).toBe('On the bridge');
+    expect(label('picked_up')).toBe('Picked up');
+    expect(label('accepted')).toBe('Accepted');
+    expect(label('declined')).toBe('Declined');
+  });
+
+  it('a queued delivery waits on a revoked or unauthorised connection', () => {
+    const q = makeDelivery({ state: 'queued' });
+    expect(deriveDeliveryLabel(q, 'revoked').label).toBe('Waiting · agent disconnected');
+    expect(deriveDeliveryLabel(q, 'auth_failed').label).toBe('Waiting · reconnect to send');
+    expect(deriveDeliveryLabel(q, null).label).toBe('Queued');
+  });
+
+  it('a skipped delivery without a reason still says skipped', () => {
+    expect(deriveDeliveryLabel(makeDelivery({ state: 'skipped', reason: null }), null).label).toBe('Skipped');
+  });
+});
+
+describe('deriveMessageReceipt', () => {
+  it('has no receipt for anything but the user\'s own post', () => {
+    expect(deriveMessageReceipt(makeMessage(), ctx).label).toBe('');
+  });
+
+  it('keeps the old send label for a pre-cut-over row', () => {
+    const m = makeUserPost({ band: THREAD_BAND_LEGACY, postState: null, sendState: 'on_bridge', deliveries: [] });
+    expect(deriveMessageReceipt(m, ctx).label).toBe('On the bridge');
+  });
+
+  it('pending reads Sending…; failed Not sent with its reason; outcome unknown can be resent', () => {
+    const pending = makeUserPost({ band: THREAD_BAND_PENDING, postState: 'pending', deliveries: [] });
+    expect(deriveMessageReceipt(pending, ctx)).toMatchObject({ label: 'Sending…', canResend: false });
+    const failed = makeUserPost({ postState: 'failed', lastError: 'Too long', deliveries: [] });
+    expect(deriveMessageReceipt(failed, ctx)).toMatchObject({ label: 'Not sent', detail: 'Too long', canResend: true, tone: 'error' });
+    const unknown = makeUserPost({ postState: 'outcome_unknown', deliveries: [] });
+    expect(deriveMessageReceipt(unknown, ctx)).toMatchObject({ label: 'Outcome unknown', canResend: true });
+  });
+
+  it('a pending post whose sequenced copy has a delivery still reads from its post state first', () => {
+    const m = makeUserPost({ postState: 'pending', band: THREAD_BAND_PENDING, deliveries: [makeDelivery({ state: 'picked_up' })] });
+    expect(deriveMessageReceipt(m, ctx).label).toBe('Sending…');
+  });
+
+  it('a single delivery decides a posted record; several use the receipt; all skipped reads Skipped', () => {
+    const one = makeUserPost({ deliveries: [makeDelivery({ state: 'accepted' })] });
+    expect(deriveMessageReceipt(one, ctx).label).toBe('Accepted');
+    const many = makeUserPost({
+      deliveries: [makeDelivery({ state: 'picked_up' }), makeDelivery({ agentId: 'a2', state: 'picked_up' })],
+      receipt: { pickedUp: 2, of: 2, skipped: 0 },
+    });
+    expect(deriveMessageReceipt(many, ctx)).toMatchObject({ label: 'Picked up by 2 of 2', tone: 'success' });
+    const none = makeUserPost({
+      deliveries: [makeDelivery({ state: 'skipped', reason: 'removed' }), makeDelivery({ agentId: 'a2', state: 'skipped', reason: 'removed' })],
+      receipt: { pickedUp: 0, of: 0, skipped: 2 },
+    });
+    expect(deriveMessageReceipt(none, ctx).label).toBe('Skipped');
+  });
+
+  it('never says read, seen or delivered', () => {
+    for (const state of THREAD_DELIVERY_STATES) {
+      const r = deriveMessageReceipt(makeUserPost({ deliveries: [makeDelivery({ state, reason: state === 'skipped' ? 'rejected' : null })] }), ctx);
+      expect(r.label).not.toMatch(/\b(read|seen|delivered)\b/i);
+    }
+  });
+});
+
+describe('deriveMessageMarkers', () => {
+  it('has none for a pre-cut-over row or a pending post', () => {
+    expect(deriveMessageMarkers(makeMessage(), NOW)).toEqual([]);
+    expect(deriveMessageMarkers(makeMessage({ band: THREAD_BAND_PENDING, recordId: 'rec_1' }), NOW)).toEqual([]);
+  });
+
+  it('a record with no expiry is kept; one with an expiry counts down; an expired one says so', () => {
+    const ids = (expiresAt: string | null): string[] =>
+      deriveMessageMarkers(makeMessage({ recordId: 'rec_1', expiresAt }), NOW).map((m) => m.id);
+    expect(ids(null)).toEqual(['kept']);
+    expect(ids(new Date(NOW.getTime() + 3_600_000).toISOString())).toEqual(['expires']);
+    expect(ids(new Date(NOW.getTime() - 1).toISOString())).toEqual(['expired']);
+    expect(ids('not a date')).toEqual([]);
+  });
+
+  it('not in your account replaces the kept and expiry markers', () => {
+    expect(deriveMessageMarkers(makeMessage({ recordId: 'rec_1', notInAccount: true }), NOW).map((m) => m.id)).toEqual(['not_in_account']);
+  });
+
+  it('held beats released; moved sits beside them', () => {
+    expect(deriveMessageMarkers(makeMessage({ held: true, digested: true }), NOW).map((m) => m.id)).toEqual(['held']);
+    expect(deriveMessageMarkers(makeMessage({ digested: true, movedByUser: true }), NOW).map((m) => m.id)).toEqual(['digested', 'moved']);
+  });
+});
+
+describe('formatExpiresIn', () => {
+  it('counts down in the largest sensible unit', () => {
+    expect(formatExpiresIn(10 * 60_000)).toBe('Expires within the hour');
+    expect(formatExpiresIn(3_600_000)).toBe('Expires in 1 hour');
+    expect(formatExpiresIn(5 * 3_600_000)).toBe('Expires in 5 hours');
+    expect(formatExpiresIn(47 * 3_600_000)).toBe('Expires in 47 hours');
+    expect(formatExpiresIn(7 * 86_400_000)).toBe('Expires in 7 days');
+  });
+});
+
+describe('systemNoteText', () => {
+  const none = (): string | null => null;
+  it('falls back to the body for a note without a typed payload', () => {
+    expect(systemNoteText(makeMessage({ kind: 'system', body: 'Paired.' }), none)).toBe('Paired.');
+  });
+
+  it('writes each typed code', () => {
+    const t = (system: NonNullable<ReturnType<typeof makeMessage>['system']>): string =>
+      systemNoteText(makeMessage({ kind: 'system', body: '', systemCode: system.code, system }), (id) => (id === 'a2' ? 'Muse' : null));
+    expect(t({ code: 'member_joined', agentId: 'a2', shareLast: 0 })).toBe('Muse joined the thread');
+    expect(t({ code: 'member_left', agentId: 'a9' })).toBe('An agent left the thread');
+    expect(t({ code: 'pairing_completed', connectionId: 'c', client: null })).toBe('Pairing completed');
+    expect(t({ code: 'pair_confirmed', connectionId: 'c' })).toBe('Pairing confirmed');
+    expect(t({ code: 'connection_replaced', fromConnectionId: 'a', toConnectionId: 'b', generation: 2 })).toBe('The connection was replaced');
+    expect(t({ code: 'connection_repaired', connectionId: 'c', generation: 2 })).toBe('The connection was repaired');
+    expect(t({ code: 'connection_disconnected', connectionId: 'c' })).toBe('The agent was disconnected');
+    expect(t({ code: 'moved', recordId: 'r', toThreadId: 'th' })).toBe('A message was moved to another thread');
+    expect(t({ code: 'digest', reason: 'join', round: 1, recordIds: [], forAgentId: 'a2', part: 1, parts: 1 })).toBe('Held messages released');
+  });
+});

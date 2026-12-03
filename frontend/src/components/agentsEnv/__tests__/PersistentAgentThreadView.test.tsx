@@ -12,6 +12,7 @@ let getThreadQuery: ReturnType<typeof vi.fn>;
 let listThreadsQuery: ReturnType<typeof vi.fn>;
 let markReadMutate: ReturnType<typeof vi.fn>;
 let sendMutate: ReturnType<typeof vi.fn>;
+let resendMutate: ReturnType<typeof vi.fn>;
 let threadSubscribe: ReturnType<typeof vi.fn>;
 let threadUnsub: ReturnType<typeof vi.fn>;
 let listAgentsQuery: ReturnType<typeof vi.fn>;
@@ -28,6 +29,7 @@ vi.mock('../../../trpc/client', () => ({
         noteThreadOpen: { mutate: vi.fn().mockResolvedValue({ ok: true }) },
         markRead: { get mutate() { return markReadMutate; } },
         send: { get mutate() { return sendMutate; } },
+        resendPost: { get mutate() { return resendMutate; } },
         onAgentsChanged: { subscribe: vi.fn().mockReturnValue({ unsubscribe: vi.fn() }) },
         onThreadEvent: { get subscribe() { return threadSubscribe; } },
       },
@@ -76,6 +78,7 @@ beforeEach(() => {
   getThreadQuery = vi.fn().mockResolvedValue(page([mk(1)]));
   markReadMutate = vi.fn().mockResolvedValue({ unread: 0 });
   sendMutate = vi.fn().mockResolvedValue({ ok: true, messageId: 'x' });
+  resendMutate = vi.fn().mockResolvedValue({ ok: true });
   listAgentsQuery = vi.fn().mockResolvedValue([makeAgent({ unreadCount: 2 })]);
   listThreadsQuery = vi.fn().mockResolvedValue([makeThread({ unreadCount: 2 })]);
   threadSubscribe = vi.fn().mockImplementation((_i: { threadId: string }, h: { onData: (e: ThreadEvent) => void }) => {
@@ -205,6 +208,39 @@ describe('PersistentAgentThreadView', () => {
     fireEvent.change(await screen.findByTestId('thread-composer-input'), { target: { value: 'hello there' } });
     fireEvent.click(screen.getByTestId('thread-send'));
     await waitFor(() => expect(sendMutate).toHaveBeenCalledWith({ threadId: 'a1', text: 'hello there' }));
+  });
+
+  it('Resend on a failed post resends it by message id; a refusal is shown', async () => {
+    getThreadQuery.mockResolvedValue(
+      page([mk(1), mine(2, { id: 'bad', body: 'lost', postState: 'failed', lastError: 'This thread was deleted.', deliveries: [] })]),
+    );
+    await mount();
+    expect(await screen.findByTestId('receipt-bad')).toHaveTextContent('Not sent');
+    expect(screen.getByTestId('receipt-detail-bad')).toHaveTextContent('This thread was deleted.');
+    resendMutate.mockResolvedValue({ ok: false, error: 'not_signed_in', message: 'Sign in to cyboflow cloud to do this.' });
+    fireEvent.click(screen.getByTestId('resend-bad'));
+    await waitFor(() => expect(resendMutate).toHaveBeenCalledWith({ messageId: 'bad' }));
+    expect(await screen.findByTestId('thread-resend-error')).toHaveTextContent('Sign in to cyboflow cloud');
+  });
+
+  it('an outcome-unknown post shows Resend and the explanation', async () => {
+    getThreadQuery.mockResolvedValue(page([mine(1, { id: 'ou', postState: 'outcome_unknown', deliveries: [] })]));
+    await mount();
+    expect(await screen.findByTestId('receipt-ou')).toHaveTextContent('Outcome unknown');
+    fireEvent.click(screen.getByTestId('resend-ou'));
+    await waitFor(() => expect(resendMutate).toHaveBeenCalledWith({ messageId: 'ou' }));
+    expect(screen.queryByTestId('thread-resend-error')).toBeNull();
+  });
+
+  it('a pending post says why it waits while threads are paused', async () => {
+    getThreadQuery.mockResolvedValue(
+      page(
+        [mine(1, { id: 'wait', band: THREAD_BAND_PENDING, orderKey: threadOrderKey(THREAD_BAND_PENDING, 1), postState: 'pending', seq: null, epoch: null, deliveries: [] })],
+        { status: 'paused' },
+      ),
+    );
+    await mount();
+    expect(await screen.findByTestId('receipt-wait')).toHaveTextContent('Waiting · threads paused');
   });
 
   it('renders nothing for a thread the list does not have', async () => {

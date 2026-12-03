@@ -1,7 +1,8 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, fireEvent } from '@testing-library/react';
+import { cleanup, render, screen, fireEvent } from '@testing-library/react';
 import { AgentMessageBubble } from '../AgentMessageBubble';
-import { makeMessage } from './fixtures';
+import { THREAD_BAND_PENDING, THREAD_BAND_SEQUENCED, threadOrderKey } from '../../../../../shared/types/persistentAgents';
+import { makeDelivery, makeMessage, makeUserPost } from './fixtures';
 import { formatClock } from '../agentsEnvFormat';
 
 const NOW = Date.parse('2026-10-07T12:00:00Z');
@@ -10,9 +11,17 @@ function renderBubble(over: Parameters<typeof makeMessage>[0], state: 'verified'
   return render(<AgentMessageBubble message={makeMessage(over)} agentName="My dot" connectionState={state} now={NOW} />);
 }
 
+/** A pre-cut-over row the user wrote: band 0, the old send fields, the user as sender. */
+const legacyOut = (over: Parameters<typeof makeMessage>[0]): Parameters<typeof makeMessage>[0] => ({
+  direction: 'out',
+  author: 'user',
+  sender: { kind: 'user', agentId: null, handle: null, displayName: null },
+  ...over,
+});
+
 describe('AgentMessageBubble', () => {
   it('an outbound message shows its receipt; an inbound one has none', () => {
-    renderBubble({ id: 'o1', direction: 'out', author: 'user', sendState: 'on_bridge' });
+    renderBubble(legacyOut({ id: 'o1', sendState: 'on_bridge' }));
     expect(screen.getByTestId('receipt-o1')).toHaveTextContent('On the bridge');
   });
 
@@ -23,21 +32,21 @@ describe('AgentMessageBubble', () => {
 
   it('Picked up shows the clock time', () => {
     const pickedUpAt = '2026-10-07T11:30:00.000Z';
-    renderBubble({ id: 'o2', direction: 'out', author: 'user', sendState: 'on_bridge', pickedUpAt });
+    renderBubble(legacyOut({ id: 'o2', sendState: 'on_bridge', pickedUpAt }));
     expect(screen.getByTestId('receipt-o2')).toHaveTextContent(`Picked up ${formatClock(pickedUpAt, new Date(NOW))}`);
   });
 
   it('an accepted brief reads Accepted and a declined one Declined', () => {
-    const { unmount } = renderBubble({ id: 'b1', direction: 'out', author: 'user', kind: 'brief', sendState: 'on_bridge', remoteAck: 'acked' });
+    const { unmount } = renderBubble(legacyOut({ id: 'b1', kind: 'brief', sendState: 'on_bridge', remoteAck: 'acked' }));
     expect(screen.getByTestId('receipt-b1')).toHaveTextContent('Accepted');
     expect(screen.getByText('Brief')).toBeInTheDocument();
     unmount();
-    renderBubble({ id: 'b2', direction: 'out', author: 'user', kind: 'brief', sendState: 'on_bridge', remoteAck: 'declined' });
+    renderBubble(legacyOut({ id: 'b2', kind: 'brief', sendState: 'on_bridge', remoteAck: 'declined' }));
     expect(screen.getByTestId('receipt-b2')).toHaveTextContent('Declined');
   });
 
   it('a queued message to a revoked connection says it is waiting', () => {
-    renderBubble({ id: 'q', direction: 'out', author: 'user', sendState: 'queued' }, 'revoked');
+    renderBubble(legacyOut({ id: 'q', sendState: 'queued' }), 'revoked');
     expect(screen.getByTestId('receipt-q')).toHaveTextContent('Waiting · agent disconnected');
   });
 
@@ -114,5 +123,267 @@ describe('AgentMessageBubble', () => {
     });
     expect(screen.getByText('My dot reported a pull request')).toBeInTheDocument();
     expect(screen.getByText('github.com')).toBeInTheDocument();
+  });
+
+  describe('sender identity', () => {
+    it('names an agent\'s message by the sender on the message, falling back to the agent name given', () => {
+      const { unmount } = renderBubble({ sender: { kind: 'agent', agentId: 'a2', handle: 'muse', displayName: 'Muse' } });
+      expect(screen.getByText('Muse')).toBeInTheDocument();
+      expect(screen.queryByText('My dot')).toBeNull();
+      unmount();
+      renderBubble({ sender: { kind: 'agent', agentId: 'a2', handle: 'muse', displayName: null } });
+      expect(screen.getByText('muse')).toBeInTheDocument();
+      cleanup();
+      renderBubble({ sender: { kind: 'agent', agentId: 'a9', handle: null, displayName: null } });
+      expect(screen.getByText('My dot')).toBeInTheDocument();
+    });
+
+    it('a sender name with markup stays text', () => {
+      renderBubble({ sender: { kind: 'agent', agentId: 'a2', handle: null, displayName: '<img src=x onerror=alert(1)>' } });
+      const bubble = screen.getByTestId('message-m1');
+      expect(bubble.querySelector('img')).toBeNull();
+      expect(screen.getByText('<img src=x onerror=alert(1)>')).toBeInTheDocument();
+    });
+
+    it('a delivery report names its sender', () => {
+      renderBubble({
+        kind: 'delivery_report',
+        sender: { kind: 'agent', agentId: 'a2', handle: 'muse', displayName: 'Muse' },
+        delivery: { prUrl: 'https://github.com/o/r/pull/9', prDomain: 'github.com', summary: null, briefId: null },
+      });
+      expect(screen.getByText('Muse reported a pull request')).toBeInTheDocument();
+    });
+
+    it('only the user\'s own post is outbound, whatever the legacy direction says', () => {
+      renderBubble({ id: 'x', direction: 'out', sender: { kind: 'agent', agentId: 'a1', handle: null, displayName: null } });
+      expect(screen.getByTestId('message-x')).not.toHaveClass('ml-auto');
+      expect(screen.queryByTestId('receipt-x')).toBeNull();
+    });
+  });
+
+  describe('post state and delivery receipts', () => {
+    const cases: Array<[string, Parameters<typeof makeDelivery>[0], string]> = [
+      ['queued', { state: 'queued' }, 'Queued'],
+      ['on_bridge', { state: 'on_bridge' }, 'On the bridge'],
+      ['accepted', { state: 'accepted' }, 'Accepted'],
+      ['declined', { state: 'declined' }, 'Declined'],
+      ['held', { state: 'held' }, 'Held'],
+      ['expired', { state: 'expired' }, 'Expired'],
+      ['too_large', { state: 'too_large' }, 'Too large for the agent'],
+      ['skipped (disconnected)', { state: 'skipped', reason: 'disconnected' }, 'Skipped · agent disconnected'],
+      ['skipped (archived)', { state: 'skipped', reason: 'archived' }, 'Skipped · agent archived'],
+    ];
+    for (const [name, delivery, label] of cases) {
+      it(`a single ${name} delivery reads ${label}`, () => {
+        renderBubble(makeUserPost({ id: 'u1', deliveries: [makeDelivery(delivery)] }));
+        expect(screen.getByTestId('receipt-u1')).toHaveTextContent(label);
+      });
+    }
+
+    it('picked up shows the clock time of the pickup', () => {
+      const at = '2026-10-07T11:30:00.000Z';
+      renderBubble(makeUserPost({ id: 'u2', deliveries: [makeDelivery({ state: 'picked_up', at })] }));
+      expect(screen.getByTestId('receipt-u2')).toHaveTextContent(`Picked up ${formatClock(at, new Date(NOW))}`);
+    });
+
+    it('a queued delivery to a revoked connection says it is waiting', () => {
+      renderBubble(makeUserPost({ id: 'u3', deliveries: [makeDelivery({ state: 'queued' })] }), 'revoked');
+      expect(screen.getByTestId('receipt-u3')).toHaveTextContent('Waiting · agent disconnected');
+    });
+
+    it('a posted record whose deliveries are not synced yet reads Sent', () => {
+      renderBubble(makeUserPost({ id: 'u4', deliveries: [] }));
+      expect(screen.getByTestId('receipt-u4')).toHaveTextContent('Sent');
+    });
+
+    it('a pending local post reads Sending…, and has no Resend', () => {
+      renderBubble(
+        makeUserPost({
+          id: 'p1',
+          band: THREAD_BAND_PENDING,
+          seq: null,
+          epoch: null,
+          recordId: null,
+          orderKey: threadOrderKey(THREAD_BAND_PENDING, 1),
+          postState: 'pending',
+          deliveries: [],
+        }),
+      );
+      expect(screen.getByTestId('receipt-p1')).toHaveTextContent('Sending…');
+      expect(screen.queryByTestId('resend-p1')).toBeNull();
+    });
+
+    it('a pending post says why it waits when threads are paused, nobody is signed in, or the thread is another account\'s', () => {
+      const pending = makeUserPost({ id: 'p2', band: THREAD_BAND_PENDING, postState: 'pending', recordId: null, deliveries: [] });
+      for (const [status, text] of [
+        ['paused', 'Waiting · threads paused'],
+        ['not_signed_in', 'Waiting · sign in to send'],
+        ['other_account', 'Waiting · another account'],
+      ] as const) {
+        const { unmount } = render(
+          <AgentMessageBubble message={pending} agentName="My dot" connectionState="verified" now={NOW} threadStatus={status} />,
+        );
+        expect(screen.getByTestId('receipt-p2')).toHaveTextContent(text);
+        unmount();
+      }
+    });
+
+    it('a pending post being retried says Retrying…', () => {
+      renderBubble(
+        makeUserPost({
+          id: 'p3',
+          band: THREAD_BAND_PENDING,
+          postState: 'pending',
+          sendAttempts: 2,
+          nextAttemptAt: new Date(NOW + 60_000).toISOString(),
+          deliveries: [],
+        }),
+      );
+      expect(screen.getByTestId('receipt-p3')).toHaveTextContent('Retrying…');
+    });
+
+    it('a failed post reads Not sent with its reason and a Resend that resends it by id', () => {
+      const onResend = vi.fn();
+      render(
+        <AgentMessageBubble
+          message={makeUserPost({ id: 'f1', postState: 'failed', lastError: 'This thread was deleted.', deliveries: [] })}
+          agentName="My dot"
+          connectionState="verified"
+          now={NOW}
+          onResend={onResend}
+        />,
+      );
+      expect(screen.getByTestId('receipt-f1')).toHaveTextContent('Not sent');
+      expect(screen.getByTestId('receipt-detail-f1')).toHaveTextContent('This thread was deleted.');
+      fireEvent.click(screen.getByTestId('resend-f1'));
+      expect(onResend).toHaveBeenCalledWith('f1');
+    });
+
+    it('a failed post with no recorded reason still reads Not sent', () => {
+      renderBubble(makeUserPost({ id: 'f2', postState: 'failed', lastError: null, deliveries: [] }));
+      expect(screen.getByTestId('receipt-f2')).toHaveTextContent('Not sent');
+      expect(screen.queryByTestId('receipt-detail-f2')).toBeNull();
+    });
+
+    it('an outcome-unknown post says so, explains it, and offers Resend', () => {
+      const onResend = vi.fn();
+      render(
+        <AgentMessageBubble
+          message={makeUserPost({ id: 'ou', postState: 'outcome_unknown', deliveries: [] })}
+          agentName="My dot"
+          connectionState="verified"
+          now={NOW}
+          onResend={onResend}
+        />,
+      );
+      expect(screen.getByTestId('receipt-ou')).toHaveTextContent('Outcome unknown');
+      expect(screen.getByTestId('receipt-detail-ou')).toHaveTextContent('may not have arrived');
+      fireEvent.click(screen.getByTestId('resend-ou'));
+      expect(onResend).toHaveBeenCalledWith('ou');
+    });
+
+    it('shows no Resend button unless a handler is given', () => {
+      renderBubble(makeUserPost({ id: 'ou2', postState: 'outcome_unknown', deliveries: [] }));
+      expect(screen.queryByTestId('resend-ou2')).toBeNull();
+    });
+
+    it('several deliveries read as Picked up by N of M, skipped members left out', () => {
+      renderBubble(
+        makeUserPost({
+          id: 'g1',
+          deliveries: [
+            makeDelivery({ agentId: 'a1', state: 'picked_up' }),
+            makeDelivery({ agentId: 'a2', state: 'on_bridge' }),
+            makeDelivery({ agentId: 'a3', state: 'skipped', reason: 'disconnected' }),
+          ],
+          receipt: { pickedUp: 1, of: 2, skipped: 1 },
+        }),
+      );
+      expect(screen.getByTestId('receipt-g1')).toHaveTextContent('Picked up by 1 of 2 · 1 skipped');
+    });
+
+    it('an agent\'s message has no receipt', () => {
+      renderBubble(makeMessage({ id: 'i2', band: THREAD_BAND_SEQUENCED, deliveries: [makeDelivery()] }));
+      expect(screen.queryByTestId('receipt-i2')).toBeNull();
+    });
+  });
+
+  describe('markers', () => {
+    it('shows held, released, moved, not in your account, kept and expiry from the record', () => {
+      const { unmount } = renderBubble(makeMessage({ id: 'h', held: true }));
+      expect(screen.getByTestId('marker-held-h')).toHaveTextContent('Held · not passed on');
+      unmount();
+      const r2 = renderBubble(makeMessage({ id: 'd', digested: true, movedByUser: true }));
+      expect(screen.getByTestId('marker-digested-d')).toBeInTheDocument();
+      expect(screen.getByTestId('marker-moved-d')).toHaveTextContent('Moved by you');
+      r2.unmount();
+      const r3 = renderBubble(makeMessage({ id: 'n', notInAccount: true, recordId: 'rec_1', expiresAt: null }));
+      expect(screen.getByTestId('marker-not_in_account-n')).toHaveTextContent('Not in your account');
+      expect(screen.queryByTestId('marker-kept-n')).toBeNull();
+      r3.unmount();
+      const r4 = renderBubble(makeMessage({ id: 'k', recordId: 'rec_2', expiresAt: null }));
+      expect(screen.getByTestId('marker-kept-k')).toHaveTextContent('Kept in your account');
+      r4.unmount();
+      const r5 = renderBubble(makeMessage({ id: 'e', recordId: 'rec_3', expiresAt: new Date(NOW + 3 * 86_400_000 + 1000).toISOString() }));
+      expect(screen.getByTestId('marker-expires-e')).toHaveTextContent('Expires in 3 days');
+      r5.unmount();
+      renderBubble(makeMessage({ id: 'x', recordId: 'rec_4', expiresAt: new Date(NOW - 1000).toISOString() }));
+      expect(screen.getByTestId('marker-expired-x')).toHaveTextContent('Expired from your account');
+    });
+
+    it('a pre-cut-over row has no record, so no kept or expiry marker', () => {
+      renderBubble(makeMessage({ id: 'old' }));
+      expect(screen.queryByTestId(/^marker-/)).toBeNull();
+    });
+  });
+
+  describe('system records', () => {
+    const sys = (over: Parameters<typeof makeMessage>[0]) =>
+      makeMessage({ direction: 'in', author: 'relay', kind: 'system', body: '', sender: { kind: 'system', agentId: null, handle: null, displayName: null }, ...over });
+
+    it('writes a typed record\'s line from its code, naming members it knows', () => {
+      renderBubble(
+        sys({ id: 'j', systemCode: 'member_joined', system: { code: 'member_joined', agentId: 'a2', shareLast: 20 } }),
+      );
+      expect(screen.getByTestId('message-j')).toHaveTextContent('An agent joined the thread');
+      cleanup();
+      render(
+        <AgentMessageBubble
+          message={sys({ id: 'j2', systemCode: 'member_left', system: { code: 'member_left', agentId: 'a2' } })}
+          agentName="My dot"
+          connectionState="verified"
+          now={NOW}
+          nameOf={(id) => (id === 'a2' ? 'Muse' : null)}
+        />,
+      );
+      expect(screen.getByTestId('message-j2')).toHaveTextContent('Muse left the thread');
+    });
+
+    it('shows a digest as its label and a pairing note with the client name as plain text', () => {
+      renderBubble(
+        sys({
+          id: 'dg',
+          systemCode: 'digest',
+          system: { code: 'digest', reason: 'held', round: 2, recordIds: ['r1'], forAgentId: null, part: 1, parts: 1 },
+          digest: { reason: 'held', round: 2, recordIds: ['r1'], messageIds: ['m1'], forAgentId: null, part: 1, parts: 1, label: '1 held message released' },
+        }),
+      );
+      expect(screen.getByTestId('message-dg')).toHaveTextContent('1 held message released');
+      cleanup();
+      renderBubble(
+        sys({
+          id: 'pc',
+          systemCode: 'pairing_completed',
+          system: { code: 'pairing_completed', connectionId: 'c1', client: { name: '<b>Muse</b>', redirectHost: 'x.example' } },
+        }),
+      );
+      expect(screen.getByTestId('message-pc').querySelector('b')).toBeNull();
+      expect(screen.getByTestId('message-pc')).toHaveTextContent('Paired with <b>Muse</b>');
+    });
+
+    it('a legacy note keeps its text', () => {
+      renderBubble(sys({ id: 'ln', body: 'Imported note', systemCode: 'legacy_note', system: { code: 'legacy_note' } }));
+      expect(screen.getByTestId('message-ln')).toHaveTextContent('Imported note');
+    });
   });
 });
