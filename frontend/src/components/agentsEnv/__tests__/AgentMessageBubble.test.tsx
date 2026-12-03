@@ -559,9 +559,14 @@ describe('AgentMessageBubble', () => {
       expect(screen.getByTestId('marker-expired-x')).toHaveTextContent('Expired from your account');
     });
 
-    it('a pre-cut-over row has no record, so no kept or expiry marker', () => {
-      renderBubble(makeMessage({ id: 'old' }));
+    it('a pre-cut-over row has no record, so no kept or expiry marker; the same row with a record has one', () => {
+      const { unmount } = renderBubble(makeMessage({ id: 'old', body: 'written before the cut-over', recordId: null }));
+      expect(screen.getByTestId('message-old')).toHaveTextContent('written before the cut-over');
       expect(screen.queryByTestId(/^marker-/)).toBeNull();
+      unmount();
+      renderBubble(makeMessage({ id: 'old', body: 'written before the cut-over', recordId: 'rec_9', epoch: 1, seq: 9, expiresAt: null }));
+      expect(screen.getByTestId('message-old')).toHaveTextContent('written before the cut-over');
+      expect(screen.getByTestId('marker-kept-old')).toHaveTextContent('Kept in your account');
     });
   });
 

@@ -103,16 +103,27 @@ describe('AgentCard', () => {
 
   it('does not read the agent\'s own unread count, and shows nothing without a home thread', () => {
     usePersistentAgentsStore.setState({ threadList: [] });
-    render(<AgentCard agent={makeAgent({ unreadCount: 9 })} {...handlers()} />);
+    const { rerender } = render(<AgentCard agent={makeAgent({ unreadCount: 9 })} {...handlers()} />);
+    expect(screen.getByTestId('agent-card-a1')).toHaveTextContent('My dot');
     expect(screen.queryByTestId('agent-card-unread')).toBeNull();
+    // Its home thread appears with unread records: the badge reads that count, not the agent's 9.
+    act(() => usePersistentAgentsStore.setState({ threadList: [makeThread({ unreadCount: 4 })] }));
+    rerender(<AgentCard agent={makeAgent({ unreadCount: 9 })} {...handlers()} />);
+    expect(screen.getByTestId('agent-card-unread')).toHaveTextContent('4');
+    expect(screen.getByLabelText('4 unread')).toBeInTheDocument();
   });
 
   it('the badge of another agent\'s thread or a group thread is not this card\'s', () => {
-    usePersistentAgentsStore.setState({
-      threadList: [makeThread({ id: 'a2', unreadCount: 5 }), makeThread({ id: 'th_g', kind: 'group', homeAgentId: null, unreadCount: 7 })],
-    });
-    render(<AgentCard agent={makeAgent()} {...handlers()} />);
+    const others = [makeThread({ id: 'a2', homeAgentId: 'a2', unreadCount: 5 }), makeThread({ id: 'th_g', kind: 'group', homeAgentId: null, unreadCount: 7 })];
+    usePersistentAgentsStore.setState({ threadList: others });
+    const { rerender } = render(<AgentCard agent={makeAgent()} {...handlers()} />);
+    expect(screen.getByTestId('agent-card-a1')).toHaveTextContent('My dot');
     expect(screen.queryByTestId('agent-card-unread')).toBeNull();
+    // Beside those, the card's own home thread: only its count shows.
+    act(() => usePersistentAgentsStore.setState({ threadList: [...others, makeThread({ unreadCount: 2 })] }));
+    rerender(<AgentCard agent={makeAgent()} {...handlers()} />);
+    expect(screen.getByTestId('agent-card-unread')).toHaveTextContent('2');
+    expect(screen.getByLabelText('2 unread')).toBeInTheDocument();
   });
 
 

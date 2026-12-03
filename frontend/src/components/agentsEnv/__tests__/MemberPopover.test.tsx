@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { cleanup, render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { cmaDescriptor, makeAgent, makeConnection, makeMember } from './fixtures';
 
 let removeMutate: ReturnType<typeof vi.fn>;
@@ -103,7 +103,14 @@ describe('MemberPopover', () => {
   });
 
   it('offers no removal when the thread cannot lose a member (a home thread, or its last member)', () => {
+    mount({ canRemove: true });
+    expect(screen.getByRole('dialog', { name: 'Muse' })).toBeInTheDocument();
+    expect(screen.getByTestId('member-remove')).toBeInTheDocument();
+    cleanup();
     mount({ canRemove: false });
+    const pop = screen.getByRole('dialog', { name: 'Muse' });
+    expect(pop).toHaveTextContent('cf/muse/');
+    expect(screen.getByTestId('thread-stop')).toBeInTheDocument();
     expect(screen.queryByTestId('member-remove')).toBeNull();
   });
 
