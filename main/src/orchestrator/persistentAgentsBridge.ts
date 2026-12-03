@@ -12,7 +12,8 @@
  */
 import { EventEmitter } from 'node:events';
 import type {
-  ActivityView, AddCredentialInput, AgentThreadSummaryView, AgentThreadsStatusView, AgentView, ConnectInput,
+  ActivityView, AddCredentialInput, AgentThreadCreateInput, AgentThreadDeleteOutcome, AgentThreadSummaryView,
+  AgentThreadUpdateInput, AgentThreadsStatusView, AgentView, ConnectInput,
   ConnectResultData, ConnectorView, ControlVerb, CredentialReference, CredentialView, GetThreadInput, MarkReadInput,
   PairingPayload, PersistentAgentsChangedEvent, PersistentAgentsStatus, PersistentAgentThreadEvent,
   RotateCredentialInput, SendInput, SwitchConnectionInput, ThreadLoadOlderResult, ThreadPage, UsageView, VerifyView,
@@ -45,6 +46,12 @@ export interface PersistentAgentsFacade {
   send(input: SendInput): Promise<{ messageId: string }>;
   /** Resend a post that failed or whose outcome is unknown. */
   resendPost(input: { messageId: string }): Promise<void>;
+  /** Create a thread on cyboflow cloud (idempotent on its client-minted id). */
+  createThread(input: AgentThreadCreateInput): Promise<{ threadId: string }>;
+  /** Rename, archive or restore, or set the turn limit of a thread. */
+  updateThread(input: AgentThreadUpdateInput): Promise<void>;
+  /** "Delete thread everywhere", or "Clear" for an agent's home thread (recorded in the delete ledger). */
+  deleteThread(input: { threadId: string }): Promise<AgentThreadDeleteOutcome>;
   connect(input: ConnectInput): Promise<ConnectResultData>;
   verify(input: { connectionId: string }): Promise<VerifyView>;
   switchConnection(input: SwitchConnectionInput): Promise<ConnectResultData>;

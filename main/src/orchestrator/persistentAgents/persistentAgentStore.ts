@@ -41,6 +41,7 @@ import type {
   ThreadsDeleteKind,
   ThreadsFeedPage,
   ThreadsSnapshot,
+  ThreadSummaryView,
   ThreadSyncPage,
 } from '../../../../shared/types/relayProtocol';
 import type {
@@ -426,6 +427,16 @@ export class PersistentAgentStore {
    */
   markThreadReadLocally(threadId: string, upToMessageId: string | null): Promise<threadWrites.LocalReadResult> {
     return threadWrites.markThreadReadLocally(this.core, threadId, upToMessageId);
+  }
+
+  /** POST /threads answered under account epoch `epoch`: the row from the answer unless the feed brought it first. */
+  applyThreadCreated(identity: ThreadsIdentity, epoch: number, summary: ThreadSummaryView): Promise<boolean> {
+    return threadWrites.applyThreadCreated(this.core, identity, epoch, summary);
+  }
+
+  /** PATCH /threads/:id answered under account epoch `epoch`: title, archived and turn limit from the answer. */
+  applyThreadPatched(identity: ThreadsIdentity, epoch: number, summary: ThreadSummaryView): Promise<boolean> {
+    return threadWrites.applyThreadPatched(this.core, identity, epoch, summary);
   }
 
   /** POST /threads/:id/read answered under account epoch `epoch` (nothing written when it moved). */

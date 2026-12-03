@@ -16,6 +16,7 @@ import { ThreadFeed, type ThreadFeedDeps } from '../threadFeed';
 import { PostOutbox, type PostOutboxDeps } from '../postOutbox';
 import { HistoryPager } from '../historyPager';
 import { ThreadDeletes, type ThreadDeletesDeps } from '../threadDeletes';
+import { ThreadManagement } from '../threadManagement';
 import { BRIDGE_FIXTURE_DEFINITION } from '../../../../../../shared/types/__tests__/persistentAgentsFixtures';
 
 export const AGENT_A = '11111111-2222-4333-8444-555555555555';
@@ -100,6 +101,8 @@ export interface Machine {
   pager: HistoryPager;
   /** The delete runner (started; tests drive it with runNow()). */
   deletes: ThreadDeletes;
+  /** Thread create, change, delete and clear (onChanged is a no-op: tests run the feed themselves). */
+  management: ThreadManagement;
 }
 
 let machineNo = 0;
@@ -180,9 +183,13 @@ export function makeMachine(
     ...opts.deletes,
   });
   deletes.start();
+  const management = new ThreadManagement({
+    store, transport: switcher.transport, deletes, isRunning: () => env.running, isThreadsKilled: () => env.killed, logger,
+  });
   return {
     name: tag, raw, store, device, switcher, transport: switcher.transport,
     identity: { origin: relay.origin, accountId: relay.accountId }, logger, seamErrors, env, feed, outbox, pager, deletes,
+    management,
   };
 }
 

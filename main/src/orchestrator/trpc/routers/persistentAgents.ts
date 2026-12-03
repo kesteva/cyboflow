@@ -11,6 +11,9 @@
  *   noteThreadOpen        : mutation     -> { ok: true }             (never fails)
  *   send                  : mutation     -> SendResult               ({threadId} or {agentId} = its home thread)
  *   resendPost            : mutation     -> OkResult
+ *   createThread          : mutation     -> CreateThreadResult       (idempotent on a passed client-minted threadId)
+ *   updateThread          : mutation     -> OkResult                 (rename, archive/restore, turn limit)
+ *   deleteThread          : mutation     -> DeleteThreadResult       ("Delete thread everywhere"; a home thread is cleared)
  *   connect               : mutation     -> ConnectMutationResult    (may carry the one-time pairing secret)
  *   verify                : mutation     -> VerifyResult
  *   switchConnection      : mutation     -> ConnectMutationResult    (may carry the one-time pairing secret)
@@ -75,6 +78,14 @@ import {
   PERSISTENT_AGENTS_ERROR_NAMES as N,
   VENDOR_CREDENTIAL_VENDORS,
 } from '../../../../../shared/types/persistentAgents';
+import {
+  THREAD_ID_PATTERN,
+  THREAD_MEMBERS_MAX,
+  THREAD_TITLE_MAX_CHARS,
+  TURN_LIMIT_MAX,
+  TURN_LIMIT_MIN,
+  AGENT_ID_PATTERN,
+} from '../../../../../shared/types/relayProtocol';
 import type {
   ActivityView,
   AgentThreadSummaryView,
@@ -84,7 +95,9 @@ import type {
   ConnectorAvailabilityState,
   ConnectorErrorKind,
   ConnectorView,
+  CreateThreadResult,
   CredentialMutationResult,
+  DeleteThreadResult,
   CredentialView,
   DisconnectResult,
   ForgetCredentialResult,
@@ -134,6 +147,11 @@ const threadText = z.string().min(1)
 const exactlyOneThreadRef = (v: { threadId?: string; agentId?: string }): boolean =>
   (v.threadId === undefined) !== (v.agentId === undefined);
 const THREAD_REF_MESSAGE = 'Name the thread (threadId) or the agent (agentId), not both';
+
+const groupThreadId = z.string().regex(new RegExp(`^${THREAD_ID_PATTERN}$`));
+const agentId = z.string().regex(new RegExp(`^${AGENT_ID_PATTERN}$`));
+const threadTitle = z.string().max(THREAD_TITLE_MAX_CHARS).refine(noControlChars, 'Title contains control characters');
+const turnLimit = z.number().int().min(TURN_LIMIT_MIN).max(TURN_LIMIT_MAX);
 
 const connectionInput = z.discriminatedUnion('kind', [
   z.object({
@@ -465,6 +483,32 @@ export const persistentAgentsRouter = router({
       await f.resendPost(input);
       return EMPTY;
     })),
+
+  createThread: protectedProcedure
+    .input(z.object({
+      memberAgentIds: z.array(agentId).min(1).max(THREAD_MEMBERS_MAX)
+        .refine((ids) => new Set(ids).size === ids.length, 'An agent is listed twice'),
+      title: threadTitle,
+      turnLimit: turnLimit.optional(),
+      threadId: groupThreadId.optional(),
+    }).strict())
+    .mutation(({ input }): Promise<CreateThreadResult> => run((f) => f.createThread(input))),
+
+  updateThread: protectedProcedure
+    .input(z.object({
+      threadId: id,
+      title: threadTitle.optional(),
+      archived: z.boolean().optional(),
+      turnLimit: turnLimit.optional(),
+    }).strict().refine((v) => v.title !== undefined || v.archived !== undefined || v.turnLimit !== undefined, 'Nothing to change'))
+    .mutation(({ input }): Promise<OkResult> => run(async (f) => {
+      await f.updateThread(input);
+      return EMPTY;
+    })),
+
+  deleteThread: protectedProcedure
+    .input(z.object({ threadId: id }).strict())
+    .mutation(({ input }): Promise<DeleteThreadResult> => run((f) => f.deleteThread(input))),
 
   connect: protectedProcedure
     .input(z.object({ agent: newAgent, connection: connectionInput }).strict())

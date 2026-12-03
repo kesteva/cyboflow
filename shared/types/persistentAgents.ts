@@ -656,6 +656,16 @@ export interface ThreadRef { threadId?: string; agentId?: string }
 export interface GetThreadInput extends ThreadRef { before?: string; limit: number }
 export interface SendInput extends ThreadRef { text: string; links?: string[]; mentions?: string[] }
 export interface MarkReadInput extends ThreadRef { upTo?: string }
+/** Create a thread on cyboflow cloud; threadId (a client-minted `th_` id) repeats an earlier create instead. */
+export interface AgentThreadCreateInput { memberAgentIds: string[]; title: string; turnLimit?: number; threadId?: string }
+/** Rename (not a home thread), archive or restore, or set the turn limit; at least one field. */
+export interface AgentThreadUpdateInput { threadId: string; title?: string; archived?: boolean; turnLimit?: number }
+/**
+ * "Delete thread everywhere" (action 'delete') or "Clear" for an agent's home thread (action 'clear'). state is the
+ * delete ledger's: unsent = recorded here, not accepted yet (it keeps being sent); pending = accepted, running;
+ * done = finished everywhere.
+ */
+export interface AgentThreadDeleteOutcome { opId: string; action: 'clear' | 'delete'; state: DeleteLedgerState }
 export interface AddCredentialInput { vendor: VendorCredentialVendor; label: string; secret: string }
 export interface RotateCredentialInput { id: string; secret: string }
 
@@ -686,6 +696,8 @@ export type DisconnectResult = PersistentAgentsResult<{
   offerForgetCredentialId: string | null;
 }>;
 export type OkResult = PersistentAgentsResult;
+export type CreateThreadResult = PersistentAgentsResult<{ threadId: string }>;
+export type DeleteThreadResult = PersistentAgentsResult<AgentThreadDeleteOutcome>;
 export type CredentialMutationResult = PersistentAgentsResult<{ credential: CredentialView }>;
 /** Without `detach`, a referenced key fails with error 'in_use' + referencedBy. */
 export type ForgetCredentialResult = PersistentAgentsResult;

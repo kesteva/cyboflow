@@ -1,17 +1,18 @@
 /**
  * Thread rows this machine makes itself: an agent's home thread (thread id = agent id, one member, created in
- * the same transaction as the agent), and the per-machine "opened here" mark that decides which threads get
- * their bodies synced.
+ * the same transaction as the agent), a thread this machine created or changed on cyboflow cloud (from the
+ * answer, before the feed brings the same state), and the per-machine "opened here" mark that decides which
+ * threads get their bodies synced.
  *
  * Part of the persistent-agents store (storeCore.ts has the write discipline).
  */
 import { THREAD_BAND_LEGACY, THREAD_BAND_SEQUENCED } from '../../../../../shared/types/persistentAgents';
-import type { MarkReadResponse, ThreadPosition } from '../../../../../shared/types/relayProtocol';
+import { TURN_LIMIT_MAX, TURN_LIMIT_MIN, type MarkReadResponse, type ThreadPosition, type ThreadSummaryView } from '../../../../../shared/types/relayProtocol';
 import type { ThreadMessageRow, ThreadsIdentity } from '../rows';
 import { THREADS_QUEUE, a, threadEmit, type StoreCore } from './storeCore';
 import { getFeedStateRow, getThreadMessageRow, getThreadRow } from './threadReads';
 import { homeThreadUnread } from './reads';
-import { applyReadMarkerInTxn, stampedFor } from './threadApply';
+import { ThreadTouches, applyReadMarkerInTxn, applyThreadSummaryInTxn, stampedFor } from './threadApply';
 
 /**
  * Create the agent's home thread when it does not exist yet. Runs INSIDE the caller's transaction (createAgent).
@@ -149,5 +150,47 @@ export function applyThreadReadResponse(
       result: ok,
       emits: ok ? [threadEmit(thread, 'read', []), a('unread', thread.home_agent_id), a('threads', null)] : [],
     };
+  });
+}
+
+/**
+ * POST /threads answered under account epoch `epoch`: the new thread's row and members from the answer, unless
+ * the feed already brought it (the feed is the authority; nothing it wrote is replaced). Nothing is written when
+ * the account epoch moved. Returns whether a row was written.
+ */
+export function applyThreadCreated(
+  core: StoreCore, identity: ThreadsIdentity, epoch: number, summary: ThreadSummaryView,
+): Promise<boolean> {
+  return core.write(THREADS_QUEUE, () => {
+    const fs = getFeedStateRow(core, identity);
+    if (!fs || fs.epoch !== epoch || getThreadRow(core, summary.threadId)) return { result: false, emits: [] };
+    const r = applyThreadSummaryInTxn(core, identity, summary, { replaceReadMarker: false, newEpoch: null, accountEpoch: epoch }, core.iso());
+    if (!r) return { result: false, emits: [] };
+    const touches = new ThreadTouches();
+    touches.touch(r.row);
+    return { result: true, emits: touches.emits() };
+  });
+}
+
+/**
+ * PATCH /threads/:id answered under account epoch `epoch`: the title (a group thread), archived and turn limit
+ * the answer carries, on this account's row. Nothing is written when the epoch moved. Returns whether it applied.
+ */
+export function applyThreadPatched(
+  core: StoreCore, identity: ThreadsIdentity, epoch: number, summary: ThreadSummaryView,
+): Promise<boolean> {
+  return core.write(THREADS_QUEUE, () => {
+    const fs = getFeedStateRow(core, identity);
+    const thread = getThreadRow(core, summary.threadId);
+    if (!fs || fs.epoch !== epoch || !thread || !stampedFor(thread, identity)) return { result: false, emits: [] };
+    const limit = summary.round?.limit;
+    const turnLimit = Number.isSafeInteger(limit) && limit >= TURN_LIMIT_MIN && limit <= TURN_LIMIT_MAX ? limit : thread.turn_limit;
+    core.stmt('UPDATE persistent_agent_threads SET title = ?, archived = ?, turn_limit = ?, updated_at = ? WHERE id = ?').run(
+      thread.is_home === 1 ? null : typeof summary.title === 'string' ? summary.title : thread.title,
+      summary.archived ? 1 : 0, turnLimit, core.iso(), thread.id,
+    );
+    const touches = new ThreadTouches();
+    touches.touch(thread);
+    return { result: true, emits: touches.emits() };
   });
 }

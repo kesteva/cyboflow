@@ -38,6 +38,7 @@ export const THREADS_ACTION_COPY = {
   connectionUnavailable: 'This connection cannot be used for the agent.',
   notRegistered: 'This agent is not in your account yet. Try again once it has synced.',
   signedOut: 'Sign in to cyboflow cloud to do this.',
+  notSynced: 'Still syncing with cyboflow cloud. Try again shortly.',
   failed: 'cyboflow cloud could not do this right now. Try again.',
 } as const;
 

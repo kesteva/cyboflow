@@ -48,6 +48,7 @@ import { DirectorySync } from './services/persistentAgents/threads/directorySync
 import { HistoryPager } from './services/persistentAgents/threads/historyPager';
 import { PostOutbox } from './services/persistentAgents/threads/postOutbox';
 import { ThreadDeletes } from './services/persistentAgents/threads/threadDeletes';
+import { ThreadManagement } from './services/persistentAgents/threads/threadManagement';
 import { ThreadFeed } from './services/persistentAgents/threads/threadFeed';
 import { errorName } from './services/persistentAgents/threads/threadsWork';
 
@@ -83,6 +84,7 @@ export interface PersistentAgentsThreadWorkers extends PersistentAgentsThreadsDe
   lifecycle: AgentLifecycle;
   binder: ConnectionBinder;
   deletes: ThreadDeletes;
+  management: ThreadManagement;
 }
 
 export interface PersistentAgentsComposition {
@@ -274,7 +276,8 @@ export function composePersistentAgents(deps: PersistentAgentsCompositionDeps): 
       // The losing candidate's revoke is queued on its row (failSwap with revokeNew); run the protocol-1 retries.
       revokeUnregistered: () => conn().runRevokeRetries(),
     });
-    threads = { transport, feed, outbox, pager, directory, lifecycle, binder, deletes };
+    const management = new ThreadManagement({ ...common, deletes, onChanged: () => feed.kick() });
+    threads = { transport, feed, outbox, pager, directory, lifecycle, binder, deletes, management };
   }
 
   connections = new ConnectionService({

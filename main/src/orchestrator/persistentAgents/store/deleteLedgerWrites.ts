@@ -32,8 +32,11 @@ import {
 import { isOneOf, type DeleteLedgerState } from '../../../../../shared/types/persistentAgents';
 import { InvalidAgentInputError } from '../errors';
 import { toDeleteLedgerState, type DeleteLedgerRow, type ThreadsIdentity } from '../rows';
+import { maxWriteOrder } from '../../../../../shared/types/relayProtocol';
 import { cut } from './sanitize';
-import { MAX_ERROR_CHARS, THREADS_QUEUE, type StoreCore } from './storeCore';
+import { MAX_ERROR_CHARS, THREADS_QUEUE, type Emit, type StoreCore } from './storeCore';
+import { ThreadTouches, deleteClearedInTxn, ownedOrUnstamped, threadClearedThrough } from './threadApply';
+import { getFeedStateRow, getThreadRow } from './threadReads';
 
 /** How far back a server restore can roll the account: a delete accepted within it may need replaying. */
 export const DELETE_LEDGER_REPLAY_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
@@ -168,8 +171,36 @@ export async function recordDeleteIssued(
 }
 
 /**
- * The relay answered 202: record its bound (the first one sticks) and its state. `sentEpoch` is the account epoch
- * this machine held when it sent the request (recorded as sent_epoch, never lowered; null = unknown).
+ * What an accepted bound means for this machine's copy (INSIDE the transaction that recorded it). A clear is
+ * applied at once: the bound is fixed, so the local sequenced records at or below it (write order) go, and the
+ * thread's clearedThrough is raised to it. A thread delete marks the thread deleting (posts refused) until the
+ * feed reports it deleted. A history delete waits for the feed: each thread's summary brings its raised
+ * clearedThrough. Pending posts and pre-cut-over rows are never touched.
+ */
+function applyAcceptedBoundLocallyInTxn(core: StoreCore, identity: ThreadsIdentity, bound: ThreadsDeleteBound, now: string): Emit[] {
+  if (bound.kind === 'delete_history') return [];
+  const thread = getThreadRow(core, bound.threadId);
+  if (!thread || !ownedOrUnstamped(thread, identity) || thread.deleted_at !== null) return [];
+  const touches = new ThreadTouches();
+  if (bound.kind === 'clear_thread') {
+    const cleared = maxWriteOrder(threadClearedThrough(thread), bound.through);
+    if (cleared === null) return [];
+    core.stmt(
+      'UPDATE persistent_agent_threads SET cleared_through_epoch = ?, cleared_through_seq = ?, updated_at = ? WHERE id = ?',
+    ).run(cleared.epoch, cleared.seq, now, thread.id);
+    const epoch = getFeedStateRow(core, identity)?.epoch ?? cleared.epoch;
+    touches.touch(thread, deleteClearedInTxn(core, thread.id, cleared, epoch, now));
+  } else if (thread.deleting === 0) {
+    core.stmt('UPDATE persistent_agent_threads SET deleting = 1, updated_at = ? WHERE id = ?').run(now, thread.id);
+    touches.touch(thread);
+  }
+  return touches.emits();
+}
+
+/**
+ * The relay answered 202: record its bound (the first one sticks) and its state, and apply what the bound means
+ * for this machine's copy (applyAcceptedBoundLocallyInTxn). `sentEpoch` is the account epoch this machine held
+ * when it sent the request (recorded as sent_epoch, never lowered; null = unknown).
  */
 export function recordDeleteAccepted(
   core: StoreCore, identity: ThreadsIdentity, accepted: ThreadsDeleteAccepted, sentEpoch: number | null = null,
@@ -178,7 +209,12 @@ export function recordDeleteAccepted(
     const row = getRow(core, identity, accepted.opId);
     if (!row) return { result: 'unknown', emits: [] };
     const state: DeleteLedgerState = accepted.state === 'done' ? 'done' : 'pending';
-    return { result: recordBoundInTxn(core, row, accepted.bound, state, core.iso(), true, sentEpoch), emits: [] };
+    const now = core.iso();
+    const result = recordBoundInTxn(core, row, accepted.bound, state, now, true, sentEpoch);
+    if (result === 'mismatch') return { result, emits: [] };
+    const after = getRow(core, identity, accepted.opId);
+    const bound = after ? ledgerBound(after) : null;
+    return { result, emits: bound ? applyAcceptedBoundLocallyInTxn(core, identity, bound, now) : [] };
   });
 }
 

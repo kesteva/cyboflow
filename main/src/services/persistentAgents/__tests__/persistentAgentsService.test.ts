@@ -35,6 +35,11 @@ function stubThreads(identity: ThreadsTransportIdentity | null = IDENTITY): Pers
       repair: vi.fn(),
       probe: vi.fn(async () => ({ probeId: 'pb', queuedAt: 1 })),
     },
+    management: {
+      create: vi.fn(async () => ({ threadId: `th_${'a'.repeat(26)}` })),
+      update: vi.fn(async () => undefined),
+      remove: vi.fn(async () => ({ opId: 'clr:1', kind: 'clear_thread' as const, state: 'pending' as const })),
+    },
   };
 }
 

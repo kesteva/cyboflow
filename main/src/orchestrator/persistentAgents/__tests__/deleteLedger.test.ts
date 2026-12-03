@@ -135,6 +135,25 @@ describe('delete ledger', () => {
     expect(await store.recordThreadDeleteMoot(OTHER_IDENTITY, 'e-3', 'x', 1)).toBe(false);
   });
 
+  it('an accepted bound is applied here: a clear removes the sequenced records at or below it, a thread delete marks deleting', async () => {
+    await store.applyThreadsSnapshot(IDENTITY, snapshot(1, 2, { threads: [summary(G1), summary(AGENT_A, { head: { epoch: 1, seq: 3 } })] }), { cursor: cursor(1, 1) });
+    const ins = raw.prepare(
+      `INSERT INTO persistent_agent_thread_messages (id, thread_id, account_id, origin, band, order_key, record_id, epoch, seq,
+         record_kind, sender_kind, body, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 1, ?, ?, 1, ?, 'message', 'agent', 'x', '2026-12-02T12:00:00.000Z', '2026-12-02T12:00:00.000Z')`,
+    );
+    for (const seq of [1, 2, 3]) ins.run(`m${seq}`, AGENT_A, IDENTITY.accountId, IDENTITY.origin, seq, `rec_${'a'.repeat(25)}${seq + 1}`, seq);
+    await store.recordThreadDeleteIssued(IDENTITY, { opId: 'loc-1', kind: 'clear_thread', threadId: AGENT_A });
+    await store.recordThreadDeleteAccepted(IDENTITY, { opId: 'loc-1', bound: clearBound(2), state: 'pending', repeat: false }, 1);
+    expect((raw.prepare('SELECT id FROM persistent_agent_thread_messages WHERE thread_id = ? ORDER BY seq').all(AGENT_A) as Array<{ id: string }>).map((r) => r.id))
+      .toEqual(['m3']);
+    expect(raw.prepare('SELECT cleared_through_epoch AS e, cleared_through_seq AS s, deleted_at FROM persistent_agent_threads WHERE id = ?').get(AGENT_A))
+      .toEqual({ e: 1, s: 2, deleted_at: null });
+    await store.recordThreadDeleteIssued(IDENTITY, { opId: 'loc-2', kind: 'delete_thread', threadId: G1 });
+    await store.recordThreadDeleteAccepted(IDENTITY, { opId: 'loc-2', bound: { kind: 'delete_thread', threadId: G1, through: { epoch: 1, seq: 0 } }, state: 'pending', repeat: false });
+    expect(raw.prepare('SELECT deleting, deleted_at FROM persistent_agent_threads WHERE id = ?').get(G1)).toEqual({ deleting: 1, deleted_at: null });
+  });
+
   it('after an epoch change: unfinished and recently accepted deletes are listed with their original bounds; old done ones are pruned', async () => {
     await store.recordThreadDeleteIssued(IDENTITY, { opId: 'old', kind: 'clear_thread', threadId: AGENT_A });
     await store.recordThreadDeleteAccepted(IDENTITY, { opId: 'old', bound: clearBound(2), state: 'done', repeat: false });

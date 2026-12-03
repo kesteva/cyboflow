@@ -24,7 +24,10 @@ import {
   DISABLED_PERSISTENT_AGENTS_STATUS,
   PERSISTENT_AGENT_MAX_THREAD_MESSAGE_BYTES,
   type ActivityView,
+  type AgentThreadCreateInput,
+  type AgentThreadDeleteOutcome,
   type AgentThreadSummaryView,
+  type AgentThreadUpdateInput,
   type AgentThreadsStatusView,
   type AgentView,
   type ConnectorAvailability,
@@ -63,6 +66,9 @@ class FakeFacade implements PersistentAgentsFacade {
   noteThreadOpen(_input: { threadId: string; open: boolean }): void { return unexpected(); }
   async send(_input: SendInput): Promise<{ messageId: string }> { return unexpected(); }
   async resendPost(_input: { messageId: string }): Promise<void> { return unexpected(); }
+  async createThread(_input: AgentThreadCreateInput): Promise<{ threadId: string }> { return unexpected(); }
+  async updateThread(_input: AgentThreadUpdateInput): Promise<void> { return unexpected(); }
+  async deleteThread(_input: { threadId: string }): Promise<AgentThreadDeleteOutcome> { return unexpected(); }
   async connect(): Promise<ConnectResultData> { return unexpected(); }
   async verify(_input: { connectionId: string }): Promise<VerifyView> { return unexpected(); }
   async switchConnection(): Promise<ConnectResultData> { return unexpected(); }
@@ -159,6 +165,9 @@ describe('unset facade', () => {
       pa.forgetCredential({ id: 'k1' }),
       pa.repairPairing({ connectionId: 'c1' }),
       pa.resendPost({ messageId: 'm1' }),
+      pa.createThread({ memberAgentIds: ['11111111-2222-4333-8444-555555555555'], title: 'Plan' }),
+      pa.updateThread({ threadId: 't1', archived: true }),
+      pa.deleteThread({ threadId: 't1' }),
     ]);
     for (const r of results) {
       expect(r).toMatchObject({ ok: false, error: 'feature_disabled' });
@@ -320,6 +329,52 @@ describe('toPersistentAgentsFailure (one case per mapping row)', () => {
 });
 
 // ---------------------------------------------------------------------------
+
+describe('thread actions through the router', () => {
+  const AG = '11111111-2222-4333-8444-555555555555';
+  const TH = `th_${'a'.repeat(26)}`;
+
+  it('zod rejects a turn limit outside 0-20, a bad member list, an over-long title and an empty update', async () => {
+    const facade = new FakeFacade();
+    setPersistentAgentsFacade(facade);
+    const pa = caller();
+    const bad: Array<Promise<unknown>> = [
+      pa.updateThread({ threadId: TH, turnLimit: 21 }),
+      pa.updateThread({ threadId: TH, turnLimit: -1 }),
+      pa.updateThread({ threadId: TH, turnLimit: 1.5 }),
+      pa.updateThread({ threadId: TH }),
+      pa.createThread({ memberAgentIds: [], title: 'x' }),
+      pa.createThread({ memberAgentIds: [AG, AG], title: 'x' }),
+      pa.createThread({ memberAgentIds: ['not-an-agent'], title: 'x' }),
+      pa.createThread({ memberAgentIds: Array.from({ length: 9 }, (_, i) => AG.replace(/5$/, String(i))), title: 'x' }),
+      pa.createThread({ memberAgentIds: [AG], title: 'x'.repeat(201) }),
+      pa.createThread({ memberAgentIds: [AG], title: 'x', turnLimit: 21 }),
+      pa.createThread({ memberAgentIds: [AG], title: 'x', threadId: 'th_short' }),
+      pa.deleteThread({} as never),
+    ];
+    for (const c of bad) expect(await codeOf(c)).toBe('BAD_REQUEST');
+  });
+
+  it('create, update and delete pass through; a thread error maps to its code', async () => {
+    const facade = new FakeFacade();
+    const seen: unknown[] = [];
+    facade.createThread = async (input) => { seen.push(input); return { threadId: TH }; };
+    facade.updateThread = async (input) => { seen.push(input); };
+    facade.deleteThread = async (input) => { seen.push(input); return { opId: 'clr:1', action: 'clear', state: 'pending' }; };
+    setPersistentAgentsFacade(facade);
+    const pa = caller();
+    expect(await pa.createThread({ memberAgentIds: [AG], title: 'Plan', turnLimit: 0 })).toEqual({ ok: true, threadId: TH });
+    expect(await pa.updateThread({ threadId: TH, turnLimit: 20, archived: true })).toEqual({ ok: true });
+    expect(await pa.deleteThread({ threadId: AG })).toEqual({ ok: true, opId: 'clr:1', action: 'clear', state: 'pending' });
+    expect(seen).toEqual([
+      { memberAgentIds: [AG], title: 'Plan', turnLimit: 0 },
+      { threadId: TH, turnLimit: 20, archived: true },
+      { threadId: AG },
+    ]);
+    facade.updateThread = async () => { throw named('ThreadNotWritableError', 'This thread was deleted.', { reason: 'deleted' }); };
+    expect(await pa.updateThread({ threadId: TH, title: 'New' })).toEqual({ ok: false, error: 'thread_deleted', message: 'This thread was deleted.' });
+  });
+});
 
 describe('mutations through the router', () => {
   it('a known service error becomes the exact failure', async () => {

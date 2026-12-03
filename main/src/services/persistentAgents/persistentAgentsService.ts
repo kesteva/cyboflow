@@ -45,7 +45,10 @@ import {
   isConnectorCallable,
   type ActivityView,
   type AddCredentialInput,
+  type AgentThreadCreateInput,
+  type AgentThreadDeleteOutcome,
   type AgentThreadStatus,
+  type AgentThreadUpdateInput,
   type AgentThreadSummaryView,
   type AgentThreadsStatusView,
   type AgentView,
@@ -85,6 +88,7 @@ import type { DirectorySync } from './threads/directorySync';
 import type { HistoryPager } from './threads/historyPager';
 import type { PostOutbox } from './threads/postOutbox';
 import type { ThreadFeed } from './threads/threadFeed';
+import type { ThreadManagement } from './threads/threadManagement';
 import { THREADS_ACTION_COPY } from './threads/threadsErrors';
 import { errorName, pinnedTo, storeIdentity } from './threads/threadsWork';
 
@@ -96,6 +100,7 @@ export interface PersistentAgentsThreadsDeps {
   pager: Pick<HistoryPager, 'view' | 'loadOlder'>;
   directory: Pick<DirectorySync, 'registerPending'>;
   lifecycle: Pick<AgentLifecycle, 'disconnect' | 'repair' | 'probe'>;
+  management: Pick<ThreadManagement, 'create' | 'update' | 'remove'>;
 }
 
 export interface PersistentAgentsServiceDeps {
@@ -299,6 +304,29 @@ export class PersistentAgentsService implements PersistentAgentsFacade {
     const outbox = this.deps.threads?.outbox;
     if (!outbox || this.signedIn() === null) throw new ConnectorError('paused', THREADS_ACTION_COPY.signedOut, { code: 'signed_out' });
     await outbox.resend(input.messageId);
+  }
+
+  /** The thread workers for a user action on cyboflow cloud, or the signed-out refusal. */
+  private threadWorkers(): PersistentAgentsThreadsDeps {
+    const threads = this.deps.threads;
+    if (!threads || this.signedIn() === null) throw new ConnectorError('paused', THREADS_ACTION_COPY.signedOut, { code: 'signed_out' });
+    return threads;
+  }
+
+  async createThread(input: AgentThreadCreateInput): Promise<{ threadId: string }> {
+    this.guard();
+    return this.threadWorkers().management.create(input);
+  }
+
+  async updateThread(input: AgentThreadUpdateInput): Promise<void> {
+    this.guard();
+    await this.threadWorkers().management.update(input);
+  }
+
+  async deleteThread(input: { threadId: string }): Promise<AgentThreadDeleteOutcome> {
+    this.guard();
+    const out = await this.threadWorkers().management.remove(input);
+    return { opId: out.opId, action: out.kind === 'clear_thread' ? 'clear' : 'delete', state: out.state };
   }
 
   /** One page of a thread as this machine holds it; reading a thread marks it opened here. */
