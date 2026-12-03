@@ -4,9 +4,9 @@
  * and the identity and epoch checks.
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { THREAD_RECORD_TTL_MS, type GetMessagesQuery } from '../../../../../../shared/types/relayProtocol';
+import { THREAD_RECORD_TTL_MS, type GetMessagesQuery, type SyncThreadQuery } from '../../../../../../shared/types/relayProtocol';
 import { FakeThreadsRelay } from '../../connectors/bridge/__tests__/fakeThreadsRelay';
-import { THREADS_ROUTE_NAMES as ROUTE } from '../../threadsContract';
+import { THREADS_ERROR_CODES as CODE, THREADS_ROUTE_NAMES as ROUTE } from '../../threadsContract';
 import {
   AGENT_A,
   SharedClock,
@@ -221,5 +221,89 @@ describe('HistoryPager', () => {
     const from = relay.requests.length;
     expect(await m2.pager.loadOlder(`th_${'z'.repeat(26)}`)).toEqual({ outcome: 'failed', code: 'unknown_thread' });
     expect(routesSince(relay, m2.device.deviceId, from)).toEqual([]);
+  });
+});
+
+describe('ThreadFeed with the pager: the newest page first', () => {
+  /** Records the query of every thread sync machine two sends. */
+  function recordSyncs(): SyncThreadQuery[] {
+    const asked: SyncThreadQuery[] = [];
+    const original = m2.device;
+    m2.switcher.use(new Proxy(checked(original), {
+      get(target, prop, receiver) {
+        const v: unknown = Reflect.get(target, prop, receiver);
+        if (prop === 'syncThread') {
+          return (threadId: string, q: SyncThreadQuery, o: unknown) => {
+            asked.push(q);
+            return (v as (...a: unknown[]) => unknown)(threadId, q, o);
+          };
+        }
+        return v;
+      },
+    }));
+    return asked;
+  }
+
+  it('when the newest page fails, the thread is left for the next run instead of synced from its first record', async () => {
+    vendorPosts(120);
+    m2.feed.start();
+    await m2.feed.runNow();
+    const asked = recordSyncs();
+    expect(await m2.store.markThreadOpened(AGENT_A)).toBe(true);
+    for (const fault of [{ kind: 'network' } as const, { kind: 'error', code: CODE.rate_limited, retryAfterMs: 1_000 } as const]) {
+      relay.inject({ route: ROUTE.getMessages, deviceId: m2.device.deviceId }, fault);
+      const from = relay.requests.length;
+      expect((await m2.feed.runNow()).outcome).toBe('synced');
+      expect(routesSince(relay, m2.device.deviceId, from)).toEqual([ROUTE.getEvents, ROUTE.getMessages]);
+      expect(asked).toEqual([]);
+      expect(m2.store.getThreadRow(AGENT_A)?.synced_seq).toBe(0);
+      expect(localRows(m2, AGENT_A)).toEqual([]);
+    }
+
+    // The next run asks for the newest page again; sync then starts above it.
+    await m2.feed.runNow();
+    expect(asked.map((q) => q.afterSeq)).toEqual([120]);
+    expect(seqs(m2)).toEqual(Array.from({ length: 50 }, (_, i) => 71 + i));
+  });
+
+  it('a newest page fenced by an epoch change is not followed by a sync from the first record', async () => {
+    vendorPosts(120);
+    m2.feed.start();
+    await m2.feed.runNow();
+    expect(await m2.store.markThreadOpened(AGENT_A)).toBe(true);
+    const asked: SyncThreadQuery[] = [];
+    const original = m2.device;
+    let restored = false;
+    m2.switcher.use(new Proxy(original, {
+      get(target, prop, receiver) {
+        if (prop === 'getMessages') {
+          return async (...args: Parameters<typeof original.getMessages>) => {
+            const out = await target.getMessages(...args);
+            if (!restored) {
+              // A server restore lands, and its snapshot is applied, while the page is on its way.
+              restored = true;
+              relay.restore(relay.checkpoint());
+              const stored = m2.store.getThreadsFeedState(m2.identity)!.cursor;
+              await m2.store.applyThreadsSnapshot(m2.identity, await target.getSnapshot(), { cursor: stored });
+            }
+            return out;
+          };
+        }
+        if (prop === 'syncThread') {
+          return (...args: Parameters<typeof original.syncThread>) => {
+            asked.push(args[1]);
+            return target.syncThread(...args);
+          };
+        }
+        const v: unknown = Reflect.get(target, prop, receiver);
+        return typeof v === 'function' ? (v as (...a: unknown[]) => unknown).bind(target) : v;
+      },
+    }));
+    await m2.feed.runNow();
+    expect(asked.filter((q) => q.afterSeq === 0)).toEqual([]);
+    expect(localRows(m2, AGENT_A)).toEqual([]);
+    await m2.feed.runNow();
+    expect(asked.map((q) => q.afterSeq)).toEqual([120]);
+    expect(seqs(m2)).toEqual(Array.from({ length: 50 }, (_, i) => 71 + i));
   });
 });

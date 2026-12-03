@@ -35,6 +35,7 @@ import {
 import type { LoggerLike } from '../../../orchestrator/types';
 import type { PersistentAgentStore } from '../../../orchestrator/persistentAgents/persistentAgentStore';
 import type { ThreadRow, ThreadsIdentity } from '../../../orchestrator/persistentAgents/rows';
+import type { HistoryPager } from './historyPager';
 import {
   THREADS_ERROR_CODES as CODE,
   THREADS_IDENTITY_CHANGED_CODE,
@@ -112,8 +113,10 @@ export interface ThreadFeedDeps {
   /**
    * The history pager: an opened thread this machine never synced gets its newest page first, and thread sync
    * then starts above it (older records come by request). Without it, sync starts at the thread's first record.
+   * When that page does not land (paused, failed, fenced), the thread is left for the next run: sync never
+   * falls back to pulling the whole history forward.
    */
-  history?: { ensureNewest(threadId: string): Promise<unknown> };
+  history?: Pick<HistoryPager, 'ensureNewest'>;
 }
 
 export type ThreadFeedRunResult =
@@ -507,8 +510,12 @@ export class ThreadFeed {
     for (const listed of store.listThreadRows(identity)) {
       if (listed.opened_at === null || listed.deleted_at !== null || !threadNeedsSync(listed)) continue;
       if (this.deps.history && listed.synced_seq === 0 && (listed.head_seq ?? 0) > 0) {
-        await this.deps.history.ensureNewest(listed.id);
+        const newest = await this.deps.history.ensureNewest(listed.id);
         live();
+        // The newest page did not land: syncing from the first record now would pull the whole history
+        // forward, which is what the newest page is there to avoid. The next run asks for it again.
+        const after = store.getThreadRow(listed.id);
+        if ((newest.outcome === 'paused' || newest.outcome === 'failed') && (after?.synced_seq ?? 0) === 0) continue;
       }
       for (let pages = 0; pages < SYNC_MAX_PAGES_PER_THREAD; pages++) {
         const fs = store.getThreadsFeedState(identity);
