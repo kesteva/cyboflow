@@ -1,0 +1,168 @@
+/**
+ * Test harness for the agent-thread workers: machines (a store over the threads test database, a device of the
+ * in-memory thread store double, the workers) that share one clock with that double, a transport whose
+ * signed-in device a test can switch, and helpers to set up an account with registered, bound agents.
+ */
+import type Database from 'better-sqlite3';
+import type { ThreadsWriteExpectation } from '../../../../../../shared/types/relayProtocol';
+import { PersistentAgentStore } from '../../../../orchestrator/persistentAgents/persistentAgentStore';
+import type { ThreadMessageRow, ThreadsIdentity } from '../../../../orchestrator/persistentAgents/rows';
+import type { LoggerLike } from '../../../../orchestrator/types';
+import { THREADS_HTTP_ROUTE_NAMES, type ThreadsHttpRouteName, type ThreadsTransport } from '../../threadsContract';
+import { THREADS_RESPONSE_GUARDS } from '../../connectors/bridge/threadsGuards';
+import { FakeThreadsRelay, type FakeThreadsDevice } from '../../connectors/bridge/__tests__/fakeThreadsRelay';
+import { makeThreadsTestDb } from '../../__tests__/threadsFixtures';
+import { ThreadFeed, type ThreadFeedDeps } from '../threadFeed';
+
+export const AGENT_A = '11111111-2222-4333-8444-555555555555';
+export const AGENT_B = '66666666-7777-4888-9999-aaaaaaaaaaaa';
+export const GROUP = `th_${'a'.repeat(25)}b`;
+export const GROUP_2 = `th_${'a'.repeat(25)}c`;
+
+export const START_MS = Date.parse('2026-12-02T12:00:00.000Z');
+
+/** One clock for the relay double, the stores and the workers. */
+export class SharedClock {
+  constructor(readonly relay: FakeThreadsRelay) {}
+  now = (): Date => new Date(this.relay.nowMs);
+  advance(ms: number): void {
+    this.relay.advance(ms);
+  }
+}
+
+export class SpyLogger implements LoggerLike {
+  readonly entries: Array<{ level: string; message: string }> = [];
+  info(message: string): void { this.entries.push({ level: 'info', message }); }
+  warn(message: string): void { this.entries.push({ level: 'warn', message }); }
+  error(message: string): void { this.entries.push({ level: 'error', message }); }
+  debug(message: string): void { this.entries.push({ level: 'debug', message }); }
+}
+
+/** Every answer must pass the thread client's own response guard for that route. */
+export function checked(t: ThreadsTransport): ThreadsTransport {
+  const routes = new Set<string>(THREADS_HTTP_ROUTE_NAMES);
+  return new Proxy(t, {
+    get(target, prop, receiver) {
+      const v: unknown = Reflect.get(target, prop, receiver);
+      if (typeof v !== 'function') return v;
+      const fn = v as (...args: unknown[]) => unknown;
+      if (typeof prop !== 'string' || !routes.has(prop)) return fn.bind(target);
+      return async (...args: unknown[]) => {
+        const out = await (fn.apply(target, args) as Promise<unknown>);
+        if (!THREADS_RESPONSE_GUARDS[prop as ThreadsHttpRouteName](out)) {
+          throw new Error(`the double answered ${prop} with a shape the thread client rejects`);
+        }
+        return out;
+      };
+    },
+  });
+}
+
+/** A transport that forwards to whichever device is signed in on this machine now (a test switches it). */
+export class SwitchableTransport {
+  current: ThreadsTransport;
+  readonly transport: ThreadsTransport;
+
+  constructor(initial: ThreadsTransport) {
+    this.current = initial;
+    const target = (): ThreadsTransport => this.current;
+    this.transport = new Proxy({} as ThreadsTransport, {
+      get(_target, prop) {
+        const t = target();
+        const v: unknown = Reflect.get(t, prop);
+        return typeof v === 'function' ? (v as (...args: unknown[]) => unknown).bind(t) : v;
+      },
+    });
+  }
+
+  use(t: ThreadsTransport): void {
+    this.current = t;
+  }
+}
+
+export interface Machine {
+  name: string;
+  raw: Database.Database;
+  store: PersistentAgentStore;
+  device: FakeThreadsDevice;
+  switcher: SwitchableTransport;
+  transport: ThreadsTransport;
+  identity: ThreadsIdentity;
+  logger: SpyLogger;
+  seamErrors: Array<{ seam: string; err: unknown }>;
+  env: { running: boolean; killed: boolean; doorbellOpen: boolean };
+  feed: ThreadFeed;
+}
+
+let machineNo = 0;
+
+/** A timer handle that never fires. */
+export function inertTimer(): ReturnType<typeof setInterval> {
+  const t = setInterval(() => undefined, 1 << 30);
+  clearInterval(t);
+  return t;
+}
+
+export function makeMachine(
+  relay: FakeThreadsRelay, clock: SharedClock, opts: { name?: string; feed?: Partial<ThreadFeedDeps> } = {},
+): Machine {
+  const { raw, db } = makeThreadsTestDb();
+  machineNo += 1;
+  const tag = opts.name ?? `m${machineNo}`;
+  let ids = 0;
+  const store = new PersistentAgentStore(db, { now: clock.now, newId: () => `${tag}-${String(++ids).padStart(5, '0')}` });
+  const device = relay.device({ deviceId: `dev_${tag}` });
+  const switcher = new SwitchableTransport(checked(device));
+  const logger = new SpyLogger();
+  const seamErrors: Array<{ seam: string; err: unknown }> = [];
+  const env = { running: true, killed: false, doorbellOpen: false };
+  const feed = new ThreadFeed({
+    store,
+    transport: switcher.transport,
+    isRunning: () => env.running,
+    isThreadsKilled: () => env.killed,
+    now: clock.now,
+    // Driven by runNow() in these tests; the cadence tests pass real (faked) timers.
+    setInterval: () => inertTimer(),
+    clearInterval: () => undefined,
+    logger,
+    captureSeamError: (seam, err) => { seamErrors.push({ seam, err }); },
+    doorbellOpen: () => env.doorbellOpen,
+    ...opts.feed,
+  });
+  return {
+    name: tag, raw, store, device, switcher, transport: switcher.transport,
+    identity: { origin: relay.origin, accountId: relay.accountId }, logger, seamErrors, env, feed,
+  };
+}
+
+let ops = 0;
+export const op = (p: string): string => `${p}-${++ops}`;
+
+/** Register and bind agents on the relay through `device` (as the machine that created them would). */
+export async function registerAgents(relay: FakeThreadsRelay, device: ThreadsTransport, agents: string[] = [AGENT_A]): Promise<void> {
+  const handles = ['duet', 'muse', 'scout'];
+  for (const [i, id] of agents.entries()) {
+    const conn = relay.createConnection();
+    await device.registerAgent({ agentId: id, clientOpId: op('reg'), handle: handles[i] ?? `agent-${i}`, name: handles[i] ?? 'Agent', vendor: 'v', connectionId: conn });
+    await device.bindAgent(id, { clientOpId: op('bind'), expectGeneration: 1 });
+  }
+}
+
+export function expectation(relay: FakeThreadsRelay): ThreadsWriteExpectation {
+  return { expectHistoryGeneration: relay.accountState().historyGeneration, expectEpoch: relay.epoch };
+}
+
+/** The machine's local rows of a thread in display order, with what a test usually asserts. */
+export function localRows(m: Machine, threadId: string): ThreadMessageRow[] {
+  return m.store.getThreadMessagePage(threadId, null, 1000).rows.map((r) => r.row);
+}
+
+export function bodies(m: Machine, threadId: string): string[] {
+  return localRows(m, threadId).map((r) => r.body);
+}
+
+/** The routes this device called since `from` (an index into relay.requests). */
+export function routesSince(relay: FakeThreadsRelay, deviceId: string, from: number): string[] {
+  return relay.requests.slice(from).filter((r) => r.deviceId === deviceId).map((r) => r.route);
+}

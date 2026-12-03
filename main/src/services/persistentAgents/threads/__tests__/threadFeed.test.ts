@@ -1,0 +1,430 @@
+/**
+ * ThreadFeed against the in-memory thread store double, two machines on one account: bootstrap by snapshot,
+ * the feed, resync and reset leading to a new snapshot, thread sync of opened threads, the identity and epoch
+ * checks on every result, the pauses, and the cadence.
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { THREADS_DOORBELL_POLL_MS, encodeFeedCursor } from '../../../../../../shared/types/relayProtocol';
+import { FakeThreadsRelay } from '../../connectors/bridge/__tests__/fakeThreadsRelay';
+import { THREADS_ROUTE_NAMES as ROUTE, type ThreadsTransport } from '../../threadsContract';
+import {
+  FEED_ACTIVE_POLL_MS,
+  FEED_ACTIVE_WINDOW_MS,
+  FEED_DISABLED_RECHECK_MS,
+  FEED_IDLE_POLL_MAX_MS,
+  ThreadFeed,
+  threadNeedsSync,
+} from '../threadFeed';
+import {
+  AGENT_A,
+  AGENT_B,
+  GROUP,
+  SharedClock,
+  bodies,
+  checked,
+  expectation,
+  localRows,
+  makeMachine,
+  op,
+  registerAgents,
+  routesSince,
+  type Machine,
+} from './threadsHarness';
+
+let relay: FakeThreadsRelay;
+let clock: SharedClock;
+let m1: Machine;
+let m2: Machine;
+
+beforeEach(async () => {
+  relay = new FakeThreadsRelay();
+  clock = new SharedClock(relay);
+  m1 = makeMachine(relay, clock, { name: 'one' });
+  m2 = makeMachine(relay, clock, { name: 'two' });
+  await registerAgents(relay, m1.device, [AGENT_A, AGENT_B]);
+});
+
+afterEach(() => {
+  m1.feed.stop();
+  m2.feed.stop();
+  m1.raw.close();
+  m2.raw.close();
+});
+
+async function userPost(body: string, threadId = AGENT_A, device: ThreadsTransport = m1.device): Promise<void> {
+  await device.postMessage(threadId, { clientOpId: op('p'), body, mentions: [], ...expectation(relay) });
+}
+
+describe('ThreadFeed: bootstrap and feed', () => {
+  it('a second machine bootstraps by snapshot, then syncs a thread once it is opened there', async () => {
+    await userPost('hello');
+    relay.vendorPost(AGENT_A, { body: 'hi back' });
+    m2.feed.start();
+    const from = relay.requests.length;
+    const r = await m2.feed.runNow();
+    expect(r).toEqual({ outcome: 'synced', changed: true, epochChanged: false });
+    expect(routesSince(relay, m2.device.deviceId, from)).toEqual([ROUTE.getSnapshot, ROUTE.getEvents]);
+    const fs = m2.store.getThreadsFeedState(m2.identity);
+    expect(fs?.epoch).toBe(relay.epoch);
+    expect(fs?.cursor).toBe(encodeFeedCursor({ epoch: relay.epoch, changeSeq: relay.changeSeq }));
+    // Summaries only: a thread never opened here costs nothing but its summary.
+    expect(m2.store.getThreadRow(AGENT_A)?.head_seq).toBe(2);
+    expect(localRows(m2, AGENT_A)).toEqual([]);
+
+    await m2.feed.noteThreadOpen(AGENT_A);
+    await m2.feed.runNow();
+    expect(bodies(m2, AGENT_A)).toEqual(['hello', 'hi back']);
+    const rows = localRows(m2, AGENT_A);
+    expect(rows.map((x) => [x.epoch, x.seq])).toEqual([[1, 1], [1, 2]]);
+    // The user record's delivery came through thread sync.
+    expect(m2.store.listThreadDeliveryRows([rows[0].record_id ?? '']).map((d) => d.agent_id)).toEqual([AGENT_A]);
+    expect(threadNeedsSync(m2.store.getThreadRow(AGENT_A)!)).toBe(false);
+    // The other agent's home thread was never opened: still nothing local.
+    expect(localRows(m2, AGENT_B)).toEqual([]);
+  });
+
+  it('follows the feed: a head or deliveriesHead change on an opened thread triggers a sync', async () => {
+    m2.feed.start();
+    await m2.feed.runNow();
+    await m2.feed.noteThreadOpen(AGENT_A);
+    await m2.feed.runNow();
+    relay.vendorPost(AGENT_A, { body: 'one' });
+    let from = relay.requests.length;
+    await m2.feed.runNow();
+    expect(routesSince(relay, m2.device.deviceId, from)).toEqual([ROUTE.getEvents, ROUTE.syncThread]);
+    expect(bodies(m2, AGENT_A)).toEqual(['one']);
+
+    // A delivery change alone (the vendor picks up a user post) moves deliveriesHead.
+    await userPost('to the agent');
+    await m2.feed.runNow();
+    const rec = localRows(m2, AGENT_A).find((x) => x.body === 'to the agent')!;
+    relay.handOff();
+    relay.vendorRead(AGENT_A);
+    from = relay.requests.length;
+    await m2.feed.runNow();
+    expect(routesSince(relay, m2.device.deviceId, from)).toEqual([ROUTE.getEvents, ROUTE.syncThread]);
+    expect(m2.store.listThreadDeliveryRows([rec.record_id ?? '']).map((d) => d.state)).toEqual(['picked_up']);
+
+    // Nothing moved: one feed read, no sync.
+    from = relay.requests.length;
+    expect(await m2.feed.runNow()).toEqual({ outcome: 'synced', changed: false, epochChanged: false });
+    expect(routesSince(relay, m2.device.deviceId, from)).toEqual([ROUTE.getEvents]);
+  });
+
+  it('a feed cursor below the pruned floor gets resync and leads to a new snapshot in the same run', async () => {
+    m2.feed.start();
+    await m2.feed.runNow();
+    await m2.feed.noteThreadOpen(AGENT_A);
+    await m2.feed.runNow();
+    m2.feed.stop();
+    relay.vendorPost(AGENT_A, { body: 'while away' });
+    await m1.device.createThread({ threadId: GROUP, clientOpId: op('ct'), title: 'Plan', memberAgentIds: [AGENT_A], ...expectation(relay) });
+    await m1.device.deleteThread(GROUP, { opId: op('del') });
+    relay.completeOperations();
+    relay.pruneDeletions();
+
+    m2.feed.start();
+    const from = relay.requests.length;
+    const r = await m2.feed.runNow();
+    expect(r.outcome).toBe('synced');
+    expect(routesSince(relay, m2.device.deviceId, from)).toEqual([ROUTE.getEvents, ROUTE.getSnapshot, ROUTE.getEvents, ROUTE.syncThread]);
+    expect(bodies(m2, AGENT_A)).toEqual(['while away']);
+    expect(m2.store.getThreadsFeedState(m2.identity)?.cursor).toBe(encodeFeedCursor({ epoch: relay.epoch, changeSeq: relay.changeSeq }));
+  });
+
+  it('a thread cleared on the other machine while this one was offline loses the cleared records only', async () => {
+    m2.feed.start();
+    await m2.feed.runNow();
+    await m2.feed.noteThreadOpen(AGENT_A);
+    relay.vendorPost(AGENT_A, { body: 'a' });
+    relay.vendorPost(AGENT_A, { body: 'b' });
+    await userPost('c');
+    await m2.feed.runNow();
+    expect(bodies(m2, AGENT_A)).toEqual(['a', 'b', 'c']);
+    // A group thread with a post that machine two holds, deleted while machine two is offline.
+    await m1.device.createThread({ threadId: GROUP, clientOpId: op('ct'), title: 'Plan', memberAgentIds: [AGENT_A, AGENT_B], ...expectation(relay) });
+    await userPost('in the group', GROUP);
+    await m2.feed.runNow();
+    await m2.feed.noteThreadOpen(GROUP);
+    await m2.feed.runNow();
+    expect(bodies(m2, GROUP)).toEqual(['in the group']);
+
+    m2.feed.stop();
+    await m1.device.deleteThread(AGENT_A, { opId: op('clear') });
+    await m1.device.deleteThread(GROUP, { opId: op('delete') });
+    relay.completeOperations();
+    relay.vendorPost(AGENT_A, { body: 'after the clear' });
+
+    m2.feed.start();
+    await m2.feed.runNow();
+    expect(bodies(m2, AGENT_A)).toEqual(['after the clear']);
+    expect(m2.store.getThreadRow(AGENT_A)?.cleared_through_seq).toBe(3);
+    expect(m2.store.getThreadRow(GROUP)?.deleted_at).not.toBeNull();
+    expect(localRows(m2, GROUP)).toEqual([]);
+  });
+
+  it('a server restore: the reset leads to a snapshot under the new epoch and records written after the restore point are marked', async () => {
+    m2.feed.start();
+    await m2.feed.runNow();
+    await m2.feed.noteThreadOpen(AGENT_A);
+    relay.vendorPost(AGENT_A, { body: 'kept' });
+    await m2.feed.runNow();
+    const cp = relay.checkpoint();
+    relay.vendorPost(AGENT_A, { body: 'after the restore point' });
+    await m2.feed.runNow();
+    expect(bodies(m2, AGENT_A)).toEqual(['kept', 'after the restore point']);
+
+    relay.restore(cp);
+    relay.vendorPost(AGENT_A, { body: 'new epoch' });
+    const from = relay.requests.length;
+    const r = await m2.feed.runNow();
+    expect(r).toEqual({ outcome: 'synced', changed: true, epochChanged: true });
+    expect(routesSince(relay, m2.device.deviceId, from)).toEqual([ROUTE.getEvents, ROUTE.getSnapshot, ROUTE.getEvents, ROUTE.syncThread]);
+    expect(m2.store.getThreadsFeedState(m2.identity)?.epoch).toBe(relay.epoch);
+    const rows = localRows(m2, AGENT_A);
+    expect(rows.map((x) => [x.body, x.epoch, x.seq, x.not_in_account])).toEqual([
+      ['kept', 1, 1, 0],
+      ['after the restore point', 1, 2, 1],
+      ['new epoch', 2, 2, 0],
+    ]);
+  });
+});
+
+describe('ThreadFeed: identity, epoch and pauses', () => {
+  it('drops a result that arrives after another account signed in, and leaves the first account alone', async () => {
+    const other = new FakeThreadsRelay({ accountId: 'acct_2' });
+    const otherDevice = other.device({ deviceId: 'dev_two_b' });
+    let release: () => void = () => undefined;
+    const hold = new Promise<void>((resolve) => { release = resolve; });
+    const original = m2.device;
+    const slow = new Proxy(original, {
+      get(target, prop, receiver) {
+        if (prop === 'getSnapshot') {
+          return async (...args: Parameters<typeof original.getSnapshot>) => {
+            const out = await target.getSnapshot(...args);
+            await hold;
+            return out;
+          };
+        }
+        const v: unknown = Reflect.get(target, prop, receiver);
+        return typeof v === 'function' ? (v as (...a: unknown[]) => unknown).bind(target) : v;
+      },
+    });
+    m2.switcher.use(slow);
+    m2.feed.start();
+    const run = m2.feed.runNow();
+    await Promise.resolve();
+    m2.switcher.use(checked(otherDevice));
+    release();
+    expect(await run).toEqual({ outcome: 'paused', reason: 'identity_changed' });
+    expect(m2.store.getThreadsFeedState(m2.identity)).toBeNull();
+
+    // The next run serves the account now signed in.
+    const r = await m2.feed.runNow();
+    expect(r.outcome).toBe('synced');
+    expect(m2.store.getThreadsFeedState({ origin: other.origin, accountId: 'acct_2' })?.epoch).toBe(1);
+    expect(m2.store.getThreadsFeedState(m2.identity)).toBeNull();
+    expect(m2.store.listThreadRows(m2.identity)).toEqual([]);
+  });
+
+  it('pins every call to the identity the run started under', async () => {
+    m2.feed.start();
+    await m2.feed.runNow();
+    const seen: unknown[] = [];
+    const original = m2.device;
+    m2.switcher.use(new Proxy(original, {
+      get(target, prop, receiver) {
+        const v: unknown = Reflect.get(target, prop, receiver);
+        if (typeof v !== 'function') return v;
+        return (...args: unknown[]) => {
+          seen.push(args[args.length - 1]);
+          return (v as (...a: unknown[]) => unknown).apply(target, args);
+        };
+      },
+    }));
+    await m2.feed.runNow();
+    const pinned = seen.filter((o) => typeof o === 'object' && o !== null && 'expectIdentity' in o);
+    expect(pinned.length).toBeGreaterThan(0);
+    for (const o of pinned) expect(o).toEqual({ expectIdentity: original.identity() });
+  });
+
+  it('paused with no request while signed out, killed, not running or the transport refuses', async () => {
+    m2.feed.start();
+    const from = relay.requests.length;
+    m2.device.signedIn = false;
+    expect(await m2.feed.runNow()).toEqual({ outcome: 'paused', reason: 'signed_out' });
+    m2.device.signedIn = true;
+    m2.env.killed = true;
+    expect(await m2.feed.runNow()).toEqual({ outcome: 'paused', reason: 'killed' });
+    m2.env.killed = false;
+    m2.env.running = false;
+    expect(await m2.feed.runNow()).toEqual({ outcome: 'paused', reason: 'not_running' });
+    m2.env.running = true;
+    m2.device.availabilityOverride = { state: 'locked', message: null, retryAt: null };
+    expect(await m2.feed.runNow()).toEqual({ outcome: 'paused', reason: 'unavailable' });
+    expect(routesSince(relay, m2.device.deviceId, from)).toEqual([]);
+    expect(m2.store.getThreadsFeedState(m2.identity)).toBeNull();
+    m2.feed.stop();
+    expect(await m2.feed.runNow()).toEqual({ outcome: 'paused', reason: 'stopped' });
+  });
+
+  it('threads switched off on the server: paused, then only GET /state until they are back', async () => {
+    m2.feed.start();
+    await m2.feed.runNow();
+    relay.threadsEnabled = false;
+    let from = relay.requests.length;
+    expect(await m2.feed.runNow()).toEqual({ outcome: 'paused', reason: 'threads_disabled' });
+    expect(routesSince(relay, m2.device.deviceId, from)).toEqual([ROUTE.getEvents]);
+    from = relay.requests.length;
+    expect(await m2.feed.runNow()).toEqual({ outcome: 'paused', reason: 'threads_disabled' });
+    expect(routesSince(relay, m2.device.deviceId, from)).toEqual([]);
+    clock.advance(FEED_DISABLED_RECHECK_MS);
+    expect(await m2.feed.runNow()).toEqual({ outcome: 'paused', reason: 'threads_disabled' });
+    expect(routesSince(relay, m2.device.deviceId, from)).toEqual([ROUTE.getState]);
+    relay.threadsEnabled = true;
+    relay.vendorPost(AGENT_A, { body: 'back' });
+    clock.advance(FEED_DISABLED_RECHECK_MS);
+    from = relay.requests.length;
+    expect((await m2.feed.runNow()).outcome).toBe('synced');
+    expect(routesSince(relay, m2.device.deviceId, from)).toEqual([ROUTE.getState, ROUTE.getEvents]);
+    expect(m2.store.getThreadRow(AGENT_A)?.head_seq).toBe(1);
+  });
+
+  it('a sync answer that arrives after the epoch changed writes nothing', async () => {
+    m2.feed.start();
+    await m2.feed.runNow();
+    await m2.feed.noteThreadOpen(AGENT_A);
+    relay.vendorPost(AGENT_A, { body: 'x' });
+    let release: () => void = () => undefined;
+    let held = 0;
+    const hold = new Promise<void>((resolve) => { release = resolve; });
+    const original = m2.device;
+    m2.switcher.use(new Proxy(original, {
+      get(target, prop, receiver) {
+        if (prop === 'syncThread') {
+          return async (...args: Parameters<typeof original.syncThread>) => {
+            const out = await target.syncThread(...args);
+            held += 1;
+            await hold;
+            return out;
+          };
+        }
+        const v: unknown = Reflect.get(target, prop, receiver);
+        return typeof v === 'function' ? (v as (...a: unknown[]) => unknown).bind(target) : v;
+      },
+    }));
+    const run = m2.feed.runNow();
+    for (let i = 0; i < 50 && held === 0; i++) await Promise.resolve();
+    expect(held).toBe(1);
+    // Meanwhile a server restore, and a snapshot under the new epoch is applied.
+    relay.restore(relay.checkpoint());
+    const stored = m2.store.getThreadsFeedState(m2.identity)!.cursor;
+    const snap = await original.getSnapshot();
+    expect((await m2.store.applyThreadsSnapshot(m2.identity, snap, { cursor: stored })).applied).toBe(true);
+    release();
+    await run;
+    expect(localRows(m2, AGENT_A)).toEqual([]);
+    expect(m2.store.getThreadRow(AGENT_A)?.synced_seq).toBe(0);
+  });
+
+  it('an unexpected failure is reported once and backs off', async () => {
+    const broken = new Proxy(m2.device, {
+      get(target, prop, receiver) {
+        if (prop === 'getSnapshot') return () => Promise.reject(new TypeError('boom'));
+        const v: unknown = Reflect.get(target, prop, receiver);
+        return typeof v === 'function' ? (v as (...a: unknown[]) => unknown).bind(target) : v;
+      },
+    });
+    m2.switcher.use(broken);
+    m2.feed.start();
+    expect(await m2.feed.runNow()).toEqual({ outcome: 'failed', code: 'unexpected' });
+    expect(m2.seamErrors.map((e) => e.seam)).toEqual(['threads-feed']);
+    expect(m2.feed._state().nextDueAt).toBe(clock.now().getTime() + FEED_IDLE_POLL_MAX_MS);
+  });
+
+  it('a ring at or below the stored cursor is ignored; a newer one reads the feed', async () => {
+    m2.feed.start();
+    await m2.feed.runNow();
+    const kick = vi.spyOn(m2.feed, 'kick');
+    m2.feed.noteRing({ v: 2, epoch: relay.epoch, seq: relay.changeSeq });
+    expect(kick).not.toHaveBeenCalled();
+    m2.feed.noteRing({ v: 2, epoch: relay.epoch, seq: relay.changeSeq + 1 });
+    m2.feed.noteRing({ v: 2, epoch: relay.epoch + 1, seq: 0 });
+    m2.feed.noteRing(null);
+    expect(kick).toHaveBeenCalledTimes(3);
+  });
+});
+
+describe('ThreadFeed: cadence', () => {
+  let feed: ThreadFeed;
+  let env: { running: boolean; killed: boolean; doorbellOpen: boolean };
+  let reads: () => number;
+
+  beforeEach(() => {
+    vi.useFakeTimers({ now: relay.nowMs });
+    const m = makeMachine(relay, clock, {
+      name: 'cadence',
+      feed: { now: () => new Date(Date.now()), setInterval: (fn, ms) => setInterval(fn, ms), clearInterval: (t) => clearInterval(t) },
+    });
+    feed = m.feed;
+    env = m.env;
+    reads = () => relay.requests.filter((r) => r.deviceId === m.device.deviceId && (r.route === ROUTE.getEvents || r.route === ROUTE.getSnapshot)).length;
+  });
+
+  afterEach(() => {
+    feed.stop();
+    vi.useRealTimers();
+  });
+
+  it('reads every 5 s while active, then backs off 60, 120, 240, 300 s', async () => {
+    feed.start();
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(reads()).toBe(2); // snapshot, then the feed
+    // The snapshot changed things: active for 10 minutes.
+    await vi.advanceTimersByTimeAsync(FEED_ACTIVE_POLL_MS);
+    expect(reads()).toBe(3);
+    await vi.advanceTimersByTimeAsync(FEED_ACTIVE_WINDOW_MS);
+    const atIdle = reads();
+    const gaps: number[] = [];
+    let last = Date.now();
+    let seen = atIdle;
+    while (gaps.length < 5) {
+      await vi.advanceTimersByTimeAsync(1_000);
+      if (reads() > seen) {
+        seen = reads();
+        gaps.push(Math.round((Date.now() - last) / 1_000) * 1_000);
+        last = Date.now();
+      }
+    }
+    expect(gaps.slice(1)).toEqual([120_000, 240_000, 300_000, 300_000]);
+  });
+
+  it('reads every 60 s while the doorbell socket is open', async () => {
+    env.doorbellOpen = true;
+    feed.start();
+    await vi.advanceTimersByTimeAsync(1_000);
+    const n = reads();
+    await vi.advanceTimersByTimeAsync(THREADS_DOORBELL_POLL_MS - 1_000);
+    expect(reads()).toBe(n);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(reads()).toBe(n + 1);
+  });
+
+  it('a kick during a run causes exactly one rerun', async () => {
+    feed.start();
+    await vi.advanceTimersByTimeAsync(1_000);
+    const n = reads();
+    const p = feed.runNow();
+    feed.kick();
+    feed.kick();
+    await p;
+    expect(reads()).toBe(n + 2);
+  });
+
+  it('stop() leaves no timers', async () => {
+    feed.start();
+    await vi.advanceTimersByTimeAsync(3_000);
+    feed.stop();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+});
