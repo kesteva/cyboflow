@@ -234,4 +234,28 @@ describe('PersistentAgentsRailSection', () => {
     });
     expect(container.querySelector('[data-testid="rail-persistent-agents"]')).toBeNull();
   });
+
+  it('the section hides once the last agent is archived: its own thread comes back archived and leaves the rail', () => {
+    seed([makeAgent()], [makeThread()]);
+    const { container } = render(<PersistentAgentsRailSection />);
+    expect(screen.getByTestId('rail-thread-row-a1')).toBeInTheDocument();
+    // What main answers after the archive: the agent is out of the list and its home thread is marked archived.
+    act(() => {
+      usePersistentAgentsStore.setState({ agents: [], threadList: [makeThread({ archived: true })] });
+    });
+    expect(container.querySelector('[data-testid="rail-persistent-agents"]')).toBeNull();
+  });
+
+  it("archiving one agent leaves the rail with the other agents' threads", () => {
+    seed([makeAgent({ id: 'a1' }), makeAgent({ id: 'a2', displayName: 'Two' })], [home('a1'), home('a2', {}, 'Two')]);
+    render(<PersistentAgentsRailSection />);
+    act(() => {
+      usePersistentAgentsStore.setState({
+        agents: [makeAgent({ id: 'a2', displayName: 'Two' })],
+        threadList: [home('a1', { archived: true }), home('a2', {}, 'Two')],
+      });
+    });
+    expect(screen.queryByTestId('rail-thread-row-a1')).toBeNull();
+    expect(screen.getByTestId('rail-thread-row-a2')).toHaveTextContent('Two');
+  });
 });

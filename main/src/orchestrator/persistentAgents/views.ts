@@ -603,11 +603,15 @@ export function buildThreadSummaryView(row: ThreadRow, ctx: ThreadSummaryViewCon
   const stamped = row.account_id !== null && row.origin !== null;
   const otherAccount = stamped
     && (ctx.identity === null || ctx.identity.accountId !== row.account_id || ctx.identity.origin !== row.origin);
+  const homeAgentId = home ? row.home_agent_id ?? row.id : null;
+  // A home thread goes with its agent: archiving the agent archives its private thread on this computer too, so
+  // it leaves the rail with the agent. (In a group thread an archived agent stays a member and is skipped.)
+  const homeAgentArchived = homeAgentId !== null && (ctx.agents.get(homeAgentId)?.archived_at ?? null) !== null;
   return {
     id: row.id,
     kind: home ? 'home' : 'group',
     title: home ? null : row.title,
-    homeAgentId: home ? row.home_agent_id ?? row.id : null,
+    homeAgentId,
     members: ctx.members.filter((m) => m.thread_id === row.id).map((m) => buildThreadMemberView(m, ctx.agents)),
     unreadCount: row.unread_count,
     lastRecordAt: row.head_at,
@@ -618,7 +622,7 @@ export function buildThreadSummaryView(row: ThreadRow, ctx: ThreadSummaryViewCon
       paused: row.paused === 1,
       heldCount: row.held_count,
     },
-    archived: row.archived === 1,
+    archived: row.archived === 1 || homeAgentArchived,
     deleting: row.deleting === 1,
     deletedAt: row.deleted_at,
     earlierNotKept: ctx.earlierNotKept,

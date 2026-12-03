@@ -245,10 +245,12 @@ export class PersistentAgentsService implements PersistentAgentsFacade {
     const rows = store.listVisibleThreadRows();
     const members = store.listThreadMemberRows(rows.map((r) => r.id));
     const agents = new Map<string, AgentRow>();
-    for (const m of members) {
-      if (!agents.has(m.agent_id)) {
-        const a = store.getAgentRow(m.agent_id);
-        if (a) agents.set(m.agent_id, a);
+    // Members, and each home thread's own agent (its archived state archives the thread here).
+    const agentIds = [...members.map((m) => m.agent_id), ...rows.map((r) => r.home_agent_id ?? r.id)];
+    for (const id of agentIds) {
+      if (!agents.has(id)) {
+        const a = store.getAgentRow(id);
+        if (a) agents.set(id, a);
       }
     }
     return rows.map((row) => {

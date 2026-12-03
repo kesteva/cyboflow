@@ -36,7 +36,15 @@ describe('deriveThreadNotices', () => {
     expect(lock({ otherAccount: true }, 'ready')).toBe('Another account');
     expect(lock({ deletedAt: '2026-12-01T10:00:00.000Z' }, 'ready')).toBe('Thread deleted');
     expect(lock({ deleting: true }, 'ready')).toBe('Deleting thread');
-    expect(lock({ archived: true }, 'ready')).toBe('Thread archived');
+    expect(lock({ archived: true }, 'ready')).toBe('Agent archived');
+    expect(lock({ archived: true, kind: 'group', homeAgentId: null }, 'ready')).toBe('Thread archived');
+  });
+
+  it("a home thread is archived with its agent, and says so in the agent's terms", () => {
+    const [home] = deriveThreadNotices(makeThread({ archived: true }), 'ready');
+    expect(home.text).toBe('This agent is archived. You can read its messages here.');
+    const [group] = deriveThreadNotices(makeThread({ archived: true, kind: 'group', homeAgentId: null }), 'ready');
+    expect(group.text).toBe('This thread is archived.');
   });
 
   it('uses plain wording with no implementation terms', () => {

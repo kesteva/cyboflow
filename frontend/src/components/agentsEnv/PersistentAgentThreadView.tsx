@@ -292,6 +292,17 @@ export function PersistentAgentThreadView({
           onSend={(text) => send(threadId, text)}
           onReconnect={onReconnect}
         />
+      ) : summary.kind === 'home' ? (
+        // An agent's own thread with no agent to write to here: archived (the agents list leaves it out), or an
+        // agent this computer has not picked up yet.
+        <p
+          data-testid="thread-home-readonly"
+          className="border-t border-border-primary bg-bg-secondary px-7 py-3 text-[11px] text-text-tertiary"
+        >
+          {summary.archived
+            ? 'This agent is archived, so nothing can be sent to it.'
+            : 'This agent is not on this computer yet. You can read its messages here.'}
+        </p>
       ) : (
         <p
           data-testid="thread-group-readonly"

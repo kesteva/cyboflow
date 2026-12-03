@@ -478,7 +478,27 @@ describe('PersistentAgentThreadView', () => {
       listThreadsQuery.mockResolvedValue([makeThread({ archived: true })]);
       await mount();
       expect(await screen.findByTestId('thread-notice-archived')).toBeInTheDocument();
-      expect(screen.getByPlaceholderText('Thread archived')).toBeDisabled();
+      expect(screen.getByPlaceholderText('Agent archived')).toBeDisabled();
+    });
+
+    it("an archived agent's own thread says the agent is archived, not that the thread has several agents", async () => {
+      // The agents list leaves an archived agent out, so this computer has no agent to write to.
+      listAgentsQuery.mockResolvedValue([makeAgent({ id: 'a2', handle: 'muse', displayName: 'Muse' })]);
+      listThreadsQuery.mockResolvedValue([makeThread({ archived: true })]);
+      await mount();
+      expect(await screen.findByTestId('thread-notice-archived')).toHaveTextContent('This agent is archived');
+      expect(screen.getByTestId('thread-home-readonly')).toHaveTextContent('This agent is archived, so nothing can be sent to it.');
+      expect(screen.queryByTestId('thread-group-readonly')).toBeNull();
+      expect(screen.queryByTestId('thread-composer-input')).toBeNull();
+    });
+
+    it('an agent this computer has not picked up yet: its thread reads, and says why it cannot be written to', async () => {
+      listAgentsQuery.mockResolvedValue([makeAgent({ id: 'a2', handle: 'muse', displayName: 'Muse' })]);
+      listThreadsQuery.mockResolvedValue([makeThread()]);
+      await mount();
+      await screen.findByText('body 1');
+      expect(screen.getByTestId('thread-home-readonly')).toHaveTextContent('This agent is not on this computer yet.');
+      expect(screen.queryByTestId('thread-group-readonly')).toBeNull();
     });
   });
 });

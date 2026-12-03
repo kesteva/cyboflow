@@ -19,7 +19,8 @@ export interface ThreadNotice {
  * machine's ability to post and sync (null before a page arrived).
  */
 export function deriveThreadNotices(
-  thread: Pick<ThreadSummaryT, 'archived' | 'deleting' | 'deletedAt' | 'notInAccount' | 'otherAccount'>,
+  thread: Pick<ThreadSummaryT, 'archived' | 'deleting' | 'deletedAt' | 'notInAccount' | 'otherAccount'> &
+    Partial<Pick<ThreadSummaryT, 'kind'>>,
   status: ThreadStatusT | null,
 ): ThreadNotice[] {
   const out: ThreadNotice[] = [];
@@ -51,7 +52,12 @@ export function deriveThreadNotices(
     });
   }
   if (thread.archived) {
-    out.push({ id: 'archived', tone: 'info', text: 'This thread is archived.', composerLock: 'Thread archived' });
+    // A home thread is archived because its agent is: say so in the agent's terms.
+    out.push(
+      thread.kind === 'home'
+        ? { id: 'archived', tone: 'info', text: 'This agent is archived. You can read its messages here.', composerLock: 'Agent archived' }
+        : { id: 'archived', tone: 'info', text: 'This thread is archived.', composerLock: 'Thread archived' },
+    );
   }
   if (thread.notInAccount) {
     out.push({

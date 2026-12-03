@@ -385,6 +385,21 @@ describe('buildThreadSummaryView', () => {
     expect(buildThreadSummaryView(threadRow({ account_id: null }), { members, agents, identity: null, earlierNotKept: false }).otherAccount).toBe(false);
   });
 
+  it('a home thread whose agent is archived reads as archived; a group thread with an archived member does not', () => {
+    const archivedAgents = new Map([[AGENT, { ...agentRow, archived_at: NOW }]]);
+    expect(buildThreadSummaryView(threadRow(), { members, agents: archivedAgents, identity, earlierNotKept: false }).archived).toBe(true);
+    // The agent's row alone decides it, even with no member row for it yet.
+    expect(buildThreadSummaryView(threadRow(), { members: [], agents: archivedAgents, identity, earlierNotKept: false }).archived).toBe(true);
+    expect(buildThreadSummaryView(threadRow(), { members, agents, identity, earlierNotKept: false }).archived).toBe(false);
+    // Unknown agent: nothing says it is archived.
+    expect(buildThreadSummaryView(threadRow(), { members, agents: new Map(), identity, earlierNotKept: false }).archived).toBe(false);
+    const group = 'th_bbbbbbbbbbbbbbbbbbbbbbbbbb';
+    expect(buildThreadSummaryView(
+      threadRow({ id: group, is_home: 0, home_agent_id: null, title: 'Launch plan' }),
+      { members: [{ thread_id: group, agent_id: AGENT, joined_seq: 0, created_at: NOW, updated_at: NOW }], agents: archivedAgents, identity, earlierNotKept: false },
+    ).archived).toBe(false);
+  });
+
   it('a row flagged home whose id is not an agent id reads as a group thread', () => {
     expect(buildThreadSummaryView(threadRow({ id: 'th_cccccccccccccccccccccccccc' }), { members, agents, identity, earlierNotKept: false }).kind).toBe('group');
   });
