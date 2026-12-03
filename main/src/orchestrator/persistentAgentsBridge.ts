@@ -13,7 +13,8 @@
 import { EventEmitter } from 'node:events';
 import type {
   ActivityView, AddCredentialInput, AgentThreadCreateInput, AgentThreadDeleteOutcome, AgentThreadSummaryView,
-  AgentThreadUpdateInput, AgentThreadsStatusView, AgentView, ConnectInput,
+  AgentThreadUpdateInput, AgentThreadsHistoryView, AgentThreadsStatusView, AgentView, ConnectInput, DeleteLedgerState,
+  SetHistoryInput,
   ConnectResultData, ConnectorView, ControlVerb, CredentialReference, CredentialView, GetThreadInput, MarkReadInput,
   PairingPayload, PersistentAgentsChangedEvent, PersistentAgentsStatus, PersistentAgentThreadEvent,
   RotateCredentialInput, SendInput, SwitchConnectionInput, ThreadLoadOlderResult, ThreadPage, UsageView, VerifyView,
@@ -52,6 +53,14 @@ export interface PersistentAgentsFacade {
   updateThread(input: AgentThreadUpdateInput): Promise<void>;
   /** "Delete thread everywhere", or "Clear" for an agent's home thread (recorded in the delete ledger). */
   deleteThread(input: { threadId: string }): Promise<AgentThreadDeleteOutcome>;
+  /** The account's history option as this machine holds it (never throws a network error). */
+  historyState(): AgentThreadsHistoryView;
+  /** Read the account state from cyboflow cloud now (works without the entitlement). */
+  refreshHistoryState(): Promise<AgentThreadsHistoryView>;
+  /** Switch the history option (on needs the disclosure acknowledged; off always works). */
+  setHistoryEnabled(input: SetHistoryInput): Promise<AgentThreadsHistoryView>;
+  /** "Delete history in my account" (recorded in the delete ledger). */
+  deleteHistory(): Promise<{ opId: string; state: DeleteLedgerState }>;
   connect(input: ConnectInput): Promise<ConnectResultData>;
   verify(input: { connectionId: string }): Promise<VerifyView>;
   switchConnection(input: SwitchConnectionInput): Promise<ConnectResultData>;

@@ -22,12 +22,16 @@ import {
 } from '../../../persistentAgentsBridge';
 import {
   DISABLED_PERSISTENT_AGENTS_STATUS,
+  HISTORY_DISCLOSURE_VERSION,
   PERSISTENT_AGENT_MAX_THREAD_MESSAGE_BYTES,
   type ActivityView,
   type AgentThreadCreateInput,
   type AgentThreadDeleteOutcome,
   type AgentThreadSummaryView,
   type AgentThreadUpdateInput,
+  type AgentThreadsHistoryView,
+  type DeleteLedgerState,
+  type SetHistoryInput,
   type AgentThreadsStatusView,
   type AgentView,
   type ConnectorAvailability,
@@ -69,6 +73,10 @@ class FakeFacade implements PersistentAgentsFacade {
   async createThread(_input: AgentThreadCreateInput): Promise<{ threadId: string }> { return unexpected(); }
   async updateThread(_input: AgentThreadUpdateInput): Promise<void> { return unexpected(); }
   async deleteThread(_input: { threadId: string }): Promise<AgentThreadDeleteOutcome> { return unexpected(); }
+  historyState(): AgentThreadsHistoryView { return unexpected(); }
+  async refreshHistoryState(): Promise<AgentThreadsHistoryView> { return unexpected(); }
+  async setHistoryEnabled(_input: SetHistoryInput): Promise<AgentThreadsHistoryView> { return unexpected(); }
+  async deleteHistory(): Promise<{ opId: string; state: DeleteLedgerState }> { return unexpected(); }
   async connect(): Promise<ConnectResultData> { return unexpected(); }
   async verify(_input: { connectionId: string }): Promise<VerifyView> { return unexpected(); }
   async switchConnection(): Promise<ConnectResultData> { return unexpected(); }
@@ -168,6 +176,9 @@ describe('unset facade', () => {
       pa.createThread({ memberAgentIds: ['11111111-2222-4333-8444-555555555555'], title: 'Plan' }),
       pa.updateThread({ threadId: 't1', archived: true }),
       pa.deleteThread({ threadId: 't1' }),
+      pa.refreshHistoryState(),
+      pa.setHistoryEnabled({ enabled: false }),
+      pa.deleteHistory(),
     ]);
     for (const r of results) {
       expect(r).toMatchObject({ ok: false, error: 'feature_disabled' });
@@ -373,6 +384,41 @@ describe('thread actions through the router', () => {
     ]);
     facade.updateThread = async () => { throw named('ThreadNotWritableError', 'This thread was deleted.', { reason: 'deleted' }); };
     expect(await pa.updateThread({ threadId: TH, title: 'New' })).toEqual({ ok: false, error: 'thread_deleted', message: 'This thread was deleted.' });
+  });
+});
+
+describe('the history option through the router', () => {
+  const VIEW: AgentThreadsHistoryView = {
+    known: true, enabled: true, keptBytes: 12, quotaBytes: 100, historyFull: false, storeFull: false, historyGeneration: 3,
+    deletePending: false, disclosureVersion: HISTORY_DISCLOSURE_VERSION,
+  };
+
+  it('historyState answers unknown with no facade or a throwing one, else the facade view', async () => {
+    expect(await caller().historyState()).toMatchObject({ known: false, disclosureVersion: HISTORY_DISCLOSURE_VERSION });
+    const facade = new FakeFacade();
+    setPersistentAgentsFacade(facade);
+    expect(await caller().historyState()).toMatchObject({ known: false });
+    facade.historyState = () => VIEW;
+    expect(await caller().historyState()).toEqual(VIEW);
+  });
+
+  it('set, refresh and delete pass through; a malformed acknowledgement is rejected', async () => {
+    const facade = new FakeFacade();
+    const seen: unknown[] = [];
+    facade.setHistoryEnabled = async (input) => { seen.push(input); return VIEW; };
+    facade.refreshHistoryState = async () => VIEW;
+    facade.deleteHistory = async () => ({ opId: 'hdel:1', state: 'pending' });
+    setPersistentAgentsFacade(facade);
+    const pa = caller();
+    expect(await pa.setHistoryEnabled({ enabled: true, acknowledgedDisclosureVersion: HISTORY_DISCLOSURE_VERSION })).toEqual({ ok: true, history: VIEW });
+    expect(await pa.setHistoryEnabled({ enabled: false })).toEqual({ ok: true, history: VIEW });
+    expect(seen).toEqual([{ enabled: true, acknowledgedDisclosureVersion: HISTORY_DISCLOSURE_VERSION }, { enabled: false }]);
+    expect(await pa.refreshHistoryState()).toEqual({ ok: true, history: VIEW });
+    expect(await pa.deleteHistory()).toEqual({ ok: true, opId: 'hdel:1', state: 'pending' });
+    expect(await codeOf(pa.setHistoryEnabled({ enabled: true, acknowledgedDisclosureVersion: 0 }))).toBe('BAD_REQUEST');
+    expect(await codeOf(pa.setHistoryEnabled({ enabled: 'yes' } as never))).toBe('BAD_REQUEST');
+    facade.setHistoryEnabled = async () => { throw named('InvalidAgentInputError', 'Confirm what keeping history means first.'); };
+    expect(await pa.setHistoryEnabled({ enabled: true })).toEqual({ ok: false, error: 'invalid_input', message: 'Confirm what keeping history means first.' });
   });
 });
 

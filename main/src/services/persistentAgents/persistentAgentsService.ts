@@ -49,6 +49,9 @@ import {
   type AgentThreadDeleteOutcome,
   type AgentThreadStatus,
   type AgentThreadUpdateInput,
+  type AgentThreadsHistoryView,
+  type DeleteLedgerState,
+  type SetHistoryInput,
   type AgentThreadSummaryView,
   type AgentThreadsStatusView,
   type AgentView,
@@ -89,6 +92,7 @@ import type { HistoryPager } from './threads/historyPager';
 import type { PostOutbox } from './threads/postOutbox';
 import type { ThreadFeed } from './threads/threadFeed';
 import type { ThreadManagement } from './threads/threadManagement';
+import { UNKNOWN_HISTORY_VIEW, type HistorySettings } from './threads/historySettings';
 import { THREADS_ACTION_COPY } from './threads/threadsErrors';
 import { errorName, pinnedTo, storeIdentity } from './threads/threadsWork';
 
@@ -101,6 +105,7 @@ export interface PersistentAgentsThreadsDeps {
   directory: Pick<DirectorySync, 'registerPending'>;
   lifecycle: Pick<AgentLifecycle, 'disconnect' | 'repair' | 'probe'>;
   management: Pick<ThreadManagement, 'create' | 'update' | 'remove'>;
+  history: Pick<HistorySettings, 'view' | 'refresh' | 'setEnabled' | 'deleteHistory'>;
 }
 
 export interface PersistentAgentsServiceDeps {
@@ -327,6 +332,26 @@ export class PersistentAgentsService implements PersistentAgentsFacade {
     this.guard();
     const out = await this.threadWorkers().management.remove(input);
     return { opId: out.opId, action: out.kind === 'clear_thread' ? 'clear' : 'delete', state: out.state };
+  }
+
+  historyState(): AgentThreadsHistoryView {
+    const history = this.deps.threads?.history;
+    return history ? history.view(this.signedIn()) : { ...UNKNOWN_HISTORY_VIEW };
+  }
+
+  async refreshHistoryState(): Promise<AgentThreadsHistoryView> {
+    this.guard();
+    return this.threadWorkers().history.refresh();
+  }
+
+  async setHistoryEnabled(input: SetHistoryInput): Promise<AgentThreadsHistoryView> {
+    this.guard();
+    return this.threadWorkers().history.setEnabled(input);
+  }
+
+  async deleteHistory(): Promise<{ opId: string; state: DeleteLedgerState }> {
+    this.guard();
+    return this.threadWorkers().history.deleteHistory();
   }
 
   /** One page of a thread as this machine holds it; reading a thread marks it opened here. */

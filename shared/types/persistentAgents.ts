@@ -666,6 +666,32 @@ export interface AgentThreadUpdateInput { threadId: string; title?: string; arch
  * done = finished everywhere.
  */
 export interface AgentThreadDeleteOutcome { opId: string; action: 'clear' | 'delete'; state: DeleteLedgerState }
+/**
+ * The version of the history-option disclosure the enable dialog shows (its text lives in the renderer). Switching
+ * the option on is accepted only with acknowledgedDisclosureVersion equal to it; raise it whenever what the dialog
+ * discloses changes.
+ */
+export const HISTORY_DISCLOSURE_VERSION = 1;
+/** The account's history option as this machine knows it (Settings → Integrations). */
+export interface AgentThreadsHistoryView {
+  /** False until this machine has the account's state (never synced, or signed out): the numbers are then 0. */
+  known: boolean;
+  /** On: records written from now on are kept until deleted. Off: they expire after 7 days. */
+  enabled: boolean;
+  /** Body and link bytes of the records the account keeps. */
+  keptBytes: number;
+  quotaBytes: number;
+  /** keptBytes reached quotaBytes: new records get a 7-day expiry ("history full"). */
+  historyFull: boolean;
+  /** The account's store is full: new messages are refused until space is freed. */
+  storeFull: boolean;
+  historyGeneration: number | null;
+  /** A "Delete history in my account" issued here has not finished yet. */
+  deletePending: boolean;
+  /** HISTORY_DISCLOSURE_VERSION, for the enable dialog to acknowledge. */
+  disclosureVersion: number;
+}
+export interface SetHistoryInput { enabled: boolean; acknowledgedDisclosureVersion?: number }
 export interface AddCredentialInput { vendor: VendorCredentialVendor; label: string; secret: string }
 export interface RotateCredentialInput { id: string; secret: string }
 
@@ -698,6 +724,8 @@ export type DisconnectResult = PersistentAgentsResult<{
 export type OkResult = PersistentAgentsResult;
 export type CreateThreadResult = PersistentAgentsResult<{ threadId: string }>;
 export type DeleteThreadResult = PersistentAgentsResult<AgentThreadDeleteOutcome>;
+export type HistoryResult = PersistentAgentsResult<{ history: AgentThreadsHistoryView }>;
+export type DeleteHistoryResult = PersistentAgentsResult<{ opId: string; state: DeleteLedgerState }>;
 export type CredentialMutationResult = PersistentAgentsResult<{ credential: CredentialView }>;
 /** Without `detach`, a referenced key fails with error 'in_use' + referencedBy. */
 export type ForgetCredentialResult = PersistentAgentsResult;

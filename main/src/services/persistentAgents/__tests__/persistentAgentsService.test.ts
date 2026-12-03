@@ -5,6 +5,7 @@ import type { PersistentAgentsFacade } from '../../../orchestrator/persistentAge
 import type { ThreadsTransport, ThreadsTransportIdentity } from '../threadsContract';
 import { THREAD_MESSAGE_MAX_BYTES } from '../../../../../shared/types/relayProtocol';
 import { createFakeConnector, makeHarness, type Harness } from './fakeConnector';
+import { UNKNOWN_HISTORY_VIEW } from '../threads/historySettings';
 
 let h: Harness;
 afterEach(() => { h?.raw.close(); });
@@ -39,6 +40,12 @@ function stubThreads(identity: ThreadsTransportIdentity | null = IDENTITY): Pers
       create: vi.fn(async () => ({ threadId: `th_${'a'.repeat(26)}` })),
       update: vi.fn(async () => undefined),
       remove: vi.fn(async () => ({ opId: 'clr:1', kind: 'clear_thread' as const, state: 'pending' as const })),
+    },
+    history: {
+      view: vi.fn(() => ({ ...UNKNOWN_HISTORY_VIEW, known: true, enabled: true })),
+      refresh: vi.fn(async () => ({ ...UNKNOWN_HISTORY_VIEW, known: true })),
+      setEnabled: vi.fn(async () => ({ ...UNKNOWN_HISTORY_VIEW, known: true })),
+      deleteHistory: vi.fn(async () => ({ opId: 'hdel:1', state: 'pending' as const })),
     },
   };
 }

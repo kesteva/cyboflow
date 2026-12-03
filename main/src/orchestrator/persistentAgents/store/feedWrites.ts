@@ -258,6 +258,21 @@ export function applyFeedPage(
 }
 
 /**
+ * GET /state or PUT /settings answered: the account state (option, sizes, quota, history generation), applied only
+ * when it is from the epoch this machine holds (another epoch means a restore the feed has not taken in yet).
+ * Returns whether it applied.
+ */
+export function applyAccountState(core: StoreCore, identity: ThreadsIdentity, state: ThreadsAccountState): Promise<boolean> {
+  return core.write(THREADS_QUEUE, () => {
+    const fs = getFeedStateRow(core, identity);
+    if (!fs || fs.epoch === null || !isAccountState(state) || state.epoch !== fs.epoch) return { result: false, emits: [] };
+    const changed = accountDiffers(fs, state);
+    writeAccountInTxn(core, identity, state, core.iso());
+    return { result: true, emits: changed ? [{ t: 'a', ev: { kind: 'history', agentId: null } }] : [] };
+  });
+}
+
+/**
  * Forget the feed position (a `resync` or `reset` answer): the next round takes a snapshot. Rows stay; the
  * snapshot reconciles them.
  */

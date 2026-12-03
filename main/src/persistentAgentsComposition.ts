@@ -49,6 +49,7 @@ import { HistoryPager } from './services/persistentAgents/threads/historyPager';
 import { PostOutbox } from './services/persistentAgents/threads/postOutbox';
 import { ThreadDeletes } from './services/persistentAgents/threads/threadDeletes';
 import { ThreadManagement } from './services/persistentAgents/threads/threadManagement';
+import { HistorySettings } from './services/persistentAgents/threads/historySettings';
 import { ThreadFeed } from './services/persistentAgents/threads/threadFeed';
 import { errorName } from './services/persistentAgents/threads/threadsWork';
 
@@ -85,6 +86,7 @@ export interface PersistentAgentsThreadWorkers extends PersistentAgentsThreadsDe
   binder: ConnectionBinder;
   deletes: ThreadDeletes;
   management: ThreadManagement;
+  history: HistorySettings;
 }
 
 export interface PersistentAgentsComposition {
@@ -277,7 +279,8 @@ export function composePersistentAgents(deps: PersistentAgentsCompositionDeps): 
       revokeUnregistered: () => conn().runRevokeRetries(),
     });
     const management = new ThreadManagement({ ...common, deletes, onChanged: () => feed.kick() });
-    threads = { transport, feed, outbox, pager, directory, lifecycle, binder, deletes, management };
+    const history = new HistorySettings({ ...common, deletes, onChanged: () => feed.kick() });
+    threads = { transport, feed, outbox, pager, directory, lifecycle, binder, deletes, management, history };
   }
 
   connections = new ConnectionService({

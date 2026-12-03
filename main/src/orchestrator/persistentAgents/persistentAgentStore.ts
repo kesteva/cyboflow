@@ -40,6 +40,7 @@ import type {
   ThreadsDeleteAccepted,
   ThreadsDeleteKind,
   ThreadsFeedPage,
+  ThreadsAccountState,
   ThreadsSnapshot,
   ThreadSummaryView,
   ThreadSyncPage,
@@ -354,6 +355,11 @@ export class PersistentAgentStore {
     identity: ThreadsIdentity, page: ThreadsFeedPage, expected: { cursor: string },
   ): Promise<feedWrites.FeedPageApplyResult> {
     return feedWrites.applyFeedPage(this.core, identity, page, expected);
+  }
+
+  /** GET /state or PUT /settings answered: the account state, when it is from the epoch held here. */
+  applyThreadsAccountState(identity: ThreadsIdentity, state: ThreadsAccountState): Promise<boolean> {
+    return feedWrites.applyAccountState(this.core, identity, state);
   }
 
   /** A resync / reset answer: forget the feed cursor so the next round takes a snapshot. */

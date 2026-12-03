@@ -14,6 +14,10 @@
  *   createThread          : mutation     -> CreateThreadResult       (idempotent on a passed client-minted threadId)
  *   updateThread          : mutation     -> OkResult                 (rename, archive/restore, turn limit)
  *   deleteThread          : mutation     -> DeleteThreadResult       ("Delete thread everywhere"; a home thread is cleared)
+ *   historyState          : query        -> AgentThreadsHistoryView  (local copy; unset -> unknown)
+ *   refreshHistoryState   : mutation     -> HistoryResult            (GET /state; works without the entitlement)
+ *   setHistoryEnabled     : mutation     -> HistoryResult            (on needs acknowledgedDisclosureVersion)
+ *   deleteHistory         : mutation     -> DeleteHistoryResult      ("Delete history in my account")
  *   connect               : mutation     -> ConnectMutationResult    (may carry the one-time pairing secret)
  *   verify                : mutation     -> VerifyResult
  *   switchConnection      : mutation     -> ConnectMutationResult    (may carry the one-time pairing secret)
@@ -66,6 +70,7 @@ import {
   CONNECTOR_ERROR_KINDS,
   CONTROL_VERBS,
   DISABLED_PERSISTENT_AGENTS_STATUS,
+  HISTORY_DISCLOSURE_VERSION,
   isOneOf,
   PERSISTENT_AGENT_HANDLE_RE,
   PERSISTENT_AGENT_LINK_RE,
@@ -95,12 +100,15 @@ import type {
   ConnectorAvailabilityState,
   ConnectorErrorKind,
   ConnectorView,
+  AgentThreadsHistoryView,
   CreateThreadResult,
   CredentialMutationResult,
+  DeleteHistoryResult,
   DeleteThreadResult,
   CredentialView,
   DisconnectResult,
   ForgetCredentialResult,
+  HistoryResult,
   OkResult,
   PairingPayload,
   PersistentAgentsChangedEvent,
@@ -509,6 +517,33 @@ export const persistentAgentsRouter = router({
   deleteThread: protectedProcedure
     .input(z.object({ threadId: id }).strict())
     .mutation(({ input }): Promise<DeleteThreadResult> => run((f) => f.deleteThread(input))),
+
+  historyState: protectedProcedure.query((): AgentThreadsHistoryView => {
+    const unknown: AgentThreadsHistoryView = {
+      known: false, enabled: false, keptBytes: 0, quotaBytes: 0, historyFull: false, storeFull: false,
+      historyGeneration: null, deletePending: false, disclosureVersion: HISTORY_DISCLOSURE_VERSION,
+    };
+    const f = peekPersistentAgentsFacade();
+    if (!f) return unknown;
+    try {
+      return f.historyState();
+    } catch {
+      return unknown;
+    }
+  }),
+
+  refreshHistoryState: protectedProcedure
+    .mutation((): Promise<HistoryResult> => run(async (f) => ({ history: await f.refreshHistoryState() }))),
+
+  setHistoryEnabled: protectedProcedure
+    .input(z.object({
+      enabled: z.boolean(),
+      acknowledgedDisclosureVersion: z.number().int().min(1).optional(),
+    }).strict())
+    .mutation(({ input }): Promise<HistoryResult> => run(async (f) => ({ history: await f.setHistoryEnabled(input) }))),
+
+  deleteHistory: protectedProcedure
+    .mutation((): Promise<DeleteHistoryResult> => run((f) => f.deleteHistory())),
 
   connect: protectedProcedure
     .input(z.object({ agent: newAgent, connection: connectionInput }).strict())
