@@ -12,10 +12,12 @@ export function AgentsTab({
   onConnect,
   onOpenPairing,
   onReconnect,
+  onNewThread,
 }: {
   onConnect: () => void;
   onOpenPairing: (agentId: string) => void;
   onReconnect: (agentId: string) => void;
+  onNewThread?: (agentId: string) => void;
 }): React.JSX.Element {
   const agents = usePersistentAgentsStore((s) => s.agents);
   const agentsStatus = usePersistentAgentsStore((s) => s.agentsStatus);
@@ -86,6 +88,7 @@ export function AgentsTab({
             onOpen={(id) => selectPersistentThread(id)}
             onOpenPairing={onOpenPairing}
             onReconnect={onReconnect}
+            {...(onNewThread !== undefined ? { onNewThread } : {})}
           />
         ))}
       </div>

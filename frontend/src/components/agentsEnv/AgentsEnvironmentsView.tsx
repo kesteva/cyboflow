@@ -9,6 +9,7 @@ import { AgentsTab } from './AgentsTab';
 import { ConnectAgentDialog } from './ConnectAgentDialog';
 import { EnvironmentsTab } from './EnvironmentsTab';
 import { AddEnvironmentDialog } from './AddEnvironmentDialog';
+import { NewThreadDialog } from './NewThreadDialog';
 import { PersistentAgentThreadView } from './PersistentAgentThreadView';
 
 const TABS: ReadonlyArray<{ id: AgentsEnvTab; label: string }> = [
@@ -31,6 +32,8 @@ export function AgentsEnvironmentsView(): React.JSX.Element {
   const [addEnvOpen, setAddEnvOpen] = useState(false);
   const [resumeAgentId, setResumeAgentId] = useState<string | null>(null);
   const [reconnectAgentId, setReconnectAgentId] = useState<string | null>(null);
+  // Open = the New thread dialog; its value is the agent whose card opened it (null from the header button).
+  const [newThread, setNewThread] = useState<{ agentId: string | null } | null>(null);
 
   // Opening the pane is an implicit user action: ask main to decrypt the saved cloud sign-in (a no-op after
   // a failed decrypt, and when there is nothing to unlock).
@@ -94,7 +97,18 @@ export function AgentsEnvironmentsView(): React.JSX.Element {
               <div className="eyebrow text-text-tertiary">Machines · persistent agents</div>
               <h2 className="text-base font-bold text-text-primary">Agents &amp; Environments</h2>
             </div>
-            <div className="ml-auto">
+            <div className="ml-auto flex items-center gap-2">
+              {tab === 'agents' && threadId === null && agents.some((a) => a.archivedAt === null) && (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  icon={<Plus className="h-3 w-3" />}
+                  data-testid="agents-new-thread-button"
+                  onClick={() => setNewThread({ agentId: null })}
+                >
+                  New thread
+                </Button>
+              )}
               {tab === 'agents' && threadId === null && (
                 <Button
                   variant="primary"
@@ -170,10 +184,16 @@ export function AgentsEnvironmentsView(): React.JSX.Element {
             onConnect={() => setConnectOpen(true)}
             onOpenPairing={setResumeAgentId}
             onReconnect={setReconnectAgentId}
+            onNewThread={(agentId) => setNewThread({ agentId })}
           />
         )}
       </div>
 
+      <NewThreadDialog
+        isOpen={newThread !== null}
+        preselectAgentId={newThread?.agentId ?? null}
+        onClose={() => setNewThread(null)}
+      />
       <AddEnvironmentDialog isOpen={addEnvOpen} onClose={() => setAddEnvOpen(false)} />
 
       <ConnectAgentDialog

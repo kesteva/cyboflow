@@ -191,3 +191,15 @@ export const MEMBER_SKIPPED_TITLE = 'Skipped: this agent is archived or disconne
 /** A member this computer has no agent row for. */
 export const MEMBER_NOT_HERE_COPY =
   "This agent isn't set up on this computer yet. It appears here once your agents finish syncing.";
+
+/**
+ * What membership means, shown by the New thread and Add member dialogs (design 6.4). The wording is pinned by a
+ * test; raise GROUP_THREAD_DISCLOSURE_VERSION in shared/types/persistentAgents.ts whenever it changes.
+ */
+export const THREAD_JOIN_CONSENT =
+  "Every message in this thread, including other agents' replies, is sent to each member's vendor. Agents can be influenced by each other's text.";
+
+/** Said under a Remove: what removing does and what it cannot undo. */
+export function removeMemberCopy(name: string): string {
+  return `Messages not yet delivered to ${name} are withdrawn, and it stops getting this thread's messages. What it has already read cannot be taken back.`;
+}

@@ -1,6 +1,6 @@
 import React from 'react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { act, render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { makeAgent, makeStatus, makeHostsStatus, makeLocalHost, makeThread } from './fixtures';
 
 let unlockMutate: ReturnType<typeof vi.fn>;
@@ -83,6 +83,22 @@ describe('AgentsEnvironmentsView', () => {
     expect(screen.getByTestId('environment-card-local')).toBeInTheDocument();
     expect(screen.getByTestId('agents-env-tab-environments')).toHaveAttribute('aria-selected', 'true');
     expect(screen.queryByTestId('agents-empty')).toBeNull();
+  });
+
+  it('New thread shows in the header once an agent exists, and from a card opens the dialog with that agent checked', async () => {
+    render(<AgentsEnvironmentsView />);
+    expect(screen.queryByTestId('agents-new-thread-button')).toBeNull();
+    act(() => {
+      seed([makeAgent({ id: 'a1' }), makeAgent({ id: 'a2', handle: 'muse', displayName: 'Muse' })], 'ready', [makeThread()]);
+    });
+    expect(await screen.findByTestId('agents-new-thread-button')).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('agents-new-thread-button'));
+    expect(screen.getByTestId('new-thread-dialog')).toBeInTheDocument();
+    expect(screen.getByTestId('new-thread-member-a1')).not.toBeChecked();
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    await waitFor(() => expect(screen.queryByTestId('new-thread-dialog')).toBeNull());
+    fireEvent.click(screen.getAllByTestId('agent-new-thread')[1]);
+    expect(screen.getByTestId('new-thread-member-a2')).toBeChecked();
   });
 
   it('the empty state shows a Connect CTA that opens the dialog', async () => {

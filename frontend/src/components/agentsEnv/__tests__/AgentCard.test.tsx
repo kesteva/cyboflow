@@ -72,6 +72,16 @@ describe('AgentCard', () => {
     }
   });
 
+  it('New thread is offered only when the card is given a handler, and passes its agent', () => {
+    const onNewThread = vi.fn();
+    const { unmount } = render(<AgentCard agent={makeAgent()} {...handlers()} />);
+    expect(screen.queryByTestId('agent-new-thread')).toBeNull();
+    unmount();
+    render(<AgentCard agent={makeAgent({ id: 'a9' })} {...handlers()} onNewThread={onNewThread} />);
+    fireEvent.click(screen.getByTestId('agent-new-thread'));
+    expect(onNewThread).toHaveBeenCalledWith('a9');
+  });
+
   it('no connection reads Not connected with a neutral dot', () => {
     render(<AgentCard agent={makeAgent({ connection: null })} {...handlers()} />);
     expect(screen.getByText('Not connected')).toBeInTheDocument();

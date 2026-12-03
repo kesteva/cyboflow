@@ -100,11 +100,14 @@ export function AgentCard({
   onOpen,
   onOpenPairing,
   onReconnect,
+  onNewThread,
 }: {
   agent: AgentViewT;
   onOpen: (id: string) => void;
   onOpenPairing: (id: string) => void;
   onReconnect: (id: string) => void;
+  /** Opens the New thread dialog with this agent checked; without it the card has no New thread button. */
+  onNewThread?: (agentId: string) => void;
 }): React.JSX.Element {
   const now = useNow(30_000);
   const disconnect = usePersistentAgentsStore((s) => s.disconnect);
@@ -213,6 +216,11 @@ export function AgentCard({
         <Button size="sm" variant="secondary" data-testid="agent-open-thread" onClick={() => onOpen(agent.id)}>
           Open thread
         </Button>
+        {onNewThread !== undefined && (
+          <Button size="sm" variant="ghost" data-testid="agent-new-thread" onClick={() => onNewThread(agent.id)}>
+            New thread
+          </Button>
+        )}
         {hasPairingDetails(agent) && (
           <Button size="sm" variant="ghost" data-testid="agent-pairing-details" onClick={() => onOpenPairing(agent.id)}>
             Pairing details
