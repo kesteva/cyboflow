@@ -49,6 +49,7 @@ export function makeStatus(over: Partial<AgentsFeatureStatus> = {}): AgentsFeatu
     killed: false,
     running: true,
     bridgeDisabled: false,
+    threadsDisabled: false,
     ...over,
   };
 }

@@ -17,7 +17,7 @@ import {
   persistentAgentEvents,
   PERSISTENT_AGENTS_CHANNEL,
 } from '../orchestrator/persistentAgentsBridge';
-import { PERSISTENT_AGENTS_KILL_SWITCH_ENV } from '../services/persistentAgents/flags';
+import { PERSISTENT_AGENTS_KILL_SWITCH_ENV, THREADS_KILL_SWITCH_ENV, isThreadsKilled } from '../services/persistentAgents/flags';
 import type { ConnectorWiringContext } from '../services/persistentAgents/connectorContract';
 import type { PersistentAgentsChangedEvent } from '../../../shared/types/persistentAgents';
 import { BRIDGE_DESCRIPTOR } from '../../../shared/types/__tests__/persistentAgentsFixtures';
@@ -95,6 +95,7 @@ beforeEach(() => {
 afterEach(() => {
   for (const c of comps.splice(0)) c.stop();
   delete process.env[PERSISTENT_AGENTS_KILL_SWITCH_ENV];
+  delete process.env[THREADS_KILL_SWITCH_ENV];
   _resetPersistentAgentsFacadeForTesting();
   vi.useRealTimers();
   raw.close();
@@ -145,6 +146,17 @@ describe('composePersistentAgents', () => {
     expect(vi.getTimerCount()).toBe(0);
     expect(wiringCalls).toEqual([]);
     expect(sendState('m1')).toBe('in_flight');
+  });
+
+  it('threads kill switch → status().threadsDisabled, read on every call; the core still runs', () => {
+    const c = compose();
+    expect(c.service.status().threadsDisabled).toBe(false);
+    process.env[THREADS_KILL_SWITCH_ENV] = '1';
+    expect(c.service.status()).toMatchObject({ threadsDisabled: true, running: true });
+    process.env[THREADS_KILL_SWITCH_ENV] = '0';
+    expect(c.service.status().threadsDisabled).toBe(false);
+    expect(isThreadsKilled({ [THREADS_KILL_SWITCH_ENV]: '1' })).toBe(true);
+    expect(isThreadsKilled({})).toBe(false);
   });
 
   it('config toggle stops then restarts the wiring and emits status', () => {

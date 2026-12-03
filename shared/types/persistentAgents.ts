@@ -34,9 +34,12 @@ export interface PersistentAgentsStatus {
   running: boolean;
   /** CYBOFLOW_DISABLE_BRIDGE=1. */
   bridgeDisabled: boolean;
+  /** CYBOFLOW_DISABLE_AGENT_THREADS=1: no thread API request is made; reads answer, posts stay pending. */
+  threadsDisabled: boolean;
 }
 export const DISABLED_PERSISTENT_AGENTS_STATUS: PersistentAgentsStatus = {
   devBuild: false, configEnabled: false, enabled: false, killed: false, running: false, bridgeDisabled: false,
+  threadsDisabled: false,
 };
 
 // ==== Code-validated enums (no CHECK in SQL) ================================================

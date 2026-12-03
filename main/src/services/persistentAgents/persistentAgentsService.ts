@@ -70,6 +70,8 @@ export interface PersistentAgentsServiceDeps {
   isEnabled: () => boolean;
   isKilled: () => boolean;
   isBridgeKilled: () => boolean;
+  /** isThreadsKilled() (CYBOFLOW_DISABLE_AGENT_THREADS), read on every status() call. */
+  isThreadsKilled: () => boolean;
   now: () => Date;
   logger: LoggerLike;
 }
@@ -87,6 +89,7 @@ export class PersistentAgentsService implements PersistentAgentsFacade {
       killed,
       running: enabled && !killed,
       bridgeDisabled: this.deps.isBridgeKilled(),
+      threadsDisabled: this.deps.isThreadsKilled(),
     };
   }
 

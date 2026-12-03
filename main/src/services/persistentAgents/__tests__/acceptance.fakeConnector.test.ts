@@ -31,6 +31,7 @@ describe('persistent agents acceptance (fake connectors)', () => {
       store: h.store, registry: h.registry, connections: h.connections, credentials: h.credentials, pump: h.pump,
       outbox: h.outbox, now: h.clock.now, logger: h.logger,
       isAvailable: () => true, isConfigEnabled: () => true, isEnabled: () => true, isKilled: () => false, isBridgeKilled: () => false,
+      isThreadsKilled: () => false,
     });
 
     // connect

@@ -7,7 +7,7 @@ import { createFakeConnector, makeHarness, type Harness } from './fakeConnector'
 let h: Harness;
 afterEach(() => { h?.raw.close(); });
 
-interface Flags { available: boolean; configEnabled: boolean; enabled: boolean; killed: boolean; bridgeKilled: boolean }
+interface Flags { available: boolean; configEnabled: boolean; enabled: boolean; killed: boolean; bridgeKilled: boolean; threadsKilled: boolean }
 
 function makeService(flags: Flags): PersistentAgentsService {
   return new PersistentAgentsService({
@@ -18,15 +18,17 @@ function makeService(flags: Flags): PersistentAgentsService {
     isEnabled: () => flags.enabled,
     isKilled: () => flags.killed,
     isBridgeKilled: () => flags.bridgeKilled,
+    isThreadsKilled: () => flags.threadsKilled,
   });
 }
-const ON: Flags = { available: true, configEnabled: true, enabled: true, killed: false, bridgeKilled: false };
+const ON: Flags = { available: true, configEnabled: true, enabled: true, killed: false, bridgeKilled: false, threadsKilled: false };
 
 describe('PersistentAgentsService', () => {
   it('status() derives every field from its own input', () => {
     h = makeHarness();
     expect(makeService(ON).status()).toEqual({
       devBuild: true, configEnabled: true, enabled: true, killed: false, running: true, bridgeDisabled: false,
+      threadsDisabled: false,
     });
     expect(makeService({ ...ON, available: false }).status().devBuild).toBe(false);
     expect(makeService({ ...ON, configEnabled: false }).status().configEnabled).toBe(false);
@@ -35,6 +37,18 @@ describe('PersistentAgentsService', () => {
     const killed = makeService({ ...ON, killed: true }).status();
     expect(killed).toMatchObject({ enabled: true, killed: true, running: false });
     expect(makeService({ ...ON, bridgeKilled: true }).status()).toMatchObject({ bridgeDisabled: true, running: true });
+    expect(makeService({ ...ON, threadsKilled: true }).status()).toMatchObject({ threadsDisabled: true, running: true });
+  });
+
+  it('status().threadsDisabled reads the threads switch on every call', () => {
+    h = makeHarness();
+    const flags: Flags = { ...ON };
+    const svc = makeService(flags);
+    expect(svc.status().threadsDisabled).toBe(false);
+    flags.threadsKilled = true;
+    expect(svc.status().threadsDisabled).toBe(true);
+    flags.threadsKilled = false;
+    expect(svc.status().threadsDisabled).toBe(false);
   });
 
   it('every mutation refuses when not running; reads still answer', async () => {

@@ -30,7 +30,7 @@ import type {
 import { ConnectorRegistry } from './services/persistentAgents/connectorRegistry';
 import { ConnectionService } from './services/persistentAgents/connectionService';
 import { CredentialService } from './services/persistentAgents/credentialService';
-import { isBridgeKilled, isPersistentAgentsKilled } from './services/persistentAgents/flags';
+import { isBridgeKilled, isPersistentAgentsKilled, isThreadsKilled } from './services/persistentAgents/flags';
 import { InboundPump } from './services/persistentAgents/inboundPump';
 import { OutboxWorker } from './services/persistentAgents/outbox';
 import { PersistentAgentsService } from './services/persistentAgents/persistentAgentsService';
@@ -139,6 +139,7 @@ export function composePersistentAgents(deps: PersistentAgentsCompositionDeps): 
     isEnabled: () => configManager.isAgentsEnabled(),
     isKilled: () => isPersistentAgentsKilled(),
     isBridgeKilled: () => isBridgeKilled(),
+    isThreadsKilled: () => isThreadsKilled(),
   });
   setPersistentAgentsFacade(service);
 
