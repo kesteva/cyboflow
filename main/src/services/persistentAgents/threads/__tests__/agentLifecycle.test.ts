@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { BRIDGE_FIXTURE_DEFINITION } from '../../../../../../shared/types/__tests__/persistentAgentsFixtures';
 import { FakeThreadsRelay, type FakeThreadsDevice } from '../../connectors/bridge/__tests__/fakeThreadsRelay';
 import { ConnectorError } from '../../connectorErrors';
+import { THREADS_ACTION_COPY } from '../threadsErrors';
 import type { ThreadsTransport } from '../../threadsContract';
 import { AgentLifecycle, REPLACE_LOST_COPY, replaceOpId, type AgentLifecycleDeps } from '../agentLifecycle';
 import { DirectorySync } from '../directorySync';
@@ -271,7 +272,7 @@ describe('AgentLifecycle: repair, disconnect, probe', () => {
   it('disconnect revokes here, then through the directory with the generation', async () => {
     const { m, lifecycle, spy, agent, other } = await setup();
     const out = await lifecycle.disconnect(agent.agentId);
-    expect(out).toEqual({ connectionId: agent.connectionId, remoteRevoke: 'done', offerForgetCredentialId: null });
+    expect(out).toEqual({ connectionId: agent.connectionId, remoteRevoke: 'done', offerForgetCredentialId: null, supersededBy: null });
     expect(spy.calls.find((c) => c.route === 'disconnectAgent')?.args[1]).toMatchObject({ expectGeneration: 1 });
     const row = m.store.getConnectionRow(agent.connectionId)!;
     expect([row.state, row.remote_revoke_state]).toEqual(['revoked', 'done']);
@@ -301,13 +302,34 @@ describe('AgentLifecycle: repair, disconnect, probe', () => {
     expect(m.store.getAgentRow(agent.agentId)?.relay_generation).toBe(2);
   });
 
-  it('a disconnect after another machine replaced the connection leaves the new one alone', async () => {
-    const { relay, m, lifecycle, agent, other } = await setup();
+  it('a disconnect after another machine replaced the connection leaves the new one alone and says so', async () => {
+    const { relay, m, lifecycle, spy, agent, other } = await setup();
+    m.feed.start();
     const winner = relay.createConnection();
     await other.replaceAgent(agent.agentId, { clientOpId: op('re'), expectGeneration: 1, newConnectionId: winner });
-    expect((await lifecycle.disconnect(agent.agentId)).remoteRevoke).toBe('done');
+    const out = await lifecycle.disconnect(agent.agentId);
+    expect(out).toEqual({
+      connectionId: agent.connectionId, remoteRevoke: 'done', offerForgetCredentialId: null,
+      supersededBy: { connectionId: winner, message: THREADS_ACTION_COPY.generationConflict },
+    });
+    // One attempt: the new connection is never disconnected on the user's behalf.
+    expect(spy.calls.filter((c) => c.route === 'disconnectAgent')).toHaveLength(1);
     expect((await relayAgent(other, agent.agentId)).connection?.connectionId).toBe(winner);
     expect(m.store.getConnectionRow(agent.connectionId)?.remote_revoke_state).toBe('done');
+    // The feed shows the agent connected through the winner; disconnecting again (deliberately) disconnects it.
+    await m.feed.runNow();
+    expect(m.store.getCurrentConnection(agent.agentId)?.remote_id).toBe(winner);
+    const again = await lifecycle.disconnect(agent.agentId);
+    expect([again.remoteRevoke, again.supersededBy]).toEqual(['done', null]);
+    expect((await relayAgent(other, agent.agentId)).connection).toBeNull();
+    m.feed.stop();
+  });
+
+  it('a disconnect after another machine already disconnected the agent is simply done', async () => {
+    const { lifecycle, agent, other } = await setup();
+    await other.disconnectAgent(agent.agentId, { clientOpId: op('dis'), expectGeneration: 1 });
+    const out = await lifecycle.disconnect(agent.agentId);
+    expect([out.remoteRevoke, out.supersededBy]).toEqual(['done', null]);
   });
 
   it('a disconnect during a swap revokes the cancelled candidate over protocol 1', async () => {

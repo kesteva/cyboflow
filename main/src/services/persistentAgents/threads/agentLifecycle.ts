@@ -25,8 +25,12 @@
  *   back once, to this machine only.
  * - Disconnect: revoked here first (the store's disconnect), then POST /agents/:id/disconnect. A transient failure
  *   keeps the remote revoke pending and runRevokeRetries() retries it through the same operation. A conflict whose
- *   connection is still this one (another machine repaired it) is retried at the new generation; one naming
- *   another connection, or none, means the directory already retired ours: the revoke is done.
+ *   connection is still this one (another machine repaired it) is retried at the new generation: the user meant to
+ *   disconnect that connection. One naming no connection means another computer already disconnected the agent:
+ *   done. One naming ANOTHER connection means another computer replaced the connection first: the directory
+ *   retired ours (done), but the agent stays connected through the new one, which the user never saw. That
+ *   connection is left alone and the outcome says so (supersededBy, with the generation-conflict copy), so the
+ *   user can disconnect it deliberately once the feed shows it.
  * - Probe: POST /agents/:id/probe. Its pickup is the round-trip evidence; it comes back through the feed (the
  *   directory's connection summary turns verified) and reaches onConnectionVerified.
  */
@@ -110,6 +114,26 @@ export interface ThreadsVerifyResult {
 }
 
 export type RelayRevokeOutcome = 'done' | 'pending';
+
+/** Another computer replaced the agent's connection before this disconnect reached the directory. */
+export interface DisconnectSuperseded {
+  /** The relay connection the agent is connected through now (left alone). */
+  connectionId: string;
+  message: string;
+}
+
+export interface ThreadsDisconnectOutcome extends DisconnectOutcome {
+  /** Null unless another computer replaced the connection first (the agent is still connected; see the class doc). */
+  supersededBy: DisconnectSuperseded | null;
+}
+
+interface RelayDisconnectResult {
+  remoteRevoke: RelayRevokeOutcome;
+  supersededBy: DisconnectSuperseded | null;
+}
+
+const PENDING: RelayDisconnectResult = { remoteRevoke: 'pending', supersededBy: null };
+const DONE: RelayDisconnectResult = { remoteRevoke: 'done', supersededBy: null };
 
 /** The clientOpId of the replace that installs swap target `n` (stable, so a resume dedupes). */
 export function replaceOpId(n: string): string {
@@ -338,7 +362,7 @@ export class AgentLifecycle {
   // -------------------------------------------------------------------------
 
   /** Revoke here, then disconnect through the directory (retried durably while it does not land). */
-  async disconnect(agentId: string): Promise<DisconnectOutcome> {
+  async disconnect(agentId: string): Promise<ThreadsDisconnectOutcome> {
     const { store } = this.deps;
     const agent = store.getAgentRow(agentId);
     if (!agent) throw new AgentNotFoundError(agentId);
@@ -352,10 +376,15 @@ export class AgentLifecycle {
       });
     }
     const row = store.getConnectionRow(res.connectionId);
-    let remoteRevoke: RelayRevokeOutcome = row?.remote_revoke_state === 'done' ? 'done' : 'pending';
-    if (row && row.remote_revoke_state === 'pending') remoteRevoke = await this.relayDisconnect(row);
-    this.deps.logger.info('[persistent-agents] disconnected through the directory', { agentId, remoteRevoke });
-    return { connectionId: res.connectionId, remoteRevoke, offerForgetCredentialId: res.lastReference ? res.credentialId : null };
+    let out: RelayDisconnectResult = row?.remote_revoke_state === 'done' ? DONE : PENDING;
+    if (row && row.remote_revoke_state === 'pending') out = await this.relayDisconnect(row);
+    this.deps.logger.info('[persistent-agents] disconnected through the directory', {
+      agentId, remoteRevoke: out.remoteRevoke, superseded: out.supersededBy !== null,
+    });
+    return {
+      connectionId: res.connectionId, remoteRevoke: out.remoteRevoke, supersededBy: out.supersededBy,
+      offerForgetCredentialId: res.lastReference ? res.credentialId : null,
+    };
   }
 
   /** Due directory disconnects that did not land yet. One run at a time. */
@@ -375,17 +404,17 @@ export class AgentLifecycle {
     }
   }
 
-  private async relayDisconnect(row: ConnectionRow): Promise<RelayRevokeOutcome> {
+  private async relayDisconnect(row: ConnectionRow): Promise<RelayDisconnectResult> {
     const { store, transport } = this.deps;
     for (let attempt = 0; attempt < 2; attempt++) {
       const agent = store.getAgentRow(row.agent_id);
-      if (!agent || !isRegistered(agent)) return 'pending';
+      if (!agent || !isRegistered(agent)) return PENDING;
       const gate = this.gate();
       if (!gate.ok || !ownedBy(agent, gate.identity)) {
         await store.recordRemoteRevoke(row.id, {
           ok: false, error: THREADS_ACTION_COPY.signedOut, nextAt: this.nowIso(REVOKE_PAUSED_RETRY_MS), countAttempt: false,
         });
-        return 'pending';
+        return PENDING;
       }
       try {
         const res = await transport.disconnectAgent(agent.id, {
@@ -393,12 +422,12 @@ export class AgentLifecycle {
         }, pinnedTo(gate.identity));
         await store.recordAgentGeneration(agent.id, res.generation);
         await store.recordRemoteRevoke(row.id, { ok: true });
-        return 'done';
+        return DONE;
       } catch (err) {
         if (!isThreadsTransportError(err)) {
           this.deps.captureSeamError('threads-lifecycle', err, { errorKind: 'disconnect' });
           await this.recordRevokeFailure(row, THREADS_ACTION_COPY.failed, null);
-          return 'pending';
+          return PENDING;
         }
         const conflict = err.detailsOf(CODE.generation_conflict);
         if (conflict) {
@@ -407,24 +436,31 @@ export class AgentLifecycle {
           if (conflict.connectionId !== row.remote_id) {
             // The directory already retired this connection (replaced or disconnected elsewhere).
             await store.recordRemoteRevoke(row.id, { ok: true });
-            return 'done';
+            if (conflict.connectionId === null || conflict.connectionId === undefined) return DONE;
+            this.deps.logger.info('[persistent-agents] disconnect superseded: another computer replaced the connection first', {
+              agentId: agent.id, connectionId: row.id,
+            });
+            return {
+              remoteRevoke: 'done',
+              supersededBy: { connectionId: conflict.connectionId, message: THREADS_ACTION_COPY.generationConflict },
+            };
           }
         }
         if (err.kind === 'not_found' || err.kind === 'gone') {
           await store.recordRemoteRevoke(row.id, { ok: true });
-          return 'done';
+          return DONE;
         }
         if (PAUSE_KINDS.has(err.kind)) {
           await store.recordRemoteRevoke(row.id, {
             ok: false, error: threadsActionError(err).message, nextAt: this.nowIso(REVOKE_PAUSED_RETRY_MS), countAttempt: false,
           });
-          return 'pending';
+          return PENDING;
         }
         await this.recordRevokeFailure(row, threadsActionError(err).message, err.retryAfterMs);
-        return 'pending';
+        return PENDING;
       }
     }
-    return 'pending';
+    return PENDING;
   }
 
   private async recordRevokeFailure(row: ConnectionRow, message: string, retryAfterMs: number | null): Promise<void> {
