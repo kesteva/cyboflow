@@ -21,14 +21,14 @@ import {
 } from './historyCopy';
 
 describe('history disclosure (draft text, pinned)', () => {
-  it('says exactly this, in this order, as version 1 of the disclosure', () => {
+  it('says exactly this, in this order, as version 2 of the disclosure', () => {
     // The version and the text are pinned as one pair: changing a point fails here until both the version (in
     // shared/types/persistentAgents.ts) and this test are updated, so users who acknowledged the old text are asked again.
-    expect({ version: HISTORY_DISCLOSURE_VERSION, points: HISTORY_DISCLOSURE_POINTS }).toEqual({ version: 1, points: [
+    expect({ version: HISTORY_DISCLOSURE_VERSION, points: HISTORY_DISCLOSURE_POINTS }).toEqual({ version: 2, points: [
       'What is kept: every message and link in every thread, from now on. Messages written earlier are not added.',
       "Where: on cyboflow's servers, which run on Cloudflare.",
       "How it is protected: it is encrypted in storage with a key cyboflow's service holds, and the running service can read it. It is not end-to-end encrypted, so cyboflow's operator and Cloudflare can reach it.",
-      'How long: until you delete it. With this off, a message is removed after 7 days.',
+      'How long: until you delete it. Kept history has a size limit, shown in Settings; once it is reached, new messages are removed after 7 days. With this off, new messages are removed after 7 days.',
       "Deleted data can stay in Cloudflare's recovery history, still encrypted, for about 30 days.",
       'How to delete: delete one thread from its menu, or choose Delete history in my account in Settings. Turning this off does not delete what is already kept.',
     ] });
@@ -45,6 +45,8 @@ describe('history disclosure (draft text, pinned)', () => {
     expect(HISTORY_DISCLOSURE_ENCRYPTION).toMatch(/running service can read it/);
     expect(HISTORY_DISCLOSURE_ENCRYPTION).toMatch(/not end-to-end encrypted/);
     expect(HISTORY_DISCLOSURE_HOW_LONG).toMatch(/until you delete it/);
+    // The kept quota: past it, a new message gets the 7-day expiry even with the option on.
+    expect(HISTORY_DISCLOSURE_HOW_LONG).toMatch(/size limit.*once it is reached, new messages are removed after 7 days/);
     expect(HISTORY_DISCLOSURE_RECOVERY).toMatch(/recovery history/);
     expect(HISTORY_DISCLOSURE_RECOVERY).toMatch(/about 30 days/);
     expect(HISTORY_DISCLOSURE_DELETE).toMatch(/Delete history in my account/);

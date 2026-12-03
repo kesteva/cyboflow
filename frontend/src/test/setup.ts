@@ -3,6 +3,7 @@ import { afterEach, vi } from 'vitest';
 import { cleanup, configure } from '@testing-library/react';
 
 import { startOrphanWatchdog } from '../../../vitestOrphanWatchdog';
+import { HISTORY_DISCLOSURE_VERSION } from '../../../shared/types/persistentAgents';
 
 // Exit if our vitest root dies — see main/src/test/setup.ts for the why. jsdom
 // still runs inside a real forked node process, so this suite leaks orphans too.
@@ -178,7 +179,7 @@ vi.mock('../trpc/client', () => ({
         historyState: {
           query: vi.fn().mockResolvedValue({
             known: false, enabled: false, keptBytes: 0, quotaBytes: 0, historyFull: false, storeFull: false,
-            historyGeneration: null, deletePending: false, deleteRefused: false, disclosureVersion: 1,
+            historyGeneration: null, deletePending: false, deleteRefused: false, disclosureVersion: HISTORY_DISCLOSURE_VERSION,
           }),
         },
         refreshHistoryState: { mutate: vi.fn().mockResolvedValue({ ok: false, error: 'not_signed_in', message: '' }) },

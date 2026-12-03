@@ -52,7 +52,7 @@ export const HISTORY_DISCLOSURE_WHERE =
 export const HISTORY_DISCLOSURE_ENCRYPTION =
   "How it is protected: it is encrypted in storage with a key cyboflow's service holds, and the running service can read it. It is not end-to-end encrypted, so cyboflow's operator and Cloudflare can reach it.";
 export const HISTORY_DISCLOSURE_HOW_LONG =
-  'How long: until you delete it. With this off, a message is removed after 7 days.';
+  'How long: until you delete it. Kept history has a size limit, shown in Settings; once it is reached, new messages are removed after 7 days. With this off, new messages are removed after 7 days.';
 export const HISTORY_DISCLOSURE_RECOVERY =
   "Deleted data can stay in Cloudflare's recovery history, still encrypted, for about 30 days.";
 export const HISTORY_DISCLOSURE_DELETE =

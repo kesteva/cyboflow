@@ -1,5 +1,5 @@
 /** Typed fixtures for the Agents & Environments tests (a contract drift fails tsc, not the runtime). */
-import type { ConnectorCapabilities } from '../../../../../shared/types/persistentAgents';
+import { HISTORY_DISCLOSURE_VERSION, type ConnectorCapabilities } from '../../../../../shared/types/persistentAgents';
 import type {
   CloudDisplayState,
   CloudSignInFailure,
@@ -228,7 +228,7 @@ export function makeHistoryState(over: Partial<HistoryStateT> = {}): HistoryStat
     historyGeneration: 0,
     deletePending: false,
     deleteRefused: false,
-    disclosureVersion: 1,
+    disclosureVersion: HISTORY_DISCLOSURE_VERSION,
     ...over,
   };
 }
