@@ -100,6 +100,8 @@ export interface AgentRow {
   origin?: string | null;
   relay_generation?: number | null;
   directory_state?: string;
+  directory_error?: string | null;
+  registered_at?: string | null;
 }
 
 export interface ConnectionRow {

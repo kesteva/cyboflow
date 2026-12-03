@@ -22,7 +22,8 @@
 -- persistent_agent_delete_ledger   the bounded deletes this machine issued, with the bound the server first
 --                                  accepted, re-sent with that bound after a server restore
 --
--- persistent_agents gains account_id, origin, relay_generation and directory_state by ALTER TABLE ADD COLUMN;
+-- persistent_agents gains account_id, origin, relay_generation, directory_state, directory_error and
+-- registered_at by ALTER TABLE ADD COLUMN;
 -- the table is NOT rebuilt (a rebuild would cascade into every child table) and handle keeps its machine-wide
 -- uniqueness (it is the cf/<handle>/ branch prefix). persistent_agent_connections gains bind_state (the
 -- connection's cut-over state as the relay reports it; NULL until reported).
@@ -214,6 +215,8 @@ ALTER TABLE persistent_agents ADD COLUMN account_id TEXT;
 ALTER TABLE persistent_agents ADD COLUMN origin TEXT;
 ALTER TABLE persistent_agents ADD COLUMN relay_generation INTEGER;
 ALTER TABLE persistent_agents ADD COLUMN directory_state TEXT NOT NULL DEFAULT 'local';  -- local | registered | handle_conflict | adopted
+ALTER TABLE persistent_agents ADD COLUMN directory_error TEXT;   -- the account directory's last refusal or conflict message
+ALTER TABLE persistent_agents ADD COLUMN registered_at TEXT;     -- when the account directory first accepted this agent
 CREATE INDEX IF NOT EXISTS idx_pa_account ON persistent_agents(origin, account_id);
 
 ALTER TABLE persistent_agent_connections ADD COLUMN bind_state TEXT;  -- unbound | importing | bound

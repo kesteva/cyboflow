@@ -33,7 +33,9 @@ const INDEXES = [
   'idx_patmsg_client_op', 'idx_patmsg_order', 'idx_patmsg_post', 'idx_patmsg_imported', 'idx_patmsg_legacy_event',
   'idx_pad_thread', 'idx_padl_account', 'idx_pa_account',
 ];
-const AGENT_COLUMNS = ['account_id', 'origin', 'relay_generation', 'directory_state'];
+const AGENT_COLUMNS = [
+  'account_id', 'origin', 'relay_generation', 'directory_state', 'directory_error', 'registered_at',
+];
 const NOW = '2026-12-02T12:00:00.000Z';
 
 /**
@@ -216,8 +218,9 @@ describe('migration 154 — agent threads', () => {
     expect(count(db, 'persistent_agents')).toBe(1);
     expect(count(db, 'persistent_agent_connections')).toBe(1);
     expect(count(db, 'persistent_agent_messages')).toBe(1);
-    expect(db.prepare(`SELECT directory_state, relay_generation FROM persistent_agents WHERE id = 'a1'`).get())
-      .toEqual({ directory_state: 'local', relay_generation: null });
+    expect(db.prepare(
+      `SELECT directory_state, relay_generation, directory_error, registered_at FROM persistent_agents WHERE id = 'a1'`,
+    ).get()).toEqual({ directory_state: 'local', relay_generation: null, directory_error: null, registered_at: null });
     expect(db.prepare(`SELECT bind_state FROM persistent_agent_connections WHERE id = 'c1'`).get()).toEqual({ bind_state: null });
     // Same handle under another account is still refused: the handle is the machine-wide branch prefix.
     expect(() => db.prepare(
