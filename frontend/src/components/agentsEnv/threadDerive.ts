@@ -11,7 +11,7 @@ import {
   type SendLabel,
 } from '../../../../shared/types/persistentAgents';
 import { parseTimestamp } from '../../utils/timestampUtils';
-import type { DeliveryT, ThreadMessage, ThreadStatusT, ThreadSummaryT } from './types';
+import type { AgentViewT, DeliveryT, ThreadMessage, ThreadStatusT, ThreadSummaryT } from './types';
 
 export type LabelTone = SendLabel['tone'];
 
@@ -260,3 +260,16 @@ export function unreadBadgeText(count: number): string | null {
   if (count <= 0) return null;
   return count > 99 ? '99+' : String(count);
 }
+
+/** Who a thread is with, in the thread's own words: its title, or the members' names (a home thread: the agent). */
+export function threadLabel(thread: ThreadSummaryT): string {
+  if (thread.title !== null && thread.title.trim() !== '') return thread.title;
+  return thread.members.map((m) => m.displayName ?? m.handle ?? 'An agent').join(', ');
+}
+
+/** Archived or disconnected agents stay in the thread but get nothing sent to them. */
+export function memberIsSkipped(agent: AgentViewT | null): boolean {
+  if (agent === null) return false;
+  return agent.archivedAt !== null || agent.connection === null || agent.connection.state === 'revoked';
+}
+

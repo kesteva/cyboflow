@@ -264,7 +264,10 @@ describe('PersistentAgentThreadView', () => {
     getThreadQuery.mockResolvedValue(page([mk(1, { threadId: 'th_g' })], { threadId: 'th_g', agentId: 'th_g' }));
     await mount('th_g');
     expect(await screen.findByRole('heading', { name: 'Launch plan' })).toBeInTheDocument();
-    expect(screen.getByTestId('thread-title-header')).toHaveTextContent('With My dot, Muse');
+    const roster = screen.getByTestId('thread-roster');
+    expect(roster).toHaveTextContent('My dot');
+    expect(roster).toHaveTextContent('Muse');
+    expect(roster.querySelectorAll('[data-dot]')).toHaveLength(2);
     expect(screen.getByRole('button', { name: 'All agents' })).toBeInTheDocument();
     await screen.findByText('body 1');
     expect(screen.getByTestId('thread-group-readonly')).toBeInTheDocument();

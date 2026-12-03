@@ -185,3 +185,9 @@ export function gapRowText(reason: ThreadGapReason, count: number): string {
       return `${n} expired and ${count === 1 ? 'was' : 'were'} not kept`;
   }
 }
+
+/** What a member the thread skips is called in its roster chip's tooltip. */
+export const MEMBER_SKIPPED_TITLE = 'Skipped: this agent is archived or disconnected, so it gets no messages';
+/** A member this computer has no agent row for. */
+export const MEMBER_NOT_HERE_COPY =
+  "This agent isn't set up on this computer yet. It appears here once your agents finish syncing.";

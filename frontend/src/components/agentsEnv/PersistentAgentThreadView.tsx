@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { ArrowLeft, ArrowDown, Info, Loader2 } from 'lucide-react';
-import { Button, IconButton } from '../ui/Button';
+import { ArrowDown, Info, Loader2 } from 'lucide-react';
+import { Button } from '../ui/Button';
 import { EmptyStrip, GhostButton } from '../landing/QueuePrimitives';
 import { useNow } from '../../hooks/useNow';
 import { THREAD_PAGE_SIZE, usePersistentAgentsStore } from '../../stores/persistentAgentsStore';
@@ -10,33 +10,13 @@ import { ThreadComposer } from './ThreadComposer';
 import { ThreadHeader } from './ThreadHeader';
 import { EARLIER_NOT_KEPT_NOTE, failureCopyAndUnlock, gapRowText } from './agentsVocabulary';
 import { buildTimeline, computeRenderWindow, gapSize } from './threadWindow';
+import { threadLabel } from './threadDerive';
 import { composerLockReason, deriveThreadNotices } from './threadNotices';
-import type { AgentViewT, ThreadMessage, ThreadSummaryT } from './types';
+import type { AgentViewT, ThreadMessage } from './types';
 
 const NEAR_BOTTOM_PX = 80;
 const NEAR_TOP_PX = 40;
 const NO_MESSAGES: ThreadMessage[] = [];
-
-/** Who a thread is with, in the thread's own words: its title, or the members' names (a home thread: the agent). */
-function threadLabel(thread: ThreadSummaryT): string {
-  if (thread.title !== null && thread.title.trim() !== '') return thread.title;
-  return thread.members.map((m) => m.displayName ?? m.handle ?? 'An agent').join(', ');
-}
-
-/** Header of a thread that is not with exactly one agent this machine has a row for. */
-function ThreadTitleHeader({ thread, onBack }: { thread: ThreadSummaryT; onBack: () => void }): React.JSX.Element {
-  return (
-    <div data-testid="thread-title-header" className="border-b border-border-primary bg-bg-secondary px-7 py-3">
-      <div className="flex flex-wrap items-center gap-2">
-        <IconButton aria-label="All agents" size="sm" icon={<ArrowLeft className="h-4 w-4" />} onClick={onBack} />
-        <h3 className="min-w-0 break-words text-base font-bold text-text-primary">{threadLabel(thread)}</h3>
-      </div>
-      <p className="mt-1 text-[11px] text-text-secondary">
-        {`With ${thread.members.map((m) => m.displayName ?? m.handle ?? 'an agent').join(', ')}`}
-      </p>
-    </div>
-  );
-}
 
 export function PersistentAgentThreadView({
   threadId,
@@ -196,14 +176,14 @@ export function PersistentAgentThreadView({
 
   return (
     <div className="flex h-full flex-col">
-      {agent !== null ? (
-        <>
-          <ThreadHeader agent={agent} onBack={onBack} onOpenPairing={onOpenPairing} onReconnect={onReconnect} />
-          <ThreadBanner agent={agent} onOpenPairing={onOpenPairing} onReconnect={onReconnect} />
-        </>
-      ) : (
-        <ThreadTitleHeader thread={summary} onBack={onBack} />
-      )}
+      <ThreadHeader
+        thread={summary}
+        members={summary.members.map((m) => ({ member: m, agent: agents.find((a) => a.id === m.agentId) ?? null }))}
+        onBack={onBack}
+        onOpenPairing={onOpenPairing}
+        onReconnect={onReconnect}
+      />
+      {agent !== null && <ThreadBanner agent={agent} onOpenPairing={onOpenPairing} onReconnect={onReconnect} />}
       {notices.map((n) => (
         <div
           key={n.id}
