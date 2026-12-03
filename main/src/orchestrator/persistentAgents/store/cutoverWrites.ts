@@ -316,23 +316,38 @@ export function settleLegacyAmbiguous(core: StoreCore, messageId: string, outcom
       ).run(outcome.at, now, messageId);
       return { result: 'awaiting_import', emits: [threadEmit(thread, 'messages', [messageId])] };
     }
-    const order = (core.stmt(
-      `SELECT COALESCE(MAX(order_key), 0) AS n FROM persistent_agent_thread_messages WHERE thread_id = ? AND band = ${THREAD_BAND_PENDING}`,
-    ).get(row.thread_id) as { n: number }).n + 1;
-    const created = Date.parse(row.created_at);
-    const young = Number.isFinite(created) && core.now().getTime() - created < LIVE_RETENTION_MS;
-    const sendable = young && row.account_id !== null && row.origin !== null;
-    core.stmt(
-      `UPDATE persistent_agent_thread_messages
-          SET band = ${THREAD_BAND_PENDING}, order_key = ?, client_op_id = COALESCE(client_op_id, id), sender_kind = 'user',
-              addressed_all = 1, mentions_json = '[]', post_state = ?, post_attempts = 0, attempted_epoch = NULL,
-              next_attempt_at = NULL, last_error = ?, frozen_after_epoch = ?, frozen_after_seq = ?,
-              legacy_send_state = NULL, updated_at = ?
-        WHERE id = ?`,
-    ).run(
-      order, sendable ? 'pending' : 'failed', sendable ? null : cut(CUTOVER_UNCONFIRMED_COPY, MAX_ERROR_CHARS),
-      sendable ? null : 0, sendable ? null : 0, now, messageId,
-    );
-    return { result: sendable ? 'reposted' : 'failed', emits: [threadEmit(thread, 'messages', [messageId])] };
+    const settled = settleUnresolvedLegacySendInTxn(core, row, now);
+    return { result: settled, emits: [threadEmit(thread, 'messages', [messageId])] };
   });
+}
+
+/** True when a pre-thread send created at `createdAt` is still inside the mailbox's retention (re-postable). */
+export function isYoungerThanRetention(core: StoreCore, createdAt: string): boolean {
+  const created = Date.parse(createdAt);
+  return Number.isFinite(created) && core.now().getTime() - created < LIVE_RETENTION_MS;
+}
+
+/**
+ * The design-8 rule for a pre-thread send whose outcome cannot be confirmed, INSIDE a caller's transaction: younger
+ * than the mailbox's retention (LIVE_RETENTION_MS, by its creation time) and stamped with an account, it becomes a
+ * pending post with its old id as clientOpId at the bottom of the home thread; otherwise it is shown failed with
+ * Resend, frozen just after the pre-cut-over rows, keeping its text.
+ */
+export function settleUnresolvedLegacySendInTxn(core: StoreCore, row: ThreadMessageRow, now: string): 'reposted' | 'failed' {
+  const order = (core.stmt(
+    `SELECT COALESCE(MAX(order_key), 0) AS n FROM persistent_agent_thread_messages WHERE thread_id = ? AND band = ${THREAD_BAND_PENDING}`,
+  ).get(row.thread_id) as { n: number }).n + 1;
+  const sendable = isYoungerThanRetention(core, row.created_at) && row.account_id !== null && row.origin !== null;
+  core.stmt(
+    `UPDATE persistent_agent_thread_messages
+        SET band = ${THREAD_BAND_PENDING}, order_key = ?, client_op_id = COALESCE(client_op_id, id), sender_kind = 'user',
+            addressed_all = 1, mentions_json = '[]', post_state = ?, post_attempts = 0, attempted_epoch = NULL,
+            next_attempt_at = NULL, last_error = ?, frozen_after_epoch = ?, frozen_after_seq = ?,
+            legacy_send_state = NULL, updated_at = ?
+      WHERE id = ?`,
+  ).run(
+    order, sendable ? 'pending' : 'failed', sendable ? null : cut(CUTOVER_UNCONFIRMED_COPY, MAX_ERROR_CHARS),
+    sendable ? null : 0, sendable ? null : 0, now, row.id,
+  );
+  return sendable ? 'reposted' : 'failed';
 }

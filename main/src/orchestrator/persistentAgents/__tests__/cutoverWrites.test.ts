@@ -158,3 +158,55 @@ describe('settleLegacyAmbiguous', () => {
     expect(row('old')).toMatchObject({ post_state: 'pending', client_op_id: 'old' });
   });
 });
+
+describe('activateSwap: the old Bridge connection was never bound, so its revoke deleted its protocol-1 mailbox', () => {
+  async function swapTo(agentId: string): Promise<string> {
+    const { connectionId: target } = await store.createPendingConnection(agentId, {
+      kind: 'bridge', connectorId: 'bridge', connectorVersion: 1, transport: 'relay-mcp', credentialId: null, descriptor: BRIDGE_DESCRIPTOR,
+    });
+    await store.completeConnectionCreate(target, {
+      remoteId: `relay-${target}`, remote: {}, transport: 'relay-mcp', inboundCursor: null, relayEpoch: 1, pairing: null, facts: [],
+    });
+    for (const [from, to] of [['awaiting_verify', 'fencing'], ['fencing', 'reconciling'], ['reconciling', 'revoking_remote'], ['revoking_remote', 'activating']] as const) {
+      expect(await store.markSwapState(target, from, to)).toBe(true);
+    }
+    return target;
+  }
+
+  it('its sends nobody picked up (or of unknown outcome) are re-posted under their old id when young, else failed with Resend', async () => {
+    const { agentId, connectionId } = await seed();
+    const old = new Date(clock.now().getTime() - LIVE_RETENTION_MS - 1_000).toISOString();
+    legacyOut(agentId, 'unpicked', connectionId, { state: 'on_bridge' });
+    legacyOut(agentId, 'sent', connectionId, { state: 'sent' });
+    legacyOut(agentId, 'amb', connectionId, { state: 'ambiguous' });
+    legacyOut(agentId, 'unpicked-old', connectionId, { state: 'on_bridge', createdAt: old });
+    legacyOut(agentId, 'picked', connectionId, { state: 'on_bridge' });
+    raw.prepare(`UPDATE persistent_agent_thread_messages SET legacy_picked_up_at = ? WHERE id = 'picked'`).run(clock.now().toISOString());
+    legacyOut(agentId, 'imported', connectionId, { state: 'on_bridge' });
+    raw.prepare(`UPDATE persistent_agent_thread_messages SET record_id = 'rec_00000000000000000000000001' WHERE id = 'imported'`).run();
+    legacyOut(agentId, 'probe', connectionId, { state: 'on_bridge' });
+    raw.prepare(`UPDATE persistent_agent_thread_messages SET is_probe = 1 WHERE id = 'probe'`).run();
+    legacyOut(agentId, 'failed', connectionId, { state: 'failed' });
+
+    const target = await swapTo(agentId);
+    expect(await store.activateSwap(target)).toBe(true);
+
+    for (const id of ['unpicked', 'sent', 'amb']) {
+      expect(row(id), id).toMatchObject({ band: 2, post_state: 'pending', client_op_id: id, legacy_send_state: null });
+    }
+    expect(row('unpicked-old')).toMatchObject({ band: 2, post_state: 'failed', last_error: CUTOVER_UNCONFIRMED_COPY, client_op_id: 'unpicked-old' });
+    for (const [id, state] of [['picked', 'on_bridge'], ['imported', 'on_bridge'], ['probe', 'on_bridge'], ['failed', 'failed']]) {
+      expect(row(id), id).toMatchObject({ band: 0, legacy_send_state: state });
+    }
+    // The re-posts are held until the agent's connection is bound (design 8), then go out under their old ids.
+    expect(await store.claimThreadPost(ID, { epoch: 1, now: clock.now(), leaseMs: 1_000 })).toBeNull();
+  });
+
+  it('an old connection whose bind began leaves its rows to the relay, which imported them', async () => {
+    const { agentId, connectionId } = await seed({ bind: 'importing' });
+    legacyOut(agentId, 'unpicked', connectionId, { state: 'on_bridge' });
+    const target = await swapTo(agentId);
+    expect(await store.activateSwap(target)).toBe(true);
+    expect(row('unpicked')).toMatchObject({ band: 0, legacy_send_state: 'on_bridge' });
+  });
+});

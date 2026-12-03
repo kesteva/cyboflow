@@ -407,7 +407,8 @@ export class ConnectionService {
       state = 'reconciling';
     }
     if (state === 'reconciling') {
-      // Nothing to reconcile: the agent's posts belong to its home thread, not to a connection.
+      // Nothing to reconcile here: the agent's posts belong to its home thread. The pre-thread sends the old
+      // connection's mailbox still held for the vendor go with it at the revoke; activateSwap settles them.
       if (!(await store.markSwapState(n, 'reconciling', 'revoking_remote'))) return;
       state = 'revoking_remote';
     }
