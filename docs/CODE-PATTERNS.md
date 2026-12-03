@@ -569,32 +569,74 @@ its own post-commit block.
 
 ### `persistent_agent*` + `vendor_credentials` write chokepoint (`PersistentAgentStore`)
 
-Every write to the six persistent-agents tables (migration 151 — `vendor_credentials`,
-`persistent_agents`, `persistent_agent_connections`, `persistent_agent_messages`,
-`persistent_agent_events`, `persistent_agent_usage`) goes through `PersistentAgentStore`
-(`main/src/orchestrator/persistentAgents/persistentAgentStore.ts`). The class is a facade with no SQL:
-it delegates to the store's module directory, `orchestrator/persistentAgents/store/`
-(`storeCore.ts` holds the write discipline; `agentWrites`, `connectionWrites`, `swapWrites`,
-`legacyMessageWrites`, `credentialWrites`, `eventWrites` and `reads` hold the SQL), and that
-directory is the only production code allowed to write the tables. The discipline: a per-agent
-`PQueue({concurrency: 1})` (credential writes on `'__credentials__'`, boot/retention sweeps on
-`'__global__'`), ONE synchronous transaction per operation, and events on `persistentAgentEvents`
-(`orchestrator/persistentAgentsBridge.ts`) only after the transaction returned — they are
-notifications, the renderer re-queries. Connectors never write rows: they return `InboundBatch`es
-that the store applies, and the inbound pump acknowledges a batch only after it committed. Swap steps
-are compare-and-sets (`markSwapState`, `fenceSwap`, `activateSwap`, `failSwap` return `false` with no
-write when the swap moved on underneath them). All timestamps are ISO via `Date#toISOString()`, never
-`datetime('now')` (the outbox compares `next_attempt_at` / `rate_limited_until` as text). Ciphertext
-enters only via `insertCredential` / `rotateCredential` and leaves only via `getCredentialCiphertext`
-(read solely by `CredentialService.secret`); plaintext never reaches the store. The store's error
-classes live beside it in `orchestrator/persistentAgents/errors.ts` (re-exported from
-`services/persistentAgents/errors.ts`) so the orchestrator layer never imports services at runtime.
+Every write to the persistent-agents tables (migration 151 — `vendor_credentials`, `persistent_agents`,
+`persistent_agent_connections`, `persistent_agent_events`, `persistent_agent_usage` — and the agent-thread
+tables of migrations 154–158 — `persistent_agent_threads`, `persistent_agent_thread_members`,
+`persistent_agent_thread_messages`, `persistent_agent_deliveries`, `persistent_agent_feed_state`,
+`persistent_agent_thread_ranges`, `persistent_agent_delete_ledger`) goes through `PersistentAgentStore`
+(`main/src/orchestrator/persistentAgents/persistentAgentStore.ts`). The pre-thread `persistent_agent_messages`
+table is gone: migration 157 copied it into home threads and dropped it in the same file.
+The class is a facade with no SQL: it delegates to the store's module directory,
+`orchestrator/persistentAgents/store/` (`storeCore.ts` holds the write discipline; `agentWrites`,
+`connectionWrites`, `swapWrites`, `credentialWrites`, `eventWrites`, `reads` and the thread modules —
+`feedWrites`, `threadApply`, `threadSyncWrites`, `threadWrites`, `postWrites`, `deleteLedgerWrites`,
+`directoryWrites`, `lifecycleWrites`, `cutoverWrites`, `threadReads` — hold the SQL), and that directory is
+the only production code allowed to write the tables. The discipline: a per-agent `PQueue({concurrency: 1})`
+(credential writes on `'__credentials__'`, boot/retention sweeps on `'__global__'`, every agent-thread write on
+`'__threads__'`), ONE synchronous transaction per operation, and events on `persistentAgentEvents`
+(`orchestrator/persistentAgentsBridge.ts`) only after the transaction returned — they are notifications, the
+renderer re-queries. Connectors and thread workers never write rows: they hand results to the store. Every
+thread write is a compare-and-set on what its request was made from (the feed cursor for a snapshot or feed
+page, the account epoch and resume positions for a sync or history page, the claim's attempt for a post): on
+a mismatch it writes nothing and returns that it did not apply. Swap steps are compare-and-sets too
+(`markSwapState`, `fenceSwap`, `activateSwap`, `failSwap` return `false` with no write when the swap moved on
+underneath them). All timestamps are ISO via `Date#toISOString()`, never `datetime('now')` (claims compare
+`next_attempt_at` / `rate_limited_until` as text). Ciphertext enters only via `insertCredential` /
+`rotateCredential` and leaves only via `getCredentialCiphertext` (read solely by `CredentialService.secret`);
+plaintext never reaches the store. The store's error classes live beside it in
+`orchestrator/persistentAgents/errors.ts` (re-exported from `services/persistentAgents/errors.ts`) so the
+orchestrator layer never imports services at runtime.
 
 - **Canonical example:** `main/src/orchestrator/persistentAgents/store/storeCore.ts` (the facade is
-  `persistentAgentStore.ts`).
+  `persistentAgentStore.ts`); a thread write: `store/threadWrites.ts` `applyThreadMembershipAnswer`.
 - **Enforced by:** `main/src/__tests__/persistentAgentsSoleWriter.test.ts` (production files only):
   its allow-list is the `store/` directory, it self-tests the pattern against every table in its
   `TABLES` list, and it fails when a persistent-agents migration creates a table missing from that list.
+
+### Agent-thread work: wire names from the protocol, pinned identity, conditional apply
+
+The agent-thread workers (`main/src/services/persistentAgents/threads/`) talk to cyboflow cloud only through
+`ThreadsTransport` (`services/persistentAgents/threadsContract.ts`), one method per route of the protocol-2
+thread API. Four rules, each pinned by tests:
+
+- **Wire names come from `shared/types/relayProtocol.ts` only.** Routes, error codes, enums, id patterns and
+  cursor encodings are never string literals in production code: use `THREADS_ROUTE_NAMES` and
+  `THREADS_ERROR_CODES` (mirrored from the protocol's own tables, so a rename there fails the build here), the
+  id helpers (`isAgentId`, `isGroupThreadId`, `isHomeThreadId`, …), `compareWriteOrder` / `isAtOrBelow` for
+  positions (never a bare seq comparison) and `encodeFeedCursor` / `decodeFeedCursor`. The protocol file is
+  vendored byte-identical and pinned by a checksum test: never edit it here.
+- **Pin every call to the identity its result will be applied under.** A piece of work reads
+  `transport.identity()` once when it starts, passes it as `ThreadsCallOptions.expectIdentity` on every call
+  (`pinnedTo()` in `threadsWork.ts`), writes only that account's rows, and drops a result that comes back after
+  a stop or a sign-in change. Gate the work first with `threadsWorkGate()`; deletes, reading the state and
+  switching the history option off use the lifecycle gate (`{ lifecycle: true }`), which a closed entitlement
+  does not hold back.
+- **Apply an answer conditionally.** The feed is the authority on every machine. An answer to a user action is
+  stored only if the feed cursor (and epoch) this machine held when the call was sent still holds
+  (`applyThreadPatched`, `applyThreadMembershipAnswer`, `applyThreadRoundAnswer`); otherwise nothing is written
+  and the feed is kicked, so an older answer never undoes a newer change another machine made.
+- **One action, one id; never compute what the server decides.** Each user action mints one `clientOpId` and
+  reuses it on every retry of that action (a lost answer is answered from the server's dedupe); a create is
+  idempotent on its client-minted thread id. Continue names the round this machine shows (`expectRound`), so a
+  second machine is refused instead of opening another round. The turn budget, rounds, held messages and
+  digests are mirrored from summaries and records, never computed locally. Group creation and adding a member
+  require the renderer to pass `GROUP_THREAD_DISCLOSURE_VERSION`, as switching the history option on requires
+  `HISTORY_DISCLOSURE_VERSION`: main refuses the action without it, so no path can skip the dialog.
+
+Tests run against the in-memory double
+(`services/persistentAgents/connectors/bridge/__tests__/fakeThreadsRelay.ts`, one account, any number of
+devices, a controllable clock, simulated restores, fault injection such as a response lost after commit) and
+the two-machine harness (`threads/__tests__/threadsHarness.ts`); never against the live app's account.
 
 ### In-repo workflow prompt bodies (self-containment)
 

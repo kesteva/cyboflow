@@ -58,6 +58,10 @@ const FILES = [
   'main/src/database/__tests__/migration155.test.ts',
   'main/src/database/migrations/156_persistent_agent_relay_handle.sql',
   'main/src/database/__tests__/migration156.test.ts',
+  'main/src/database/migrations/157_persistent_agent_threads_cutover.sql',
+  'main/src/database/__tests__/migration157.test.ts',
+  'main/src/database/migrations/158_persistent_agent_delete_replay.sql',
+  'main/src/database/__tests__/migration158.test.ts',
   'main/src/__tests__/agentsWiring.test.ts',
   'main/src/__tests__/bridgeConnector.store.test.ts',
   'main/src/__tests__/cloudAccountComposition.test.ts',
@@ -87,6 +91,7 @@ type SectionEnd = 'next-h3-or-h2' | 'next-h2' | 'bullet';
 const DOC_SECTIONS: Array<{ file: string; start: string; end: SectionEnd }> = [
   { file: 'docs/ARCHITECTURE.md', start: '### Agents & Environments', end: 'next-h3-or-h2' },
   { file: 'docs/BACKUP-RESTORE.md', start: '## Secrets do not restore across machines', end: 'next-h2' },
+  { file: 'docs/BACKUP-RESTORE.md', start: '## Agent threads and cyboflow cloud', end: 'next-h2' },
   { file: 'docs/CODE-PATTERNS.md', start: '### `persistent_agent*` + `vendor_credentials` write chokepoint', end: 'next-h2' },
   { file: 'docs/SHELL-LAYOUT.md', start: '- **Agents & Environments**', end: 'bullet' },
 ];

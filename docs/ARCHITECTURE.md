@@ -718,21 +718,17 @@ of `cloud_account`.
 
 **Persistent-agents core** (`main/src/services/persistentAgents/`,
 `main/src/orchestrator/persistentAgents/`, migration 151: `persistent_agents`,
-`persistent_agent_connections`, `persistent_agent_messages`, `persistent_agent_events`,
-`persistent_agent_usage`, `vendor_credentials`). Vendor-neutral: an agent owns one current
-connection to a **connector** (`connectorContract.ts`: connect, verify, send, pull, acknowledge,
-reconcile, disconnect, optional repair), registered in a composition-owned `ConnectorRegistry`
-(never a process singleton). `PersistentAgentStore` is the sole writer of the six tables
-(`docs/CODE-PATTERNS.md` → the persistent-agent store chokepoint); every timestamp it writes is
-ISO-8601 UTC. The `InboundPump` (one unref'd 1 s tick; 5 s while active, backing off to 5 min when
-idle) pulls each live connection, applies the batch in one transaction and acknowledges only after
-the commit, so a crash re-serves a page and the store dedupes it. The `OutboxWorker` claims queued
-sends with a single-statement claim per agent; a send whose outcome is unknown at a restart becomes
-`ambiguous` and is reconciled by re-posting under the same message id. `ConnectionService` runs
-connect, verify (with an optional probe message), repair and the resumable connection **swap**
-(switch / reconnect): it drains the old connection before revoking it remotely, moves anything
-still queued to the new one with compare-and-set writes, and retries a failing remote revoke
-without blocking activation. Vendor API keys go through `CredentialService` and the
+`persistent_agent_connections`, `persistent_agent_events`, `persistent_agent_usage`,
+`vendor_credentials`; the agent-thread tables below). Vendor-neutral: an agent owns one current
+connection to a **connector** (`connectorContract.ts`: connect, verify, disconnect, optional repair;
+the protocol-1 `pull` and `reconcile` are kept only for connections not moved onto agent threads
+yet), registered in a composition-owned `ConnectorRegistry` (never a process singleton).
+`PersistentAgentStore` (its `store/` module directory) is the sole writer of every `persistent_agent*`
+table and `vendor_credentials` (`docs/CODE-PATTERNS.md` → the persistent-agent store chokepoint);
+every timestamp it writes is ISO-8601 UTC. `ConnectionService` runs connect, verify (with an
+optional probe message), repair and the local connection swap for agents the account directory
+does not know; for a directory agent, replace, repair, disconnect and the probe go through
+`AgentLifecycle` (below). Vendor API keys go through `CredentialService` and the
 `services/secrets/safeStorageSecret.ts` seam (add / rotate / forget; forget is refused while a
 connection references the key). The router `cyboflow.persistentAgents` reaches the service through
 `orchestrator/persistentAgentsBridge.ts`; **mutations return result unions** (`{ ok: true, … }` or a
@@ -740,22 +736,98 @@ connection references the key). The router `cyboflow.persistentAgents` reaches t
 crosses IPC: a Bridge one-time token and its pasteable instructions appear only in the responses of
 `connect`, `switchConnection` and `repairPairing`. Inbound vendor text is untrusted: the renderer
 shows it as escaped plain text with link domains, never through markdown or a tool-capable
-context. Composed in `persistentAgentsComposition.ts`; the toggle applies live (off stops the pump,
-outbox and connector wiring with all data kept; on resumes them), and `stop()` is the synchronous
-quit-drain hook.
+context. Composed in `persistentAgentsComposition.ts`; the toggle applies live (off stops every
+worker and the connector wiring with all data kept; on resumes them), and `stop()` is the
+synchronous quit-drain hook.
+
+**Agent threads** (`main/src/services/persistentAgents/threads/`; the thread API of cyboflow cloud
+under `/bridge/v2`, protocol 2 in `shared/types/relayProtocol.ts`). A thread is a conversation of
+the signed-in account, kept by cyboflow cloud as an ordered log; reading never consumes, so every
+signed-in machine sees every thread and can post, and this computer's SQLite is its local copy.
+Every agent has a **home thread** whose id is the agent's id (private, one member, cleared but
+never deleted); any other thread has a client-minted `th_` id and 1–8 agent members. A record's
+position is `(epoch, seq)`: `seq` counts per thread, `epoch` changes only when cyboflow cloud is
+restored, and every bound and marker compares in write order (`compareWriteOrder`).
+
+- **Tables** (migrations 154–158): `persistent_agent_threads` (summary, round state, clear bound,
+  epoch starts, read marker, sync positions, the per-machine "opened here" mark),
+  `persistent_agent_thread_members` (current members), `persistent_agent_thread_messages` (records,
+  pending posts and the pre-cut-over rows, unique on `(thread_id, epoch, seq)`, `record_id` and
+  `(thread_id, client_op_id)`), `persistent_agent_deliveries` (one row per record and member, no
+  foreign key to messages), `persistent_agent_feed_state` (cursor, epoch, history option per
+  account and origin), `persistent_agent_thread_ranges` (seq ranges held and closed gaps) and
+  `persistent_agent_delete_ledger`. Migration 157 copied the pre-thread `persistent_agent_messages`
+  into home threads with their order frozen and dropped that table in the same file.
+- **Display order** is decided in main, never by a clock: pre-cut-over rows (band 0) in their old
+  order, then records by seq (band 1), then pending posts (band 2) in insert order; a post that
+  stopped (failed, or outcome unknown after a restore) is frozen where it was. The renderer sorts by
+  the `orderKey` string it is given.
+- **Workers**, each one unref'd tick, paused (no request) while agents are off, the threads kill
+  switch is set, nobody is signed in or the transport refuses calls: `ThreadFeed` (a snapshot,
+  then the feed by cursor; `resync` or `reset` drops the cursor and takes a new snapshot; a thread
+  opened on this machine is synced when its head or delivery head moves; read every 60 s while the
+  account-wide doorbell socket is open, else 5 s while active backing off to 5 min), `PostOutbox` (a
+  pending row, then the idempotent post named by its `clientOpId`, carrying the history generation
+  and epoch it expects), `HistoryPager` (the newest page first, older pages on request, 1 MiB per
+  page), `ThreadDeletes` (the delete ledger), `ThreadManagement` (create, rename, archive, turn
+  limit, delete or clear; group membership, Continue and Move to thread), `HistorySettings` (the
+  account's history option, kept size and quota), `DirectorySync` (registers this machine's agents
+  in the account directory; a taken handle is stored provisional and renamed by the user; agents
+  created elsewhere are adopted from the feed as read-only mirrors), `AgentLifecycle` (replace,
+  repair, disconnect and probe as directory operations with a compare-and-set on the agent's
+  generation, from any machine) and `ConnectionBinder` with `LegacyInboundMirror` (a connection
+  moves onto threads by a bind; until then a read-only protocol-1 pull mirrors its replies and never
+  acknowledges, and the user's posts to it wait).
+- **Every asynchronous result is pinned** to the identity read when its work started
+  (`ThreadsCallOptions.expectIdentity`) and the store applies it only if the feed cursor, epoch or
+  resume position it was requested under still holds; a result from another account or epoch
+  writes nothing. An answer to a user action (create, rename, membership, Continue) is stored at
+  once only when the feed did not move while it was out; the feed brings the same state to every
+  machine either way.
+- **History option**: off by default (records expire 7 days after they are written), on keeps new
+  records until deleted; expiry is fixed when a record is written and switching never changes an
+  existing one. Switching on needs `acknowledgedDisclosureVersion = HISTORY_DISCLOSURE_VERSION`
+  (the dialog text lives in the renderer). Reading the state, switching off and every delete work
+  without the entitlement.
+- **Deletes** ("Delete thread everywhere", "Clear" for a home thread, "Delete history in my
+  account") are written to the delete ledger before anything is sent; cyboflow cloud fixes the bound
+  when it first accepts the opId, and the feed reports completion. After a restore the ledger is
+  re-sent once with the original bounds, so it never erases anything written later.
+- **Restore handling**: an epoch change takes a new snapshot; records this machine holds that the
+  account lost stay, marked "not in your account"; a post attempted before the restore becomes
+  "outcome unknown" with Resend and is never re-sent on its own. Nothing is re-uploaded.
+- **Group threads** (one log; every member receives every message): creating a thread of
+  several agents or adding a member needs `acknowledgedGroupDisclosureVersion =
+  GROUP_THREAD_DISCLOSURE_VERSION` (the dialogs say that each member's vendor receives every
+  message, other agents' replies included). A post names the agents it addresses by id (none =
+  everyone); an agent's reply addresses the members it @-mentions. The turn limit (default 6, 0–20)
+  is applied by cyboflow cloud: the desktop mirrors the round, turns used, pause and held count and
+  never computes the budget. **Continue** names the round this machine shows, so two machines
+  cannot open two rounds; a thread neither paused nor holding anything is left alone. **Move to
+  thread** takes an agent's message from its home thread (where a reply that named no thread lands)
+  into a group the agent is in, addressing only the members named; it is appended there as the
+  agent's message, marked moved by the user, and opens a round. Message views carry per-member
+  deliveries, `held`/`digested`, the receipt line of a user message (`pickedUp` of `of`, skipped
+  members left out), digest records ("N held messages released") linked to the messages they fold,
+  and the group threads an agent's home-thread message can be moved to.
 
 **Bridge connector** (`main/src/services/persistentAgents/connectors/bridge/`). Connects agents
 that cannot be called directly: the vendor's client talks to the cyboflow Bridge (an MCP URL plus
-a pairing code, or an HTTP base plus a one-time token) and this computer collects messages with
-the device token. The **pull is the source of truth** — paginated, cursor-and-epoch based, acked
-only after the core committed the page; an optional doorbell WebSocket only triggers earlier
-pulls, and everything works without it. Until the cloud sign-in is unlocked (about 10 s after
-start) Bridge calls see a locked account and make no request. A client-side request budget (100/min) backstops every call, and relay errors
-map onto the connector error kinds (a 5xx or network failure is retryable; a revoked device marks
-the cloud account revoked). The wire contract is `shared/types/relayProtocol.ts`: the desktop owns
-`shared/types/relayProtocol.ts`; changes are additive within a protocol version, land in both
-repos the same day and re-pin both checksum tests. `wireBridgeConnector` registers nothing when
-there is no cloud account (release builds).
+a pairing code, or an HTTP base plus a one-time token). Connection create, list, pairing and the
+protocol-1 revoke stay on `/bridge/v1`; everything about threads goes through `ThreadsRelayClient`
+(`threadsClient.ts`), the `ThreadsTransport` the thread workers depend on, on the same request
+pipeline (gate, device token per request, safe origin, the device-wide request budget of 100/min,
+size cap, error classification). Reading the state, switching the history option off and deletes
+pass a closed entitlement gate. An optional account-wide doorbell WebSocket (`/bridge/v2/doorbell`)
+only brings feed reads forward; everything works without it. Until the cloud sign-in is unlocked
+(about 10 s after start) and for the Bridge's start delay, calls see a locked account or a stopped
+client and make no request. A 5xx or network failure is retryable (a thread-API 5xx, network or
+malformed answer never starts the offline clock); a revoked device marks the cloud account revoked; a protocol-1 call on a
+connection that was already moved onto threads answers 426 `connection_bound` and is read as "bound
+elsewhere", never as "update required". The wire contract is `shared/types/relayProtocol.ts`, the
+only source of route names, shapes, error codes, enums and id formats; it is vendored byte-identical
+and pinned by a checksum test, and changes land in both repos the same day. `wireBridgeConnector`
+registers nothing when there is no cloud account (release builds).
 
 **Gating and kill switches.**
 
@@ -766,6 +838,7 @@ there is no cloud account (release builds).
 | Dev, toggle on | boot unlock at +10 s | running | shown | per availability |
 | `CYBOFLOW_DISABLE_PERSISTENT_AGENTS=1` | no boot unlock (user actions still unlock) | no boot; reads answer, mutations refuse | hidden | none |
 | `CYBOFLOW_DISABLE_BRIDGE=1` | unaffected | running | Bridge connections show "Disabled on this computer" | none |
+| `CYBOFLOW_DISABLE_AGENT_THREADS=1` | unaffected | running; thread workers make no request, reads answer, posts stay pending | shown; threads read as paused | no thread API request |
 
 Turning agents off keeps every row; turning it back on resumes the same device and connections.
 
