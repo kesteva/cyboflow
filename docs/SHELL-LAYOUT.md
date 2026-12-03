@@ -133,8 +133,9 @@ and it also drops out of whatever overlay pane the user was in. Rules:
   only while `persistentAgentsStore.featureStatus.running` (dev build + `config.agents.enabled`,
   and the kill switch not set); turning the feature off closes the pane. `agentsEnvTab`
   (`'agents' | 'environments'`, persisted under `cyboflow.agentsEnv.tab`) and
-  `agentsEnvAgentId` (deep link to one agent's thread, not persisted) refine it;
-  `openAgentsEnv({ agentId })` is the rail-row entry point. The global AgentRail stays
-  mounted beside it. `guidedNavPause` watches `agentsEnvOpen` and `agentsEnvAgentId`. The
+  `agentsEnvThreadId` (deep link to one thread, not persisted; a home thread's id is its
+  agent's id) refine it; `openAgentsEnv({ threadId })` opens a thread and `{ agentId }` (the
+  agent's home thread) is the rail-row entry point. The global AgentRail stays
+  mounted beside it. `guidedNavPause` watches `agentsEnvOpen` and `agentsEnvThreadId`. The
   pane's mount calls `cyboflow.cloud.unlock` (opening the pane is a user action that may
   decrypt the saved cloud sign-in).

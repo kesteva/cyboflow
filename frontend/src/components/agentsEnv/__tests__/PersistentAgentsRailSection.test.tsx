@@ -32,7 +32,7 @@ function seed(agents: ReturnType<typeof makeAgent>[], status = makeStatus()): vo
 
 beforeEach(() => {
   queries.calls.length = 0;
-  useNavigationStore.setState({ agentsEnvOpen: false, agentsEnvAgentId: null, agentsEnvTab: 'agents' });
+  useNavigationStore.setState({ agentsEnvOpen: false, agentsEnvThreadId: null, agentsEnvTab: 'agents' });
   seed([]);
 });
 
@@ -77,7 +77,7 @@ describe('PersistentAgentsRailSection', () => {
     fireEvent.click(screen.getByTestId('rail-agent-row-a1'));
     const s = useNavigationStore.getState();
     expect(s.agentsEnvOpen).toBe(true);
-    expect(s.agentsEnvAgentId).toBe('a1');
+    expect(s.agentsEnvThreadId).toBe('a1');
     expect(s.agentsEnvTab).toBe('agents');
   });
 
@@ -85,7 +85,7 @@ describe('PersistentAgentsRailSection', () => {
     seed([makeAgent({ id: 'a1' }), makeAgent({ id: 'a2', displayName: 'Other' })]);
     const { rerender } = render(<PersistentAgentsRailSection />);
     expect(screen.getByTestId('rail-agent-row-a1')).not.toHaveAttribute('aria-current');
-    useNavigationStore.setState({ agentsEnvOpen: true, agentsEnvAgentId: 'a1' });
+    useNavigationStore.setState({ agentsEnvOpen: true, agentsEnvThreadId: 'a1' });
     rerender(<PersistentAgentsRailSection />);
     expect(screen.getByTestId('rail-agent-row-a1')).toHaveAttribute('aria-current', 'true');
     expect(screen.getByTestId('rail-agent-row-a2')).not.toHaveAttribute('aria-current');

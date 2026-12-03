@@ -148,9 +148,10 @@ export interface NavigationState {
   agentsEnvOpen: boolean;
   /** Which sub-tab the pane shows. Persisted (localStorage 'cyboflow.agentsEnv.tab'); defaults 'agents'. */
   agentsEnvTab: AgentsEnvTab;
-  /** Deep link: the persistent agent whose thread the Agents tab shows, or null for the card list.
-   *  Meaningful only while agentsEnvOpen; NOT persisted. */
-  agentsEnvAgentId: string | null;
+  /** Deep link: the thread the Agents tab shows, or null for the card list. A home thread's id is its agent's id, so
+   *  an agent id selects that agent's home thread. Meaningful only while agentsEnvOpen; NOT persisted (so there is
+   *  no localStorage key to migrate when it changed from an agent id to a thread id). */
+  agentsEnvThreadId: string | null;
   /** Whether the Settings dialog is open (a modal, not a center surface). */
   settingsOpen: boolean;
   /** Tab the Settings dialog opens on. */
@@ -189,15 +190,18 @@ export interface NavigationState {
   closeProjectOverview: () => void;
   toggleProjectOverview: () => void;
   /** Open the pane (forces view 'home', clears every sibling flag). `tab` defaults to the current
-   *  agentsEnvTab; a non-undefined `agentId` forces tab 'agents'. agentsEnvAgentId := opts.agentId ?? null. */
-  openAgentsEnv: (opts?: { tab?: AgentsEnvTab; agentId?: string | null }) => void;
-  /** agentsEnvOpen := false, agentsEnvAgentId := null. Siblings untouched (mirrors closeSystem). */
+   *  agentsEnvTab; a non-undefined `threadId` or `agentId` (the agent's home thread, the same id) forces tab
+   *  'agents'. agentsEnvThreadId := opts.threadId ?? opts.agentId ?? null. */
+  openAgentsEnv: (opts?: { tab?: AgentsEnvTab; threadId?: string | null; agentId?: string | null }) => void;
+  /** agentsEnvOpen := false, agentsEnvThreadId := null. Siblings untouched (mirrors closeSystem). */
   closeAgentsEnv: () => void;
   /** Nav-item toggle: closed opens the card list on the remembered tab; open closes. */
   toggleAgentsEnv: () => void;
-  /** Switch sub-tab; persists; clears agentsEnvAgentId when switching to 'environments'. Does not open the pane. */
+  /** Switch sub-tab; persists; clears agentsEnvThreadId when switching to 'environments'. Does not open the pane. */
   setAgentsEnvTab: (tab: AgentsEnvTab) => void;
-  /** Select (or with null, deselect) the agent whose thread shows. Does not open the pane. */
+  /** Select (or with null, deselect) the thread that shows. Does not open the pane. */
+  selectPersistentThread: (threadId: string | null) => void;
+  /** Thin alias of selectPersistentThread: an agent's id names its home thread. Does not open the pane. */
   selectPersistentAgent: (agentId: string | null) => void;
   /**
    * Open the Settings dialog on a given tab. Deliberately NOT part of the
@@ -245,7 +249,7 @@ export const useNavigationStore = create<NavigationState>((set) => ({
   projectOverviewOpen: false,
   agentsEnvOpen: false,
   agentsEnvTab: readAgentsEnvTab(),
-  agentsEnvAgentId: null,
+  agentsEnvThreadId: null,
   settingsOpen: false,
   settingsTab: 'general',
 
@@ -370,25 +374,27 @@ export const useNavigationStore = create<NavigationState>((set) => ({
   // Agents & Environments — a peer of System in the center-surface group. No
   // fireViewOpened call: the shared telemetry union carries no arm for it.
   openAgentsEnv: (opts) => set((s) => {
-    const agentId = opts?.agentId ?? null;
-    const tab: AgentsEnvTab = agentId !== null ? 'agents' : (opts?.tab ?? s.agentsEnvTab);
+    const threadId = opts?.threadId ?? opts?.agentId ?? null;
+    const tab: AgentsEnvTab = threadId !== null ? 'agents' : (opts?.tab ?? s.agentsEnvTab);
     writeAgentsEnvTab(tab);
     return {
-      view: 'home', agentsEnvOpen: true, agentsEnvTab: tab, agentsEnvAgentId: agentId,
+      view: 'home', agentsEnvOpen: true, agentsEnvTab: tab, agentsEnvThreadId: threadId,
       humanReviewOpen: false, backlogOpen: false, insightsOpen: false, workflowsOpen: false,
       experimentComparisonId: null, verifyQueueOpen: false, systemOpen: false, projectOverviewOpen: false,
     };
   }),
-  closeAgentsEnv: () => set({ agentsEnvOpen: false, agentsEnvAgentId: null }),
+  closeAgentsEnv: () => set({ agentsEnvOpen: false, agentsEnvThreadId: null }),
   toggleAgentsEnv: () => {
     if (useNavigationStore.getState().agentsEnvOpen) useNavigationStore.getState().closeAgentsEnv();
     else useNavigationStore.getState().openAgentsEnv();
   },
   setAgentsEnvTab: (tab) => {
     writeAgentsEnvTab(tab);
-    set((s) => ({ agentsEnvTab: tab, agentsEnvAgentId: tab === 'environments' ? null : s.agentsEnvAgentId }));
+    set((s) => ({ agentsEnvTab: tab, agentsEnvThreadId: tab === 'environments' ? null : s.agentsEnvThreadId }));
   },
-  selectPersistentAgent: (agentId) => set({ agentsEnvAgentId: agentId }),
+  selectPersistentThread: (threadId) => set({ agentsEnvThreadId: threadId }),
+  // A home thread's id is its agent's id, so an agent id selects its home thread.
+  selectPersistentAgent: (agentId) => set({ agentsEnvThreadId: agentId }),
 
   // Settings modal. Independent of the center-surface group: no nav action
   // clears it and it clears nothing, so it can be opened from anywhere (the

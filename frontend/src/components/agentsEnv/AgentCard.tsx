@@ -131,7 +131,7 @@ export function AgentCard({
       setError(failureCopyAndUnlock(res).copy);
       return;
     }
-    if (useNavigationStore.getState().agentsEnvAgentId === agent.id) {
+    if (useNavigationStore.getState().agentsEnvThreadId === agent.id) {
       useNavigationStore.getState().selectPersistentAgent(null);
     }
   };

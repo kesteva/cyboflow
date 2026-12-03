@@ -23,7 +23,7 @@ function activeAt(step: number): void {
 
 beforeEach(() => {
   localStorage.clear();
-  useNavigationStore.setState({ view: 'home', humanReviewOpen: false, backlogOpen: false, agentsEnvOpen: false, agentsEnvAgentId: null, activeProjectId: null });
+  useNavigationStore.setState({ view: 'home', humanReviewOpen: false, backlogOpen: false, agentsEnvOpen: false, agentsEnvThreadId: null, activeProjectId: null });
   uninstall = installGuidedNavPause();
 });
 

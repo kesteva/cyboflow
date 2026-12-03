@@ -43,7 +43,7 @@ beforeEach(() => {
   listAgentsQuery = vi.fn().mockResolvedValue([]);
   openDevicesMutate = vi.fn().mockResolvedValue({ opened: true });
   cloudStatusQuery = vi.fn().mockResolvedValue(makeCloudStatus('signed_out'));
-  useNavigationStore.setState({ agentsEnvOpen: true, agentsEnvAgentId: null });
+  useNavigationStore.setState({ agentsEnvOpen: true, agentsEnvThreadId: null });
 });
 
 function dotOf(): string | null {
@@ -175,11 +175,11 @@ describe('AgentCard', () => {
   });
 
   it('archiving the open agent clears the selection', async () => {
-    useNavigationStore.setState({ agentsEnvAgentId: 'a1' });
+    useNavigationStore.setState({ agentsEnvThreadId: 'a1' });
     render(<AgentCard agent={makeAgent()} {...handlers()} />);
     fireEvent.click(screen.getByTestId('agent-archive'));
     fireEvent.click(screen.getByRole('button', { name: 'Archive' }));
-    await waitFor(() => expect(useNavigationStore.getState().agentsEnvAgentId).toBeNull());
+    await waitFor(() => expect(useNavigationStore.getState().agentsEnvThreadId).toBeNull());
   });
 
   it('a retired connection with failed revokes shows the warning; gave_up points to the Devices page', () => {

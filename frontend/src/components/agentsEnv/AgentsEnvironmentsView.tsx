@@ -19,7 +19,7 @@ const TABS: ReadonlyArray<{ id: AgentsEnvTab; label: string }> = [
 /** Center pane: the Agents tab (cards or one agent's thread) and the Environments tab. */
 export function AgentsEnvironmentsView(): React.JSX.Element {
   const tab = useNavigationStore((s) => s.agentsEnvTab);
-  const agentId = useNavigationStore((s) => s.agentsEnvAgentId);
+  const agentId = useNavigationStore((s) => s.agentsEnvThreadId);
   const setTab = useNavigationStore((s) => s.setAgentsEnvTab);
   const selectAgent = useNavigationStore((s) => s.selectPersistentAgent);
   const agents = usePersistentAgentsStore((s) => s.agents);

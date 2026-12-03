@@ -53,7 +53,7 @@ beforeEach(() => {
   listAgentsQuery = vi.fn().mockResolvedValue([]);
   unlockMutate = vi.fn().mockResolvedValue({ available: false });
   localStorage.clear();
-  useNavigationStore.setState({ agentsEnvOpen: true, agentsEnvTab: 'agents', agentsEnvAgentId: null });
+  useNavigationStore.setState({ agentsEnvOpen: true, agentsEnvTab: 'agents', agentsEnvThreadId: null });
   seed([]);
 });
 
@@ -103,7 +103,7 @@ describe('AgentsEnvironmentsView', () => {
   it('a selected agent renders its thread, and All agents goes back', async () => {
     listAgentsQuery.mockResolvedValue([makeAgent()]);
     seed([makeAgent()]);
-    useNavigationStore.setState({ agentsEnvAgentId: 'a1' });
+    useNavigationStore.setState({ agentsEnvThreadId: 'a1' });
     teardown = usePersistentAgentsStore.getState().init();
     render(<AgentsEnvironmentsView />);
     expect(await screen.findByTestId('persistent-agent-thread')).toBeInTheDocument();
@@ -111,21 +111,21 @@ describe('AgentsEnvironmentsView', () => {
     expect(screen.queryByText('Agents & Environments')).toBeNull();
     expect(screen.queryByRole('tablist')).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'All agents' }));
-    expect(useNavigationStore.getState().agentsEnvAgentId).toBeNull();
+    expect(useNavigationStore.getState().agentsEnvThreadId).toBeNull();
     expect(screen.getByRole('tablist')).toBeInTheDocument();
   });
 
   it('an unknown selected agent is cleared once the list is ready', async () => {
-    useNavigationStore.setState({ agentsEnvAgentId: 'gone' });
+    useNavigationStore.setState({ agentsEnvThreadId: 'gone' });
     render(<AgentsEnvironmentsView />);
-    await waitFor(() => expect(useNavigationStore.getState().agentsEnvAgentId).toBeNull());
+    await waitFor(() => expect(useNavigationStore.getState().agentsEnvThreadId).toBeNull());
   });
 
   it('an unknown selected agent is kept while the list is still loading', () => {
     seed([], 'loading');
-    useNavigationStore.setState({ agentsEnvAgentId: 'later' });
+    useNavigationStore.setState({ agentsEnvThreadId: 'later' });
     render(<AgentsEnvironmentsView />);
-    expect(useNavigationStore.getState().agentsEnvAgentId).toBe('later');
+    expect(useNavigationStore.getState().agentsEnvThreadId).toBe('later');
     expect(screen.getByLabelText('Loading agent')).toBeInTheDocument();
   });
 

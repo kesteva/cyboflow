@@ -15,7 +15,7 @@ export function PersistentAgentsRailSection(): React.JSX.Element | null {
   const running = usePersistentAgentsStore((s) => s.featureStatus?.running === true);
   const agents = usePersistentAgentsStore((s) => s.agents);
   const agentsEnvOpen = useNavigationStore((s) => s.agentsEnvOpen);
-  const selectedId = useNavigationStore((s) => s.agentsEnvAgentId);
+  const selectedId = useNavigationStore((s) => s.agentsEnvThreadId);
   const openAgentsEnv = useNavigationStore((s) => s.openAgentsEnv);
   const now = useNow(60_000);
 
