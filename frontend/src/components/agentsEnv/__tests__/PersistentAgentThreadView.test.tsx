@@ -41,7 +41,7 @@ beforeEach(() => {
   getThreadQuery = vi.fn().mockResolvedValue({ agentId: 'a1', messages: [mk(1)], hasMore: false });
   markReadMutate = vi.fn().mockResolvedValue({ unread: 0 });
   listAgentsQuery = vi.fn().mockResolvedValue([makeAgent({ unreadCount: 2 })]);
-  threadSubscribe = vi.fn().mockImplementation((_i: { agentId: string }, h: { onData: (e: ThreadEvent) => void }) => {
+  threadSubscribe = vi.fn().mockImplementation((_i: { threadId: string }, h: { onData: (e: ThreadEvent) => void }) => {
     threadHandlers = h;
     return { unsubscribe: threadUnsub };
   });
@@ -64,8 +64,8 @@ describe('PersistentAgentThreadView', () => {
   it('mounting opens the thread subscription and seeds the thread; unmounting closes it', async () => {
     const { unmount } = await mount();
     expect(threadSubscribe).toHaveBeenCalledTimes(1);
-    expect(threadSubscribe.mock.calls[0][0]).toEqual({ agentId: 'a1' });
-    await waitFor(() => expect(getThreadQuery).toHaveBeenCalledWith({ agentId: 'a1', limit: 100 }));
+    expect(threadSubscribe.mock.calls[0][0]).toEqual({ threadId: 'a1' });
+    await waitFor(() => expect(getThreadQuery).toHaveBeenCalledWith({ threadId: 'a1', limit: 50 }));
     unmount();
     expect(threadUnsub).toHaveBeenCalledTimes(1);
   });
@@ -73,7 +73,7 @@ describe('PersistentAgentThreadView', () => {
   it('marks read on mount and again for a new inbound message, but not for an outbound-only change', async () => {
     await mount();
     await waitFor(() => expect(markReadMutate).toHaveBeenCalledTimes(1), { timeout: 2000 });
-    expect(markReadMutate).toHaveBeenCalledWith({ agentId: 'a1' });
+    expect(markReadMutate).toHaveBeenCalledWith({ threadId: 'a1' });
 
     // an outbound-only change
     getThreadQuery.mockResolvedValue({ agentId: 'a1', messages: [mk(1), mk(2, { direction: 'out', author: 'user', sendState: 'on_bridge' })], hasMore: false });
@@ -99,7 +99,7 @@ describe('PersistentAgentThreadView', () => {
     const btn = await screen.findByTestId('thread-load-earlier');
     getThreadQuery.mockResolvedValue({ agentId: 'a1', messages: [mk(3), mk(4)], hasMore: false });
     fireEvent.click(btn);
-    await waitFor(() => expect(getThreadQuery).toHaveBeenLastCalledWith({ agentId: 'a1', before: 'm5', limit: 100 }));
+    await waitFor(() => expect(getThreadQuery).toHaveBeenLastCalledWith({ threadId: 'a1', before: 'm5', limit: 50 }));
     await screen.findByText('body 3');
     expect(screen.queryByTestId('thread-load-earlier')).toBeNull();
   });
