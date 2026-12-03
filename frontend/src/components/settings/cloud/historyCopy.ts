@@ -14,10 +14,11 @@ import { HISTORY_DISCLOSURE_VERSION } from '../../../../../shared/types/persiste
 
 export const HISTORY_SECTION_TITLE = 'Thread history';
 export const HISTORY_SECTION_DESCRIPTION =
-  'Messages in your threads reach your other computers through your account. With history off, each message is held for 7 days and then removed.';
+  'Messages in your threads reach your other computers through your account. With history off, each new message is held for 7 days and then removed.';
 
 export const HISTORY_SWITCH_LABEL = 'Keep history in my account';
-export const HISTORY_SWITCH_HELP_OFF = 'Off. Messages are removed from your account after 7 days.';
+export const HISTORY_SWITCH_HELP_OFF =
+  'Off. New messages are removed from your account after 7 days. History already kept stays until you delete it.';
 export const HISTORY_SWITCH_HELP_ON = 'On. Messages written from now on are kept until you delete them.';
 export const HISTORY_SWITCH_UNKNOWN = "Waiting for your account's history setting.";
 export const HISTORY_NOT_ENTITLED_REASON = "Bridge isn't enabled for your account";

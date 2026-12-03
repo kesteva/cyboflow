@@ -39,6 +39,8 @@ import {
   HISTORY_DISCLOSURE_POINTS,
   HISTORY_FULL_LABEL,
   HISTORY_NOT_ENTITLED_REASON,
+  HISTORY_SWITCH_HELP_OFF,
+  HISTORY_SWITCH_HELP_ON,
 } from './historyCopy';
 
 const historyInitial = useThreadHistoryStore.getState();
@@ -174,6 +176,22 @@ describe('HistorySyncSection: the switch', () => {
 });
 
 describe('HistorySyncSection: kept size and delete', () => {
+  it('with history off but some kept, the help says the kept history stays until deleted', async () => {
+    historyQuery.mockResolvedValue(makeHistoryState({ enabled: false, keptBytes: 12_400_000 }));
+    setup();
+    render(<HistorySyncSection />);
+    await waitFor(() => expect(screen.getByTestId('history-kept')).toHaveTextContent('12 MB of 1 GB'));
+    expect(screen.getByTestId('history-switch-help')).toHaveTextContent(HISTORY_SWITCH_HELP_OFF);
+    expect(screen.getByTestId('history-switch-help')).toHaveTextContent(/already kept stays until you delete it/);
+  });
+
+  it('with history on, the help says new messages are kept', async () => {
+    historyQuery.mockResolvedValue(makeHistoryState({ enabled: true }));
+    setup();
+    render(<HistorySyncSection />);
+    await waitFor(() => expect(screen.getByTestId('history-switch-help')).toHaveTextContent(HISTORY_SWITCH_HELP_ON));
+  });
+
   it('shows kept size against the quota, and "History full" with its note', async () => {
     historyQuery.mockResolvedValue(makeHistoryState({ keptBytes: 1_000_000_000, historyFull: true }));
     setup();

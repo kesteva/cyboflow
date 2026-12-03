@@ -11,6 +11,9 @@ import {
   HISTORY_DISCLOSURE_RECOVERY,
   HISTORY_DISCLOSURE_TEXT_VERSION,
   HISTORY_DISCLOSURE_WHERE,
+  HISTORY_SECTION_DESCRIPTION,
+  HISTORY_SWITCH_HELP_OFF,
+  HISTORY_SWITCH_HELP_ON,
   THREAD_CLEAR_CONFIRM_MESSAGE,
   THREAD_DELETE_CONFIRM_MESSAGE,
   formatKeptBytes,
@@ -49,6 +52,25 @@ describe('history disclosure (draft text, pinned)', () => {
 
   it('never suggests end-to-end protection', () => {
     for (const p of HISTORY_DISCLOSURE_POINTS) expect(p).not.toMatch(/\bend-to-end encrypted\b(?<!not end-to-end encrypted)/);
+  });
+});
+
+describe('switch help (draft text, pinned)', () => {
+  it('says what each setting does to the history the account holds', () => {
+    expect(HISTORY_SECTION_DESCRIPTION).toBe(
+      'Messages in your threads reach your other computers through your account. With history off, each new message is held for 7 days and then removed.',
+    );
+    expect(HISTORY_SWITCH_HELP_ON).toBe('On. Messages written from now on are kept until you delete them.');
+    expect(HISTORY_SWITCH_HELP_OFF).toBe(
+      'Off. New messages are removed from your account after 7 days. History already kept stays until you delete it.',
+    );
+  });
+
+  it('never tells a user with history off that what is already kept goes away by itself', () => {
+    // Turning the option off leaves kept history in place until it is deleted; only new messages expire.
+    expect(HISTORY_SWITCH_HELP_OFF).toMatch(/^Off\. New messages are removed/);
+    expect(HISTORY_SWITCH_HELP_OFF).toMatch(/already kept stays until you delete it/);
+    expect(HISTORY_SECTION_DESCRIPTION).toMatch(/each new message is held for 7 days/);
   });
 });
 
