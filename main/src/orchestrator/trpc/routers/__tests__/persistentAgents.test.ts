@@ -22,8 +22,10 @@ import {
 } from '../../../persistentAgentsBridge';
 import {
   DISABLED_PERSISTENT_AGENTS_STATUS,
-  PERSISTENT_AGENT_MAX_MESSAGE_BYTES,
+  PERSISTENT_AGENT_MAX_THREAD_MESSAGE_BYTES,
   type ActivityView,
+  type AgentThreadSummaryView,
+  type AgentThreadsStatusView,
   type AgentView,
   type ConnectorAvailability,
   type ConnectorView,
@@ -33,6 +35,10 @@ import {
   type PersistentAgentsChangedEvent,
   type PersistentAgentsStatus,
   type PersistentAgentThreadEvent,
+  type GetThreadInput,
+  type MarkReadInput,
+  type SendInput,
+  type ThreadLoadOlderResult,
   type ThreadPage,
   type UsageView,
   type VerifyView,
@@ -50,8 +56,13 @@ class FakeFacade implements PersistentAgentsFacade {
   status(): PersistentAgentsStatus { return unexpected(); }
   listConnectors(): ConnectorView[] { return unexpected(); }
   listAgents(_input: { includeArchived: boolean }): AgentView[] { return unexpected(); }
-  getThread(_input: { agentId: string; before?: string; limit: number }): ThreadPage { return unexpected(); }
-  async send(_input: { agentId: string; text: string; links?: string[] }): Promise<{ messageId: string }> { return unexpected(); }
+  listThreads(): AgentThreadSummaryView[] { return unexpected(); }
+  threadsStatus(): AgentThreadsStatusView { return unexpected(); }
+  getThread(_input: GetThreadInput): ThreadPage { return unexpected(); }
+  async loadOlder(_input: { threadId: string }): Promise<ThreadLoadOlderResult> { return unexpected(); }
+  noteThreadOpen(_input: { threadId: string; open: boolean }): void { return unexpected(); }
+  async send(_input: SendInput): Promise<{ messageId: string }> { return unexpected(); }
+  async resendPost(_input: { messageId: string }): Promise<void> { return unexpected(); }
   async connect(): Promise<ConnectResultData> { return unexpected(); }
   async verify(_input: { connectionId: string }): Promise<VerifyView> { return unexpected(); }
   async switchConnection(): Promise<ConnectResultData> { return unexpected(); }
@@ -59,7 +70,7 @@ class FakeFacade implements PersistentAgentsFacade {
   async disconnect(_input: { agentId: string }): Promise<DisconnectOutcome> { return unexpected(); }
   async archiveAgent(_input: { agentId: string }): Promise<void> { return unexpected(); }
   async control(): Promise<void> { return unexpected(); }
-  async markRead(_input: { agentId: string; upTo?: string }): Promise<{ unread: number }> { return unexpected(); }
+  async markRead(_input: MarkReadInput): Promise<{ unread: number }> { return unexpected(); }
   listCredentials(): CredentialView[] { return unexpected(); }
   async addCredential(): Promise<CredentialView> { return unexpected(); }
   async rotateCredential(): Promise<CredentialView> { return unexpected(); }
@@ -127,6 +138,9 @@ describe('unset facade', () => {
     expect(await pa.listConnectors()).toEqual([]);
     expect(await pa.listCredentials()).toEqual([]);
     expect(await pa.getPairing({ connectionId: 'c1' })).toBeNull();
+    expect(await pa.listThreads()).toEqual([]);
+    expect(await pa.threadsStatus()).toEqual({ state: 'off', account: null });
+    expect(await pa.noteThreadOpen({ threadId: 'a1', open: true })).toEqual({ ok: true });
   }, COLD_ROUTER_IMPORT_TIMEOUT_MS);
 
   it('every mutation returns feature_disabled', async () => {
@@ -144,6 +158,7 @@ describe('unset facade', () => {
       pa.rotateCredential({ id: 'k1', secret: 'sk-ant-12345678' }),
       pa.forgetCredential({ id: 'k1' }),
       pa.repairPairing({ connectionId: 'c1' }),
+      pa.resendPost({ messageId: 'm1' }),
     ]);
     for (const r of results) {
       expect(r).toMatchObject({ ok: false, error: 'feature_disabled' });
@@ -167,7 +182,15 @@ describe('zod input rejection', () => {
     const pa = caller();
     const link = 'https://example.com/x';
     const cases: Array<Promise<unknown>> = [
-      pa.send({ agentId: 'a1', text: 'x'.repeat(PERSISTENT_AGENT_MAX_MESSAGE_BYTES + 1) }),
+      pa.send({ agentId: 'a1', text: 'x'.repeat(PERSISTENT_AGENT_MAX_THREAD_MESSAGE_BYTES + 1) }),
+      // The limit is in UTF-8 bytes: 'é' is two.
+      pa.send({ threadId: 'a1', text: 'é'.repeat(PERSISTENT_AGENT_MAX_THREAD_MESSAGE_BYTES / 2 + 1) }),
+      pa.send({ text: 'hi' } as never),
+      pa.send({ agentId: 'a1', threadId: 'a1', text: 'hi' }),
+      pa.send({ threadId: 'a1', text: 'hi', unknown: 1 } as never),
+      pa.getThread({ threadId: 'a1', agentId: 'a1' }),
+      pa.markRead({} as never),
+      pa.noteThreadOpen({ threadId: 'a1' } as never),
       pa.send({ agentId: 'a1', text: 'hi', links: Array.from({ length: 21 }, () => link) }),
       pa.send({ agentId: 'a1', text: 'hi', links: ['javascript:alert(1)'] }),
       pa.connect({ ...BRIDGE_CONNECT, agent: { ...BRIDGE_CONNECT.agent, handle: 'Bad_Handle' } }),
@@ -217,6 +240,11 @@ describe('toPersistentAgentsFailure (one case per mapping row)', () => {
       { error: 'secrets_unavailable', message: "This computer's keychain isn't available; nothing was saved." }],
     ['credential undecryptable', named('CredentialUndecryptableError', 'x'),
       { error: 'credential_undecryptable', message: "The stored key can't be read on this computer. Re-enter it." }],
+    ['thread not writable: other account', named('ThreadNotWritableError', 'o', { reason: 'other_account' }), { error: 'other_account' }],
+    ['thread not writable: deleted', named('ThreadNotWritableError', 'd', { reason: 'deleted' }), { error: 'thread_deleted' }],
+    ['thread not writable: deleting', named('ThreadNotWritableError', 'd', { reason: 'deleting' }), { error: 'thread_deleted' }],
+    ['thread not writable: unknown', named('ThreadNotWritableError', 'n', { reason: 'not_found' }), { error: 'not_found' }],
+    ['thread not writable: archived', named('ThreadNotWritableError', 'a', { reason: 'archived' }), { error: 'thread_not_writable' }],
   ];
 
   for (const [name, err, expected] of rows) {
@@ -375,8 +403,13 @@ describe('queries through the router', () => {
     facade.listAgents = (input) => { seen.push(input); return []; };
     facade.getThread = (input) => {
       seen.push(input);
-      return { agentId: input.agentId, threadId: input.agentId, messages: [], hasMore: false, earlierNotKept: false };
+      const id = input.threadId ?? input.agentId ?? '';
+      return { agentId: id, threadId: id, messages: [], hasMore: false, earlierNotKept: false };
     };
+    facade.listThreads = () => [];
+    facade.threadsStatus = () => ({ state: 'ready', account: { origin: 'https://cloud.test', accountId: 'acct_1' } });
+    facade.loadOlder = async (input) => { seen.push(input); return { outcome: 'complete', added: 0, hasMore: false, earlierNotKept: true }; };
+    facade.noteThreadOpen = (input) => { seen.push(input); };
     setPersistentAgentsFacade(facade);
     const pa = caller();
     expect((await pa.status()).devBuild).toBe(true);
@@ -385,7 +418,15 @@ describe('queries through the router', () => {
     expect(await pa.getThread({ agentId: 'a1' })).toEqual({
       agentId: 'a1', threadId: 'a1', messages: [], hasMore: false, earlierNotKept: false,
     });
-    expect(seen).toEqual([{ includeArchived: false }, { includeArchived: true }, { agentId: 'a1', limit: 50 }]);
+    await pa.getThread({ threadId: 'a2', limit: 10 });
+    expect(await pa.listThreads()).toEqual([]);
+    expect((await pa.threadsStatus()).state).toBe('ready');
+    expect(await pa.loadOlder({ threadId: 'a2' })).toMatchObject({ outcome: 'complete', earlierNotKept: true });
+    await pa.noteThreadOpen({ threadId: 'a2', open: false });
+    expect(seen).toEqual([
+      { includeArchived: false }, { includeArchived: true }, { agentId: 'a1', limit: 50 }, { threadId: 'a2', limit: 10 },
+      { threadId: 'a2' }, { threadId: 'a2', open: false },
+    ]);
   });
 
   it('rethrowAsTRPCError: not-found → NOT_FOUND, disabled → PRECONDITION_FAILED, else rethrown', async () => {
@@ -430,6 +471,25 @@ describe('subscriptions', () => {
     await done;
     expect(received).toEqual([{ kind: 'agents', agentId: null }, { kind: 'unread', agentId: 'a1' }]);
     expect(persistentAgentEvents.listenerCount(PERSISTENT_AGENTS_CHANNEL)).toBe(0);
+  });
+
+  it('onThreadEvent by threadId yields only that thread (a group thread\'s events carry its id)', async () => {
+    const ac = new AbortController();
+    const group = `th_${'a'.repeat(26)}`;
+    const sub = await caller(ac.signal).onThreadEvent({ threadId: group });
+    const received: PersistentAgentThreadEvent[] = [];
+    const done = (async () => {
+      for await (const ev of sub as AsyncIterable<PersistentAgentThreadEvent>) {
+        received.push(ev);
+        ac.abort();
+      }
+    })();
+    setImmediate(() => {
+      emitPersistentAgentThreadEvent({ agentId: 'a1', threadId: 'a1', kind: 'messages', messageIds: ['x'] });
+      emitPersistentAgentThreadEvent({ agentId: group, threadId: group, kind: 'deliveries', messageIds: [] });
+    });
+    await done;
+    expect(received).toEqual([{ agentId: group, threadId: group, kind: 'deliveries', messageIds: [] }]);
   });
 
   it('onThreadEvent yields only its agent and detaches on abort', async () => {

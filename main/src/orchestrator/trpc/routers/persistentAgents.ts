@@ -4,8 +4,13 @@
  *   status                : query        -> PersistentAgentsStatus (never throws; all false when unset)
  *   listConnectors        : query        -> ConnectorView[]          (unset -> [])
  *   listAgents            : query        -> AgentView[]              (unset -> [])
- *   getThread             : query        -> ThreadPage
- *   send                  : mutation     -> SendResult
+ *   listThreads           : query        -> AgentThreadSummaryView[] (unset -> [])
+ *   threadsStatus         : query        -> AgentThreadsStatusView   (unset -> off)
+ *   getThread             : query        -> ThreadPage               ({threadId} or {agentId} = its home thread)
+ *   loadOlder             : mutation     -> ThreadLoadOlderResult    (throws a mapped TRPCError)
+ *   noteThreadOpen        : mutation     -> { ok: true }             (never fails)
+ *   send                  : mutation     -> SendResult               ({threadId} or {agentId} = its home thread)
+ *   resendPost            : mutation     -> OkResult
  *   connect               : mutation     -> ConnectMutationResult    (may carry the one-time pairing secret)
  *   verify                : mutation     -> VerifyResult
  *   switchConnection      : mutation     -> ConnectMutationResult    (may carry the one-time pairing secret)
@@ -13,7 +18,7 @@
  *   disconnect            : mutation     -> DisconnectResult
  *   archiveAgent          : mutation     -> OkResult
  *   control               : mutation     -> OkResult
- *   markRead              : mutation     -> { unread }               (throws a mapped TRPCError)
+ *   markRead              : mutation     -> { unread }               (throws a mapped TRPCError; {threadId} or {agentId})
  *   listCredentials       : query        -> CredentialView[]         (unset -> [])
  *   addCredential         : mutation     -> CredentialMutationResult
  *   rotateCredential      : mutation     -> CredentialMutationResult
@@ -23,7 +28,11 @@
  *   repairPairing         : mutation     -> RepairPairingResult      (may carry the one-time pairing secret)
  *   getPairing            : query        -> PairingPayload | null    (token/brief always null; unset -> null)
  *   onAgentsChanged       : subscription -> PersistentAgentsChangedEvent
- *   onThreadEvent         : subscription -> PersistentAgentThreadEvent
+ *   onThreadEvent         : subscription -> PersistentAgentThreadEvent ({threadId} or {agentId}: one thread's events)
+ *
+ * Threads are keyed by threadId; a home thread's id is its agent's id, so the {agentId} form some procedures
+ * also accept names that agent's home thread (kept while the renderer is still keyed by agent). Agent-level
+ * procedures stay agent-keyed.
  *
  * Every procedure is a thin wrapper over the PersistentAgentsFacade wired at boot. Mutations return result
  * unions ({ok:true,…} | PersistentAgentsFailure): the service throws NAMED errors and this file converts
@@ -60,13 +69,16 @@ import {
   PERSISTENT_AGENT_MAX_DISPLAY_NAME,
   PERSISTENT_AGENT_MAX_LINK_LENGTH,
   PERSISTENT_AGENT_MAX_LINKS,
-  PERSISTENT_AGENT_MAX_MESSAGE_BYTES,
+  PERSISTENT_AGENT_MAX_THREAD_MEMBERS,
+  PERSISTENT_AGENT_MAX_THREAD_MESSAGE_BYTES,
   PERSISTENT_AGENT_VENDORS,
   PERSISTENT_AGENTS_ERROR_NAMES as N,
   VENDOR_CREDENTIAL_VENDORS,
 } from '../../../../../shared/types/persistentAgents';
 import type {
   ActivityView,
+  AgentThreadSummaryView,
+  AgentThreadsStatusView,
   AgentView,
   ConnectMutationResult,
   ConnectorAvailabilityState,
@@ -86,6 +98,7 @@ import type {
   PersistentAgentThreadEvent,
   RepairPairingResult,
   SendResult,
+  ThreadLoadOlderResult,
   ThreadPage,
   UsageView,
   VerifyResult,
@@ -114,6 +127,14 @@ const credentialChoice = z.discriminatedUnion('mode', [
   z.object({ mode: z.literal('existing'), credentialId: id }).strict(),
   z.object({ mode: z.literal('new'), label: z.string().trim().min(1).max(80), secret }).strict(),
 ]);
+/** UTF-8 bytes of a string (the thread message limit is in bytes, not characters). */
+const utf8Bytes = (s: string): number => new TextEncoder().encode(s).length;
+const threadText = z.string().min(1)
+  .refine((s) => utf8Bytes(s) <= PERSISTENT_AGENT_MAX_THREAD_MESSAGE_BYTES, 'Message is too long');
+const exactlyOneThreadRef = (v: { threadId?: string; agentId?: string }): boolean =>
+  (v.threadId === undefined) !== (v.agentId === undefined);
+const THREAD_REF_MESSAGE = 'Name the thread (threadId) or the agent (agentId), not both';
+
 const connectionInput = z.discriminatedUnion('kind', [
   z.object({
     kind: z.literal('bridge'),
@@ -260,6 +281,13 @@ export function toPersistentAgentsFailure(err: unknown): PersistentAgentsFailure
       return fail('secrets_unavailable', "This computer's keychain isn't available; nothing was saved.");
     case N.credentialUndecryptable:
       return fail('credential_undecryptable', "The stored key can't be read on this computer. Re-enter it.");
+    case N.threadNotWritable: {
+      const reason = field<unknown>(err, 'reason');
+      if (reason === 'other_account') return fail('other_account', errMessage(err, 'This thread belongs to another account.'));
+      if (reason === 'deleted' || reason === 'deleting') return fail('thread_deleted', errMessage(err, 'This thread was deleted.'));
+      if (reason === 'not_found') return fail('not_found', errMessage(err, 'Not found.'));
+      return fail('thread_not_writable', errMessage(err, "This thread can't take messages now."));
+    }
     case N.connector: {
       const kind = field<unknown>(err, 'kind');
       if (!isOneOf(CONNECTOR_ERROR_KINDS, kind)) return null;
@@ -368,21 +396,75 @@ export const persistentAgentsRouter = router({
       }
     }),
 
+  listThreads: protectedProcedure.query((): AgentThreadSummaryView[] => {
+    const f = peekPersistentAgentsFacade();
+    if (!f) return [];
+    try {
+      return f.listThreads();
+    } catch (err) {
+      rethrowAsTRPCError(err);
+    }
+  }),
+
+  threadsStatus: protectedProcedure.query((): AgentThreadsStatusView => {
+    const f = peekPersistentAgentsFacade();
+    if (!f) return { state: 'off', account: null };
+    try {
+      return f.threadsStatus();
+    } catch {
+      return { state: 'off', account: null };
+    }
+  }),
+
   getThread: protectedProcedure
     .input(z.object({
-      agentId: id,
+      threadId: id.optional(),
+      agentId: id.optional(),
       before: id.optional(),
       limit: z.number().int().min(1).max(200).default(50),
-    }).strict())
+    }).strict().refine(exactlyOneThreadRef, THREAD_REF_MESSAGE))
     .query(({ input }): ThreadPage => query((f) => f.getThread(input))),
+
+  loadOlder: protectedProcedure
+    .input(z.object({ threadId: id }).strict())
+    .mutation(async ({ input }): Promise<ThreadLoadOlderResult> => {
+      const f = peekPersistentAgentsFacade();
+      if (!f) throw new TRPCError({ code: 'PRECONDITION_FAILED', message: 'Agents & Environments is not running.' });
+      try {
+        return await f.loadOlder(input);
+      } catch (err) {
+        rethrowAsTRPCError(err);
+      }
+    }),
+
+  noteThreadOpen: protectedProcedure
+    .input(z.object({ threadId: id, open: z.boolean() }).strict())
+    .mutation(({ input }): { ok: true } => {
+      const f = peekPersistentAgentsFacade();
+      try {
+        f?.noteThreadOpen(input);
+      } catch {
+        // a screen hint only
+      }
+      return { ok: true };
+    }),
 
   send: protectedProcedure
     .input(z.object({
-      agentId: id,
-      text: z.string().min(1).max(PERSISTENT_AGENT_MAX_MESSAGE_BYTES),
+      threadId: id.optional(),
+      agentId: id.optional(),
+      text: threadText,
       links: z.array(link).max(PERSISTENT_AGENT_MAX_LINKS).optional(),
-    }).strict())
+      mentions: z.array(id).max(PERSISTENT_AGENT_MAX_THREAD_MEMBERS).optional(),
+    }).strict().refine(exactlyOneThreadRef, THREAD_REF_MESSAGE))
     .mutation(({ input }): Promise<SendResult> => run((f) => f.send(input))),
+
+  resendPost: protectedProcedure
+    .input(z.object({ messageId: id }).strict())
+    .mutation(({ input }): Promise<OkResult> => run(async (f) => {
+      await f.resendPost(input);
+      return EMPTY;
+    })),
 
   connect: protectedProcedure
     .input(z.object({ agent: newAgent, connection: connectionInput }).strict())
@@ -422,7 +504,8 @@ export const persistentAgentsRouter = router({
     })),
 
   markRead: protectedProcedure
-    .input(z.object({ agentId: id, upTo: id.optional() }).strict())
+    .input(z.object({ threadId: id.optional(), agentId: id.optional(), upTo: id.optional() }).strict()
+      .refine(exactlyOneThreadRef, THREAD_REF_MESSAGE))
     .mutation(async ({ input }): Promise<{ unread: number }> => {
       const f = peekPersistentAgentsFacade();
       if (!f) {
@@ -521,14 +604,14 @@ export const persistentAgentsRouter = router({
       }
     }),
 
-  /** One agent's thread changes (messages, receipts, read, activity, usage, connection). */
+  /** One thread's changes (messages, deliveries, read, members, thread); {agentId} = that agent's home thread. */
   onThreadEvent: protectedProcedure
-    .input(z.object({ agentId: id }).strict())
+    .input(z.object({ threadId: id.optional(), agentId: id.optional() }).strict().refine(exactlyOneThreadRef, THREAD_REF_MESSAGE))
     .subscription(async function* ({ input, signal }): AsyncGenerator<PersistentAgentThreadEvent> {
       const abortSignal = signal ?? new AbortController().signal;
       const source = eventToAsyncIterable<PersistentAgentThreadEvent>(
         persistentAgentEvents,
-        persistentAgentThreadChannel(input.agentId),
+        persistentAgentThreadChannel(input.threadId ?? input.agentId ?? ''),
         abortSignal,
       );
       for await (const ev of source) {

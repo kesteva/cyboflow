@@ -30,6 +30,7 @@ import {
   buildActivityView,
   buildAgentView,
   buildThreadMessageViewFromRecord,
+  buildThreadSummaryView,
   buildUsageView,
   sortAgentViews,
   type ConnectorLookup,
@@ -44,6 +45,9 @@ import {
   isConnectorCallable,
   type ActivityView,
   type AddCredentialInput,
+  type AgentThreadStatus,
+  type AgentThreadSummaryView,
+  type AgentThreadsStatusView,
   type AgentView,
   type ConnectInput,
   type ConnectResultData,
@@ -51,12 +55,15 @@ import {
   type ControlVerb,
   type CredentialView,
   type GetThreadInput,
+  type MarkReadInput,
   type PairingPayload,
   type PersistentAgentsStatus,
   type RotateCredentialInput,
   type SendInput,
   type SwitchConnectionInput,
+  type ThreadLoadOlderResult,
   type ThreadPage,
+  type ThreadRef,
   type UsageView,
   type VerifyView,
 } from '../../../../shared/types/persistentAgents';
@@ -84,9 +91,9 @@ import { errorName, pinnedTo, storeIdentity } from './threads/threadsWork';
 /** The agent-thread workers the service hands work to (absent without a thread transport). */
 export interface PersistentAgentsThreadsDeps {
   transport: ThreadsTransport;
-  feed: Pick<ThreadFeed, 'kick' | 'noteActivity'>;
-  outbox: Pick<PostOutbox, 'kick'>;
-  pager: Pick<HistoryPager, 'view'>;
+  feed: Pick<ThreadFeed, 'kick' | 'noteActivity' | 'noteThreadOpen' | 'noteThreadClosed'>;
+  outbox: Pick<PostOutbox, 'kick' | 'resend'>;
+  pager: Pick<HistoryPager, 'view' | 'loadOlder'>;
   directory: Pick<DirectorySync, 'registerPending'>;
   lifecycle: Pick<AgentLifecycle, 'disconnect' | 'repair' | 'probe'>;
 }
@@ -187,20 +194,118 @@ export class PersistentAgentsService implements PersistentAgentsFacade {
   // Threads
   // -------------------------------------------------------------------------
 
+  /** The thread an input names: threadId, else the agent's home thread (thread id = agent id). */
+  private threadIdOf(input: ThreadRef): string {
+    const id = input.threadId ?? input.agentId;
+    if (id === undefined || id === '') throw new InvalidAgentInputError('Name a thread or an agent.');
+    return id;
+  }
+
+  /** The thread's agent for a home thread; the thread itself otherwise. */
+  private pageAgentId(threadId: string): string {
+    return this.deps.store.getThreadRow(threadId)?.home_agent_id ?? threadId;
+  }
+
+  private requireThread(threadId: string): void {
+    if (!this.deps.store.getThreadRow(threadId) && !this.deps.store.getAgentRow(threadId)) throw new AgentNotFoundError(threadId);
+  }
+
   getThread(input: GetThreadInput): ThreadPage {
-    const threadId = input.agentId;
-    if (!this.deps.store.getAgentRow(input.agentId) && !this.deps.store.getThreadRow(threadId)) {
-      throw new AgentNotFoundError(input.agentId);
-    }
+    const threadId = this.threadIdOf(input);
+    this.requireThread(threadId);
     const limit = Math.max(1, Math.min(200, Math.floor(input.limit)));
-    return this.threadPage(threadId, input.agentId, input.before ?? null, limit);
+    return this.threadPage(threadId, this.pageAgentId(threadId), input.before ?? null, limit);
+  }
+
+  /** The threads the rail shows, newest first: the signed-in account's, and local ones not stamped yet. */
+  listThreads(): AgentThreadSummaryView[] {
+    const { store } = this.deps;
+    const identity = this.signedIn();
+    const rows = store.listVisibleThreadRows(identity);
+    const members = store.listThreadMemberRows(rows.map((r) => r.id));
+    const agents = new Map<string, AgentRow>();
+    for (const m of members) {
+      if (!agents.has(m.agent_id)) {
+        const a = store.getAgentRow(m.agent_id);
+        if (a) agents.set(m.agent_id, a);
+      }
+    }
+    return rows.map((row) => {
+      const view = buildThreadSummaryView(row, {
+        members, agents, identity, earlierNotKept: this.deps.threads?.pager.view(row.id).earlierNotKept ?? false,
+      });
+      // A home thread's unread includes its pre-cut-over rows (their unread stays on this machine).
+      return view.kind === 'home' ? { ...view, unreadCount: store.homeThreadUnread(row.id) } : view;
+    });
+  }
+
+  /** Whether a thread can be posted to and synced now (see AgentThreadStatus). */
+  threadStatus(threadId: string): AgentThreadStatus {
+    const threads = this.deps.threads;
+    const identity = this.signedIn();
+    if (!threads || identity === null) return 'not_signed_in';
+    const thread = this.deps.store.getThreadRow(threadId);
+    if (thread && thread.account_id !== null && (thread.account_id !== identity.accountId || thread.origin !== identity.origin)) {
+      return 'other_account';
+    }
+    if (!this.status().running || this.deps.isThreadsKilled() || !isConnectorCallable(threads.transport.availability())) return 'paused';
+    if (this.deps.store.getThreadsFeedState(identity)?.threads_enabled === 0) return 'paused';
+    return 'ready';
+  }
+
+  /** The account-wide state of agent threads on this machine. */
+  threadsStatus(): AgentThreadsStatusView {
+    const identity = this.signedIn();
+    const account = identity === null ? null : { origin: identity.origin, accountId: identity.accountId };
+    if (!this.status().running) return { state: 'off', account };
+    if (this.deps.isThreadsKilled()) return { state: 'killed', account };
+    const threads = this.deps.threads;
+    if (!threads || identity === null) return { state: 'not_signed_in', account };
+    if (!isConnectorCallable(threads.transport.availability())) return { state: 'paused', account };
+    if (this.deps.store.getThreadsFeedState(identity)?.threads_enabled === 0) return { state: 'paused', account };
+    return { state: 'ready', account };
+  }
+
+  /** The next older page of a thread from cyboflow cloud (the history pager). */
+  async loadOlder(input: { threadId: string }): Promise<ThreadLoadOlderResult> {
+    this.requireThread(input.threadId);
+    const pager = this.deps.threads?.pager;
+    if (!pager || !this.status().running) return { outcome: 'paused', added: 0, hasMore: false, earlierNotKept: false };
+    const r = await pager.loadOlder(input.threadId);
+    const view = pager.view(input.threadId);
+    switch (r.outcome) {
+      case 'loaded':
+        return { outcome: 'loaded', added: r.added, hasMore: r.view.hasMore, earlierNotKept: r.view.earlierNotKept };
+      case 'complete':
+        return { outcome: 'complete', added: 0, hasMore: r.view.hasMore, earlierNotKept: r.view.earlierNotKept };
+      case 'paused':
+        return { outcome: 'paused', added: 0, hasMore: view.hasMore, earlierNotKept: view.earlierNotKept };
+      case 'failed':
+        return { outcome: 'failed', added: 0, hasMore: view.hasMore, earlierNotKept: view.earlierNotKept };
+    }
+  }
+
+  /** The thread is on screen (open) or left the screen: it is synced here and the feed polls actively meanwhile. */
+  noteThreadOpen(input: { threadId: string; open: boolean }): void {
+    const feed = this.deps.threads?.feed;
+    if (!feed || !this.status().running) return;
+    if (input.open) void feed.noteThreadOpen(input.threadId);
+    else feed.noteThreadClosed(input.threadId);
+  }
+
+  /** Resend a post that failed or whose outcome is unknown (same clientOpId, back at the bottom). */
+  async resendPost(input: { messageId: string }): Promise<void> {
+    this.guard();
+    const outbox = this.deps.threads?.outbox;
+    if (!outbox || this.signedIn() === null) throw new ConnectorError('paused', THREADS_ACTION_COPY.signedOut, { code: 'signed_out' });
+    await outbox.resend(input.messageId);
   }
 
   /** One page of a thread as this machine holds it; reading a thread marks it opened here. */
   protected threadPage(threadId: string, agentId: string, before: string | null, limit: number): ThreadPage {
     const { store } = this.deps;
     const thread = store.getThreadRow(threadId);
-    const empty: ThreadPage = { agentId, threadId, messages: [], hasMore: false, earlierNotKept: false };
+    const empty: ThreadPage = { agentId, threadId, messages: [], hasMore: false, earlierNotKept: false, status: this.threadStatus(threadId) };
     if (!thread) return empty;
     let beforeKey: string | null = null;
     if (before !== null) {
@@ -232,22 +337,31 @@ export class PersistentAgentsService implements PersistentAgentsFacade {
       messages: page.rows.map((o) => buildThreadMessageViewFromRecord(o.row, { deliveries, agents, orderKey: o.orderKey })),
       hasMore: page.hasMore || (history?.hasMore ?? false),
       earlierNotKept: history?.earlierNotKept ?? false,
+      status: this.threadStatus(threadId),
     };
   }
 
   async send(input: SendInput): Promise<{ messageId: string }> {
     this.guard();
-    const agent = this.deps.store.getAgentRow(input.agentId);
-    if (!agent) throw new AgentNotFoundError(input.agentId);
-    if (agent.archived_at !== null) throw new AgentNotSendableError('archived');
-    const current = this.deps.store.getCurrentConnection(input.agentId);
-    if (!current) throw new AgentNotSendableError('no_connection');
-    if (current.state === 'revoked') throw new AgentNotSendableError('revoked');
-    return this.post(agent.id, agent, input.text, input.links ?? []);
+    const threadId = this.threadIdOf(input);
+    const thread = this.deps.store.getThreadRow(threadId);
+    const homeAgentId = thread ? thread.home_agent_id : threadId;
+    const agent = homeAgentId !== null ? this.deps.store.getAgentRow(homeAgentId) : null;
+    if (!thread && !agent) throw new AgentNotFoundError(threadId);
+    if (agent) {
+      // A home thread: its agent must be able to receive.
+      if (agent.archived_at !== null) throw new AgentNotSendableError('archived');
+      const current = this.deps.store.getCurrentConnection(agent.id);
+      if (!current) throw new AgentNotSendableError('no_connection');
+      if (current.state === 'revoked') throw new AgentNotSendableError('revoked');
+    }
+    return this.post(threadId, agent, input.text, input.links ?? [], input.mentions ?? []);
   }
 
   /** A pending post in a thread, under the account the thread (or its agent) belongs to; the outbox sends it. */
-  protected async post(threadId: string, agent: AgentRow | null, text: string, links: readonly string[]): Promise<{ messageId: string }> {
+  protected async post(
+    threadId: string, agent: AgentRow | null, text: string, links: readonly string[], mentions: readonly string[] = [],
+  ): Promise<{ messageId: string }> {
     if (text.trim() === '') {
       throw new InvalidAgentInputError('Write a message first.', { reason: 'invalid', field: 'text' });
     }
@@ -263,18 +377,17 @@ export class PersistentAgentsService implements PersistentAgentsFacade {
     // A post carries the account it belongs to: its thread's, else its agent's, else the signed-in one.
     const identity = stamped(thread) ?? stamped(agent) ?? this.signedIn();
     if (identity === null) throw new ConnectorError('paused', THREADS_ACTION_COPY.signedOut, { code: 'signed_out' });
-    const res = await this.deps.store.enqueueThreadPost(identity, threadId, { body: text, links: [...links] });
+    const res = await this.deps.store.enqueueThreadPost(identity, threadId, { body: text, links: [...links], mentions: [...mentions] });
     this.deps.threads?.outbox.kick();
     this.deps.threads?.feed.noteActivity();
     return { messageId: res.messageId };
   }
 
-  async markRead(input: { agentId: string; upTo?: string }): Promise<{ unread: number }> {
+  async markRead(input: MarkReadInput): Promise<{ unread: number }> {
     this.guard();
-    if (!this.deps.store.getAgentRow(input.agentId) && !this.deps.store.getThreadRow(input.agentId)) {
-      throw new AgentNotFoundError(input.agentId);
-    }
-    return this.markThreadRead(input.agentId, input.upTo ?? null);
+    const threadId = this.threadIdOf(input);
+    this.requireThread(threadId);
+    return this.markThreadRead(threadId, input.upTo ?? null);
   }
 
   /** Mark a thread read here, then raise the account-level read marker (not awaited; failures are logged). */

@@ -23,9 +23,12 @@ function stubThreads(identity: ThreadsTransportIdentity | null = IDENTITY): Pers
   } as unknown as ThreadsTransport & { markRead: ReturnType<typeof vi.fn> };
   return {
     transport,
-    feed: { kick: vi.fn(), noteActivity: vi.fn() },
-    outbox: { kick: vi.fn() },
-    pager: { view: vi.fn(() => ({ hasMore: false, earlierNotKept: false, ranges: [] })) },
+    feed: { kick: vi.fn(), noteActivity: vi.fn(), noteThreadOpen: vi.fn(async () => undefined), noteThreadClosed: vi.fn() },
+    outbox: { kick: vi.fn(), resend: vi.fn(async () => undefined) },
+    pager: {
+      view: vi.fn(() => ({ hasMore: false, earlierNotKept: false, ranges: [] })),
+      loadOlder: vi.fn(async () => ({ outcome: 'loaded' as const, added: 3, view: { hasMore: true, earlierNotKept: true, ranges: [] } })),
+    },
     directory: { registerPending: vi.fn(async () => ({ outcome: 'done' as const, registered: [], conflicts: [], refused: [] })) },
     lifecycle: {
       disconnect: vi.fn(async () => ({ connectionId: 'c', remoteRevoke: 'done' as const, offerForgetCredentialId: null, supersededBy: null })),
@@ -194,5 +197,37 @@ describe('PersistentAgentsService', () => {
     h.clock.advance(1_000);
     await svc.send({ agentId: a.agentId, text: 'bump' });
     expect(svc.listAgents({ includeArchived: false }).map((v) => v.id)).toEqual([a.agentId, c.agentId, b.agentId]);
+  });
+
+  it('thread-keyed: listThreads, the thread status, getThread and send by threadId, loadOlder, noteThreadOpen, resendPost', async () => {
+    h = makeHarness({ connectors: [createFakeConnector()], cutover: true });
+    const threads = stubThreads();
+    const svc = makeService(ON, threads);
+    const { agentId } = await svc.connect({ agent: { displayName: 'Dot', vendor: 'openai-dots' }, connection: BRIDGE });
+    const list = svc.listThreads();
+    // (The harness mints non-UUID ids, so the row is not recognised as a home thread by its id shape here.)
+    expect(list.map((t) => [t.id, t.otherAccount])).toEqual([[agentId, false]]);
+    // Not stamped yet, signed in, no feed state: ready.
+    expect(svc.threadStatus(agentId)).toBe('ready');
+    expect(svc.threadsStatus()).toEqual({ state: 'ready', account: { origin: IDENTITY.origin, accountId: IDENTITY.accountId } });
+    const { messageId } = await svc.send({ threadId: agentId, text: 'by thread id' });
+    expect(svc.getThread({ threadId: agentId, limit: 10 })).toMatchObject({ agentId, threadId: agentId, status: 'ready' });
+    expect(await svc.loadOlder({ threadId: agentId })).toEqual({ outcome: 'loaded', added: 3, hasMore: true, earlierNotKept: true });
+    svc.noteThreadOpen({ threadId: agentId, open: true });
+    svc.noteThreadOpen({ threadId: agentId, open: false });
+    expect(threads.feed.noteThreadOpen).toHaveBeenCalledWith(agentId);
+    expect(threads.feed.noteThreadClosed).toHaveBeenCalledWith(agentId);
+    await svc.resendPost({ messageId });
+    expect(threads.outbox.resend).toHaveBeenCalledWith(messageId);
+    expect(() => svc.getThread({ limit: 10 })).toThrow(InvalidAgentInputError);
+
+    // A thread of another account: shown as such, status other_account.
+    h.raw.prepare(`UPDATE persistent_agent_threads SET account_id = 'acct_2', origin = 'https://cloud.test' WHERE id = ?`).run(agentId);
+    expect(svc.threadStatus(agentId)).toBe('other_account');
+    // Signed out: not signed in.
+    const out = makeService(ON, stubThreads(null));
+    expect(out.threadStatus(agentId)).toBe('not_signed_in');
+    expect(out.listThreads().map((t) => t.otherAccount)).toEqual([true]);
+    expect(makeService({ ...ON, threadsKilled: true }, threads).threadsStatus().state).toBe('killed');
   });
 });

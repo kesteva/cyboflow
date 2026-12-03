@@ -122,6 +122,19 @@ export function listThreadRows(core: StoreCore, identity: ThreadsIdentity, inclu
   ).all(identity.origin, identity.accountId, includeDeleted ? 1 : 0) as ThreadRow[];
 }
 
+/**
+ * The threads the rail shows: the signed-in account's (null = signed out: every thread), plus any thread not
+ * stamped with an account yet (a home thread made before sign-in). Deleted ones are left out. Newest first.
+ */
+export function listVisibleThreadRows(core: StoreCore, identity: ThreadsIdentity | null): ThreadRow[] {
+  return core.stmt(
+    `SELECT * FROM persistent_agent_threads
+      WHERE deleted_at IS NULL
+        AND (? IS NULL OR (origin = ? AND account_id = ?) OR (account_id IS NULL AND origin IS NULL))
+      ORDER BY COALESCE(head_at, relay_created_at, created_at) DESC, id`,
+  ).all(identity?.accountId ?? null, identity?.origin ?? null, identity?.accountId ?? null) as ThreadRow[];
+}
+
 export function listThreadMemberRows(core: StoreCore, threadIds: readonly string[]): ThreadMemberRow[] {
   const out: ThreadMemberRow[] = [];
   const s = core.stmt('SELECT * FROM persistent_agent_thread_members WHERE thread_id = ? ORDER BY joined_seq, agent_id');

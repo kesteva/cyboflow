@@ -156,6 +156,8 @@ export const PERSISTENT_AGENTS_ERROR_CODES = [
   'not_signed_in', 'cloud_locked', 'device_revoked', 'other_account', 'not_entitled', 'upgrade_required',
   'rate_limited', 'service_unavailable', 'connection_limit', 'connection_gone', 'conflict',
   'auth_rejected', 'secrets_unavailable', 'credential_undecryptable', 'in_use', 'unknown',
+  // agent threads
+  'thread_deleted', 'thread_not_writable',
 ] as const;
 export type PersistentAgentsErrorCode = (typeof PERSISTENT_AGENTS_ERROR_CODES)[number];
 
@@ -178,6 +180,7 @@ export const PERSISTENT_AGENTS_ERROR_NAMES = {
   credentialUndecryptable: 'CredentialUndecryptableError',
   secretsUnavailable: 'SecretsUnavailableError',
   connector: 'ConnectorError',
+  threadNotWritable: 'ThreadNotWritableError',
 } as const;
 
 // ---- Agent threads (the wire enums come from the vendored relay protocol) -------------------
@@ -577,8 +580,19 @@ export interface ThreadMessageView {
 }
 
 /**
- * Messages oldest → newest; `before` (a message id) pages backwards. threadId is the agent's home thread
- * (its id is the agent id); earlierNotKept is true when the account no longer holds older history.
+ * Whether a thread can be posted to and synced now, from this machine:
+ * - ready: signed in to the thread's account, threads running;
+ * - paused: threads are switched off (on this computer or on the server), or the service cannot be reached;
+ * - not_signed_in: nobody is signed in to cyboflow cloud (posts wait);
+ * - other_account: the thread belongs to another account than the signed-in one (read-only; posts wait).
+ */
+export const AGENT_THREAD_STATUSES = ['ready', 'paused', 'not_signed_in', 'other_account'] as const;
+export type AgentThreadStatus = (typeof AGENT_THREAD_STATUSES)[number];
+
+/**
+ * Messages oldest → newest; `before` (a message id or an order key) pages backwards. agentId is the home
+ * thread's agent (a home thread's id is its agent's id; a group thread carries its own id here);
+ * earlierNotKept is true when the account no longer holds older history.
  */
 export interface ThreadPage {
   agentId: string;
@@ -586,6 +600,24 @@ export interface ThreadPage {
   messages: ThreadMessageView[];
   hasMore: boolean;
   earlierNotKept: boolean;
+  /** Absent only on pages built before threads were wired (tests, fixtures). */
+  status?: AgentThreadStatus;
+}
+
+/** loadOlder: what one older page brought. */
+export interface ThreadLoadOlderResult {
+  outcome: 'loaded' | 'complete' | 'paused' | 'failed';
+  added: number;
+  hasMore: boolean;
+  earlierNotKept: boolean;
+}
+
+/** The account-wide state of agent threads on this machine. */
+export interface AgentThreadsStatusView {
+  /** off = persistent agents not running; killed = the agent-threads kill switch; else as AgentThreadStatus. */
+  state: 'off' | 'killed' | 'not_signed_in' | 'paused' | 'ready';
+  /** The signed-in account (null when signed out). */
+  account: { origin: string; accountId: string } | null;
 }
 
 export interface ActivityView {
@@ -619,8 +651,11 @@ export interface ConnectorView { definition: ConnectorDefinition; availability: 
 
 // ==== Router inputs that are also facade inputs ============================================
 
-export interface GetThreadInput { agentId: string; before?: string; limit: number }
-export interface SendInput { agentId: string; text: string; links?: string[] }
+/** A thread is named by threadId; agentId names an agent's home thread (its id is the agent id). One is required. */
+export interface ThreadRef { threadId?: string; agentId?: string }
+export interface GetThreadInput extends ThreadRef { before?: string; limit: number }
+export interface SendInput extends ThreadRef { text: string; links?: string[]; mentions?: string[] }
+export interface MarkReadInput extends ThreadRef { upTo?: string }
 export interface AddCredentialInput { vendor: VendorCredentialVendor; label: string; secret: string }
 export interface RotateCredentialInput { id: string; secret: string }
 

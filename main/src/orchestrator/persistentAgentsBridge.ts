@@ -12,10 +12,10 @@
  */
 import { EventEmitter } from 'node:events';
 import type {
-  ActivityView, AddCredentialInput, AgentView, ConnectInput, ConnectResultData, ConnectorView, ControlVerb,
-  CredentialReference, CredentialView, GetThreadInput, PairingPayload, PersistentAgentsChangedEvent,
-  PersistentAgentsStatus, PersistentAgentThreadEvent, RotateCredentialInput, SendInput, SwitchConnectionInput,
-  ThreadPage, UsageView, VerifyView,
+  ActivityView, AddCredentialInput, AgentThreadSummaryView, AgentThreadsStatusView, AgentView, ConnectInput,
+  ConnectResultData, ConnectorView, ControlVerb, CredentialReference, CredentialView, GetThreadInput, MarkReadInput,
+  PairingPayload, PersistentAgentsChangedEvent, PersistentAgentsStatus, PersistentAgentThreadEvent,
+  RotateCredentialInput, SendInput, SwitchConnectionInput, ThreadLoadOlderResult, ThreadPage, UsageView, VerifyView,
 } from '../../../shared/types/persistentAgents';
 
 export interface DisconnectOutcome {
@@ -31,8 +31,20 @@ export interface PersistentAgentsFacade {
   listConnectors(): ConnectorView[];
   /** Non-archived unless includeArchived; ordered by COALESCE(lastMessageAt, createdAt) DESC. */
   listAgents(input: { includeArchived: boolean }): AgentView[];
+  /** The threads the rail shows (the signed-in account's, and local ones not stamped yet), newest first. */
+  listThreads(): AgentThreadSummaryView[];
+  /** The account-wide state of agent threads on this machine. */
+  threadsStatus(): AgentThreadsStatusView;
+  /** A thread page (threadId; agentId = that agent's home thread). Reading a thread marks it opened here. */
   getThread(input: GetThreadInput): ThreadPage;
+  /** The next older page from cyboflow cloud. */
+  loadOlder(input: { threadId: string }): Promise<ThreadLoadOlderResult>;
+  /** The thread is on screen (open: true) or left it. */
+  noteThreadOpen(input: { threadId: string; open: boolean }): void;
+  /** A pending post in the thread (threadId; agentId = that agent's home thread). */
   send(input: SendInput): Promise<{ messageId: string }>;
+  /** Resend a post that failed or whose outcome is unknown. */
+  resendPost(input: { messageId: string }): Promise<void>;
   connect(input: ConnectInput): Promise<ConnectResultData>;
   verify(input: { connectionId: string }): Promise<VerifyView>;
   switchConnection(input: SwitchConnectionInput): Promise<ConnectResultData>;
@@ -40,7 +52,7 @@ export interface PersistentAgentsFacade {
   disconnect(input: { agentId: string }): Promise<DisconnectOutcome>;
   archiveAgent(input: { agentId: string }): Promise<void>;
   control(input: { agentId: string; verb: ControlVerb }): Promise<void>;
-  markRead(input: { agentId: string; upTo?: string }): Promise<{ unread: number }>;
+  markRead(input: MarkReadInput): Promise<{ unread: number }>;
   listCredentials(): CredentialView[];
   addCredential(input: AddCredentialInput): Promise<CredentialView>;
   rotateCredential(input: RotateCredentialInput): Promise<CredentialView>;
@@ -97,8 +109,12 @@ persistentAgentEvents.setMaxListeners(50);
 
 export const PERSISTENT_AGENTS_CHANNEL = 'persistent-agents';
 
-export function persistentAgentThreadChannel(agentId: string): string {
-  return `persistent-agent-thread-${agentId}`;
+/**
+ * The channel of one thread's events, keyed by the id events carry as agentId: a home thread's agent (= the
+ * thread id), else the thread id. So subscribing with a thread id receives that thread's events either way.
+ */
+export function persistentAgentThreadChannel(agentOrThreadId: string): string {
+  return `persistent-agent-thread-${agentOrThreadId}`;
 }
 
 export function emitPersistentAgentsChanged(ev: PersistentAgentsChangedEvent): void {
