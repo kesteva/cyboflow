@@ -11,7 +11,7 @@ import {
   type SendLabel,
 } from '../../../../shared/types/persistentAgents';
 import { parseTimestamp } from '../../utils/timestampUtils';
-import type { DeliveryT, ThreadMessage, ThreadStatusT } from './types';
+import type { DeliveryT, ThreadMessage, ThreadStatusT, ThreadSummaryT } from './types';
 
 export type LabelTone = SendLabel['tone'];
 
@@ -231,4 +231,32 @@ export function systemNoteText(message: ThreadMessage, nameOf: (agentId: string)
     case 'moved':
       return 'A message was moved to another thread';
   }
+}
+
+/** Time of a thread's newest record as milliseconds; a thread with none (or an unreadable time) sorts as oldest. */
+function recencyOf(thread: Pick<ThreadSummaryT, 'lastRecordAt'>): number {
+  if (thread.lastRecordAt === null) return Number.NEGATIVE_INFINITY;
+  const t = parseTimestamp(thread.lastRecordAt).getTime();
+  return Number.isNaN(t) ? Number.NEGATIVE_INFINITY : t;
+}
+
+/**
+ * The threads the rail lists: newest record first, the id as the tie-break, with archived and deleted threads left
+ * out. Pure; the input is not changed.
+ */
+export function sortThreadsByRecency(threads: readonly ThreadSummaryT[]): ThreadSummaryT[] {
+  return threads
+    .filter((t) => !t.archived && t.deletedAt === null)
+    .sort((a, b) => {
+      const ra = recencyOf(a);
+      const rb = recencyOf(b);
+      if (ra !== rb) return ra > rb ? -1 : 1;
+      return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+    });
+}
+
+/** "99+" above 99; null for nothing unread (no badge). */
+export function unreadBadgeText(count: number): string | null {
+  if (count <= 0) return null;
+  return count > 99 ? '99+' : String(count);
 }

@@ -10,9 +10,11 @@ import {
   deriveMessageMarkers,
   deriveMessageReceipt,
   formatExpiresIn,
+  sortThreadsByRecency,
   systemNoteText,
+  unreadBadgeText,
 } from '../threadDerive';
-import { makeDelivery, makeMessage, makeUserPost } from './fixtures';
+import { makeDelivery, makeMessage, makeThread, makeUserPost } from './fixtures';
 
 const NOW = new Date('2026-10-07T12:00:00Z');
 const ctx = { connectionState: 'verified' as const, threadStatus: null, now: NOW };
@@ -150,5 +152,41 @@ describe('systemNoteText', () => {
     expect(t({ code: 'connection_disconnected', connectionId: 'c' })).toBe('The agent was disconnected');
     expect(t({ code: 'moved', recordId: 'r', toThreadId: 'th' })).toBe('A message was moved to another thread');
     expect(t({ code: 'digest', reason: 'join', round: 1, recordIds: [], forAgentId: 'a2', part: 1, parts: 1 })).toBe('Held messages released');
+  });
+});
+
+describe('sortThreadsByRecency / unreadBadgeText', () => {
+  const t = (id: string, over: Partial<ReturnType<typeof makeThread>> = {}) => makeThread({ id, ...over });
+
+  it('orders by the newest record, newest first, with the id as the tie-break and no-record threads last', () => {
+    const list = [
+      t('b', { lastRecordAt: '2026-12-01T10:00:00.000Z' }),
+      t('c', { lastRecordAt: null }),
+      t('a', { lastRecordAt: '2026-12-01T10:00:00.000Z' }),
+      t('d', { lastRecordAt: '2026-12-03T09:00:00.000Z' }),
+    ];
+    expect(sortThreadsByRecency(list).map((x) => x.id)).toEqual(['d', 'a', 'b', 'c']);
+  });
+
+  it('compares times as times, not as text (a zone offset does not reorder them)', () => {
+    const list = [
+      t('early', { lastRecordAt: '2026-12-01T10:00:00.000+05:00' }),
+      t('late', { lastRecordAt: '2026-12-01T06:00:00.000Z' }),
+    ];
+    expect(sortThreadsByRecency(list).map((x) => x.id)).toEqual(['late', 'early']);
+  });
+
+  it('leaves archived and deleted threads out and does not change its input', () => {
+    const list = [t('a'), t('b', { archived: true }), t('c', { deletedAt: '2026-12-01T00:00:00.000Z' })];
+    const copy = [...list];
+    expect(sortThreadsByRecency(list).map((x) => x.id)).toEqual(['a']);
+    expect(list).toEqual(copy);
+  });
+
+  it('the badge is absent for nothing unread and caps at 99+', () => {
+    expect(unreadBadgeText(0)).toBeNull();
+    expect(unreadBadgeText(-1)).toBeNull();
+    expect(unreadBadgeText(99)).toBe('99');
+    expect(unreadBadgeText(100)).toBe('99+');
   });
 });
