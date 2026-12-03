@@ -56,6 +56,7 @@ import {
 import { isValidLink, sanitizeInboundBody, sanitizeLinks } from './sanitize';
 import { threadEmit, type Emit, type StoreCore } from './storeCore';
 import { getThreadRow, listThreadRangeRows } from './threadReads';
+import { writeDirectoryEntryInTxn } from './directoryWrites';
 
 // ---------------------------------------------------------------------------
 // Small pure helpers
@@ -416,8 +417,9 @@ export function applyReadMarkerInTxn(
 
 /**
  * A directory entry for an agent this machine already has: stamp it with the account (when unstamped), mirror
- * its relay generation and registration, and the bind state of the connection the entry names. An agent this
- * machine does not have is left alone (adoption is a separate step); one stamped for another account too.
+ * its relay generation, the directory's handle and registration, and the bind state of the connection the entry
+ * names. An agent this machine does not have is left alone (adoption is a separate step); one stamped for
+ * another account too.
  */
 export function applyDirectoryAgentInTxn(
   core: StoreCore, identity: ThreadsIdentity, agent: DirectoryAgentView, now: string,
@@ -425,17 +427,8 @@ export function applyDirectoryAgentInTxn(
   if (!isAgentId(agent.agentId)) return false;
   const row = core.stmt('SELECT * FROM persistent_agents WHERE id = ?').get(agent.agentId) as AgentRow | undefined;
   if (!row) return false;
-  if (!ownedOrUnstamped({ account_id: row.account_id ?? null, origin: row.origin ?? null }, identity)) return false;
-  core.stmt(
-    `UPDATE persistent_agents
-        SET account_id = COALESCE(account_id, ?), origin = COALESCE(origin, ?), relay_generation = ?,
-            directory_state = CASE WHEN directory_state = 'adopted' THEN 'adopted' ELSE ? END,
-            registered_at = COALESCE(registered_at, ?), updated_at = ?
-      WHERE id = ?`,
-  ).run(
-    identity.accountId, identity.origin, isNonNegInt(agent.generation) ? agent.generation : null,
-    agent.handleConflict ? 'handle_conflict' : 'registered', msToIso(agent.createdAt) ?? now, now, agent.agentId,
-  );
+  if (!writeDirectoryEntryInTxn(core, identity, row, agent, msToIso(agent.createdAt) ?? now)) return false;
+  core.stmt('UPDATE persistent_agents SET updated_at = ? WHERE id = ?').run(now, agent.agentId);
   const c = agent.connection;
   if (c && typeof c.connectionId === 'string' && typeof c.bindState === 'string') {
     core.stmt(

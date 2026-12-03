@@ -33,6 +33,7 @@ import type {
   VendorCredentialVendor,
 } from '../../../../shared/types/persistentAgents';
 import type {
+  DirectoryAgentView,
   ThreadHistoryPage,
   ThreadsDeleteAccepted,
   ThreadsDeleteKind,
@@ -83,6 +84,7 @@ import * as threadSyncWrites from './store/threadSyncWrites';
 import * as threadWrites from './store/threadWrites';
 import * as postWrites from './store/postWrites';
 import * as deleteLedgerWrites from './store/deleteLedgerWrites';
+import * as directoryWrites from './store/directoryWrites';
 import type { AgentListData, CredentialReferenceRow } from './store/reads';
 import type { DisconnectAgentResult, RemoteRevokeRecord } from './store/connectionWrites';
 
@@ -103,6 +105,8 @@ export { DELETE_LEDGER_REPLAY_WINDOW_MS, deleteReplayRequest } from './store/del
 export type { ThreadPageApplyResult } from './store/threadSyncWrites';
 export type { OrderedThreadMessage, ThreadHistoryState, ThreadMessagePage } from './store/threadReads';
 export type { ClaimedPost, NewPostInput, SettlePostOutcome, SettlePostResult } from './store/postWrites';
+export type { AgentToRegister } from './store/directoryWrites';
+export { HANDLE_CONFLICT_COPY } from './store/directoryWrites';
 
 export type PersistentAgentStoreOptions = StoreCoreOptions;
 
@@ -515,6 +519,35 @@ export class PersistentAgentStore {
   /** The history pager's next page and the "earlier messages were not kept" marker. */
   getThreadHistoryState(threadId: string, epoch: number): threadReads.ThreadHistoryState {
     return threadReads.getThreadHistoryState(this.core, threadId, epoch);
+  }
+
+  // ---- Account directory (store/directoryWrites.ts) --------------------------------------------------
+
+  /** Local agents of this account the directory does not know yet (with what POST /agents needs). */
+  listAgentsToRegister(identity: ThreadsIdentity): directoryWrites.AgentToRegister[] {
+    return directoryWrites.listAgentsToRegister(this.core, identity);
+  }
+
+  /** True when another agent on this machine uses `handle`. */
+  isHandleTakenLocally(handle: string, exceptAgentId: string | null): boolean {
+    return directoryWrites.isHandleTakenLocally(this.core, handle, exceptAgentId);
+  }
+
+  /** POST /agents answered (new or repeat): generation, the directory's handle, a handle conflict. */
+  markAgentRegistered(identity: ThreadsIdentity, agentId: string, view: DirectoryAgentView): Promise<boolean> {
+    return directoryWrites.markAgentRegistered(this.core, identity, agentId, view);
+  }
+
+  /** The directory refused this agent's registration (kept while it stays unregistered). */
+  recordAgentDirectoryError(agentId: string, message: string): Promise<void> {
+    return directoryWrites.recordAgentDirectoryError(this.core, agentId, message);
+  }
+
+  /** Rename on this machine; with `relay`, the directory entry the rename was accepted with is recorded too. */
+  renameAgentHandle(
+    identity: ThreadsIdentity | null, agentId: string, input: { handle: string; relay?: DirectoryAgentView | null },
+  ): Promise<void> {
+    return directoryWrites.renameAgentHandle(this.core, identity, agentId, input);
   }
 
   // ---- Delete ledger (store/deleteLedgerWrites.ts) ---------------------------------------------------

@@ -102,6 +102,8 @@ export interface AgentRow {
   directory_state?: string;
   directory_error?: string | null;
   registered_at?: string | null;
+  /** Migration 156: the agent's handle in the account directory (NULL until the directory reported it). */
+  relay_handle?: string | null;
 }
 
 export interface ConnectionRow {
@@ -500,6 +502,16 @@ export const toRecordKind = (v: unknown, logger?: LoggerLike): ThreadRecordKind 
   narrow(THREAD_RECORD_KINDS, v, 'system', 'thread_message.record_kind', logger);
 export const toDirectoryState = (v: unknown, logger?: LoggerLike): AgentDirectoryState =>
   narrow(AGENT_DIRECTORY_STATES, v, 'local', 'agent.directory_state', logger);
+/**
+ * The agent is not usable under one handle: the account directory stored it under a provisional handle (its
+ * requested one was taken there), or this machine uses another handle for it than the directory does (a
+ * placeholder, because the directory's handle is taken by another agent on this machine). The user renames it.
+ */
+export function agentHandleConflict(row: Pick<AgentRow, 'handle' | 'directory_state' | 'relay_handle'>): boolean {
+  if (row.directory_state === 'handle_conflict') return true;
+  const relay = row.relay_handle ?? null;
+  return relay !== null && relay !== row.handle;
+}
 export const toRangeKind = (v: unknown, logger?: LoggerLike): ThreadRangeKind =>
   narrow(THREAD_RANGE_KINDS, v, 'gap', 'thread_range.kind', logger);
 export const toGapReason = (v: unknown): ThreadGapReason => (isOneOf(THREAD_GAP_REASONS, v) ? v : 'expired');

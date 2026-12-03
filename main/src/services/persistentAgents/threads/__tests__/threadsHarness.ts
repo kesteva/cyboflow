@@ -15,6 +15,7 @@ import { makeThreadsTestDb } from '../../__tests__/threadsFixtures';
 import { ThreadFeed, type ThreadFeedDeps } from '../threadFeed';
 import { PostOutbox, type PostOutboxDeps } from '../postOutbox';
 import { HistoryPager } from '../historyPager';
+import { BRIDGE_FIXTURE_DEFINITION } from '../../../../../../shared/types/__tests__/persistentAgentsFixtures';
 
 export const AGENT_A = '11111111-2222-4333-8444-555555555555';
 export const AGENT_B = '66666666-7777-4888-9999-aaaaaaaaaaaa';
@@ -109,13 +110,17 @@ export function inertTimer(): ReturnType<typeof setInterval> {
 
 export function makeMachine(
   relay: FakeThreadsRelay, clock: SharedClock,
-  opts: { name?: string; feed?: Partial<ThreadFeedDeps>; outbox?: Partial<PostOutboxDeps>; pagerSeedsSync?: boolean } = {},
+  opts: {
+    name?: string; feed?: Partial<ThreadFeedDeps>; outbox?: Partial<PostOutboxDeps>; pagerSeedsSync?: boolean;
+    /** Ids the store mints (default: `<name>-NNNNN`; uuidIds() when agents are registered with the relay). */
+    newId?: () => string;
+  } = {},
 ): Machine {
   const { raw, db } = makeThreadsTestDb();
   machineNo += 1;
   const tag = opts.name ?? `m${machineNo}`;
   let ids = 0;
-  const store = new PersistentAgentStore(db, { now: clock.now, newId: () => `${tag}-${String(++ids).padStart(5, '0')}` });
+  const store = new PersistentAgentStore(db, { now: clock.now, newId: opts.newId ?? (() => `${tag}-${String(++ids).padStart(5, '0')}`) });
   const device = relay.device({ deviceId: `dev_${tag}` });
   const switcher = new SwitchableTransport(checked(device));
   const logger = new SpyLogger();
@@ -164,6 +169,54 @@ export function makeMachine(
     name: tag, raw, store, device, switcher, transport: switcher.transport,
     identity: { origin: relay.origin, accountId: relay.accountId }, logger, seamErrors, env, feed, outbox, pager,
   };
+}
+
+let uuidNo = 0;
+/** Deterministic lowercase RFC 4122 ids (agent ids must be UUIDs on the relay). */
+export function uuidIds(): () => string {
+  const machine = (++uuidNo).toString(16).padStart(4, '0');
+  let n = 0;
+  return () => `00000000-${machine}-4000-8000-${(++n).toString(16).padStart(12, '0')}`;
+}
+
+/**
+ * A Bridge agent created on this machine the way connect() leaves it: agent row, current connection with its
+ * remote create finished (remote_json of the signed-in account, a relay connection the double knows), home
+ * thread. Not registered with the directory.
+ */
+export async function seedLocalAgent(
+  m: Machine, relay: FakeThreadsRelay,
+  opts: { displayName?: string; handle?: string; transport?: 'relay-mcp' | 'relay-http'; accountId?: string } = {},
+): Promise<{ agentId: string; connectionId: string; relayConnectionId: string }> {
+  const transport = opts.transport ?? 'relay-mcp';
+  const created = await m.store.createAgent({
+    agent: { displayName: opts.displayName ?? 'Muse', vendor: 'other', ...(opts.handle ? { handle: opts.handle } : {}) },
+    connection: {
+      kind: 'bridge', connectorId: 'bridge', connectorVersion: 1, transport, credentialId: null,
+      descriptor: BRIDGE_FIXTURE_DEFINITION.capabilities,
+    },
+  });
+  const relayConnectionId = await completeBridgeCreate(m, relay, created.connectionId, { transport, accountId: opts.accountId });
+  return { agentId: created.agentId, connectionId: created.connectionId, relayConnectionId };
+}
+
+/** Finish a connection's remote create with a relay connection the double knows (as the Bridge's connect does). */
+export async function completeBridgeCreate(
+  m: Machine, relay: FakeThreadsRelay, connectionId: string,
+  opts: { transport?: 'relay-mcp' | 'relay-http'; accountId?: string } = {},
+): Promise<string> {
+  const transport = opts.transport ?? 'relay-mcp';
+  const relayConnectionId = relay.createConnection(transport);
+  await m.store.completeConnectionCreate(connectionId, {
+    remoteId: relayConnectionId,
+    remote: {
+      v: 1, origin: relay.origin, accountId: opts.accountId ?? relay.accountId, relayConnectionId, transport, label: null,
+      mcpUrl: 'https://cloud.test/mcp', httpBase: 'https://cloud.test/h', pairingIssuedAt: null, pairedClient: null,
+      pairCalledAt: null, firstInboundAt: null, firstPickupAt: null, relayState: 'active',
+    },
+    transport, inboundCursor: null, relayEpoch: null, pairing: null, facts: [],
+  });
+  return relayConnectionId;
 }
 
 let ops = 0;
