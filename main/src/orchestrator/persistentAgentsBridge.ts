@@ -48,6 +48,8 @@ export interface PersistentAgentsFacade {
   send(input: SendInput): Promise<{ messageId: string }>;
   /** Resend a post that failed or whose outcome is unknown. */
   resendPost(input: { messageId: string }): Promise<void>;
+  /** Dismiss a thread deleted everywhere that still shows for its unsent posts or pre-cut-over rows (local only). */
+  dismissDeletedThread(input: { threadId: string }): Promise<void>;
   /** Create a thread on cyboflow cloud (idempotent on its client-minted id). */
   createThread(input: AgentThreadCreateInput): Promise<{ threadId: string }>;
   /** Rename, archive or restore, or set the turn limit of a thread. */

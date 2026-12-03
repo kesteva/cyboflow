@@ -114,6 +114,8 @@ export interface PersistentAgentsState {
   send: (threadId: string, text: string, mentions?: string[]) => Promise<SendResult | LocalFailure>;
   /** Post that failed, or whose outcome is unknown after a server restore: the same post again (Resend). */
   resendPost: (messageId: string) => Promise<OkResultT | LocalFailure>;
+  /** Drop what only this machine held of a thread deleted everywhere (its unsent posts, pre-cut-over rows). */
+  dismissDeletedThread: (threadId: string) => Promise<OkResultT | LocalFailure>;
   /** Optimistically zeroes the thread's unread count, then calls markRead (debounced 300 ms per thread). */
   markRead: (threadId: string) => void;
   createThread: (input: CreateThreadInputT) => Promise<CreateThreadResultT | LocalFailure>;
@@ -607,6 +609,14 @@ export const usePersistentAgentsStore = create<PersistentAgentsState>((set, get)
         return await trpc.cyboflow.persistentAgents.resendPost.mutate({ messageId });
       } catch (e) {
         return localFailure(e, "Couldn't send. Try again.");
+      }
+    },
+
+    dismissDeletedThread: async (threadId) => {
+      try {
+        return await trpc.cyboflow.persistentAgents.dismissDeletedThread.mutate({ threadId });
+      } catch (e) {
+        return localFailure(e, "Couldn't dismiss this thread. Try again.");
       }
     },
 

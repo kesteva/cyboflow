@@ -645,6 +645,11 @@ export class PersistentAgentStore {
   }
 
   /** The threads the rail shows: every thread not deleted, another account's included (paused, read-only). */
+  /** Dismiss a thread deleted everywhere: what only this machine still held of it goes (see dismissDeletedThread). */
+  dismissDeletedThread(threadId: string): Promise<boolean> {
+    return threadWrites.dismissDeletedThread(this.core, threadId);
+  }
+
   listVisibleThreadRows(): ThreadRow[] {
     return threadReads.listVisibleThreadRows(this.core);
   }

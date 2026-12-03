@@ -166,6 +166,9 @@ describe('Delete thread everywhere', () => {
     expect(relay.summary(threadId)).toBeNull();
     await b.feed.runNow();
     expect(b.store.getThreadRow(threadId)?.deleted_at).not.toBeNull();
+    // B still lists it, read-only, for the unsent post it holds, until the user dismisses it.
+    expect(b.store.listVisibleThreadRows().map((t) => t.id)).toContain(threadId);
+    expect(await b.store.dismissDeletedThread(threadId)).toBe(true);
     expect(b.store.listVisibleThreadRows().map((t) => t.id)).not.toContain(threadId);
   });
 

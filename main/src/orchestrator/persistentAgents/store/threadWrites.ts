@@ -6,7 +6,7 @@
  *
  * Part of the persistent-agents store (storeCore.ts has the write discipline).
  */
-import { THREAD_BAND_LEGACY, THREAD_BAND_SEQUENCED } from '../../../../../shared/types/persistentAgents';
+import { THREAD_BAND_LEGACY, THREAD_BAND_PENDING, THREAD_BAND_SEQUENCED } from '../../../../../shared/types/persistentAgents';
 import {
   TURN_LIMIT_MAX,
   TURN_LIMIT_MIN,
@@ -56,6 +56,28 @@ export function nextLegacyOrderKey(core: StoreCore, threadId: string): number {
     `SELECT COALESCE(MAX(order_key), 0) AS n FROM persistent_agent_thread_messages WHERE thread_id = ? AND band = ${THREAD_BAND_LEGACY}`,
   ).get(threadId) as { n: number };
   return r.n + 1;
+}
+
+/**
+ * The user dismisses a thread deleted everywhere that this machine still shows for what only it held (unsent posts
+ * and pre-cut-over rows, kept with their text when the delete was applied): those rows go, and the thread leaves
+ * the list (listVisibleThreadRows). The row stays with deleted_at, so a delete this machine still owes the account
+ * keeps it deleted. Returns false for a thread that is not deleted.
+ */
+export function dismissDeletedThread(core: StoreCore, threadId: string): Promise<boolean> {
+  return core.write(THREADS_QUEUE, () => {
+    const thread = getThreadRow(core, threadId);
+    if (!thread || thread.deleted_at === null) return { result: false, emits: [] };
+    const ids = (core.stmt(
+      `SELECT id FROM persistent_agent_thread_messages WHERE thread_id = ? AND band IN (${THREAD_BAND_LEGACY}, ${THREAD_BAND_PENDING})`,
+    ).all(threadId) as Array<{ id: string }>).map((r) => r.id);
+    core.stmt(
+      `DELETE FROM persistent_agent_thread_messages WHERE thread_id = ? AND band IN (${THREAD_BAND_LEGACY}, ${THREAD_BAND_PENDING})`,
+    ).run(threadId);
+    const touches = new ThreadTouches();
+    touches.touch(thread, ids);
+    return { result: true, emits: touches.emits() };
+  });
 }
 
 /**

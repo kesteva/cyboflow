@@ -189,6 +189,9 @@ describe('applyThreadsSnapshot', () => {
     expect(thread(G3)).toMatchObject({ deleted_at: null, not_in_account: 1 });
     expect(raw.prepare('SELECT not_in_account FROM persistent_agent_thread_messages WHERE thread_id = ?').get(G3)).toEqual({ not_in_account: 1 });
     expect(store.listThreadRows(IDENTITY).map((t) => t.id)).toEqual([G3]);
+    // G2 is deleted but still holds this machine's unsent post: the rail keeps it (read-only) until it is dismissed.
+    expect(store.listVisibleThreadRows().map((t) => t.id).sort()).toEqual([G2, G3].sort());
+    await store.dismissDeletedThread(G2);
     expect(store.listVisibleThreadRows().map((t) => t.id)).toEqual([G3]);
     // Another account's thread is left in place in what the rail lists, though no longer the account's own.
     raw.prepare(`UPDATE persistent_agent_threads SET account_id = 'acct_other' WHERE id = ?`).run(G3);

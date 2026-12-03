@@ -75,6 +75,7 @@ class FakeFacade implements PersistentAgentsFacade {
   noteThreadOpen(_input: { threadId: string; open: boolean }): void { return unexpected(); }
   async send(_input: SendInput): Promise<{ messageId: string }> { return unexpected(); }
   async resendPost(_input: { messageId: string }): Promise<void> { return unexpected(); }
+  async dismissDeletedThread(_input: { threadId: string }): Promise<void> { return unexpected(); }
   async createThread(_input: AgentThreadCreateInput): Promise<{ threadId: string }> { return unexpected(); }
   async updateThread(_input: AgentThreadUpdateInput): Promise<void> { return unexpected(); }
   async deleteThread(_input: { threadId: string }): Promise<AgentThreadDeleteOutcome> { return unexpected(); }
@@ -184,6 +185,7 @@ describe('unset facade', () => {
       pa.forgetCredential({ id: 'k1' }),
       pa.repairPairing({ connectionId: 'c1' }),
       pa.resendPost({ messageId: 'm1' }),
+      pa.dismissDeletedThread({ threadId: 't1' }),
       pa.createThread({ memberAgentIds: ['11111111-2222-4333-8444-555555555555'], title: 'Plan' }),
       pa.updateThread({ threadId: 't1', archived: true }),
       pa.deleteThread({ threadId: 't1' }),

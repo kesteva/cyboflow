@@ -11,6 +11,7 @@
  *   noteThreadOpen        : mutation     -> { ok: true }             (never fails)
  *   send                  : mutation     -> SendResult               ({threadId} or {agentId} = its home thread)
  *   resendPost            : mutation     -> OkResult
+ *   dismissDeletedThread  : mutation     -> OkResult                 (a thread deleted everywhere: drop what only this machine held)
  *   createThread          : mutation     -> CreateThreadResult       (idempotent on a passed client-minted threadId)
  *   updateThread          : mutation     -> OkResult                 (rename, archive/restore, turn limit)
  *   deleteThread          : mutation     -> DeleteThreadResult       ("Delete thread everywhere"; a home thread is cleared)
@@ -501,6 +502,13 @@ export const persistentAgentsRouter = router({
     .input(z.object({ messageId: id }).strict())
     .mutation(({ input }): Promise<OkResult> => run(async (f) => {
       await f.resendPost(input);
+      return EMPTY;
+    })),
+
+  dismissDeletedThread: protectedProcedure
+    .input(z.object({ threadId: id }).strict())
+    .mutation(({ input }): Promise<OkResult> => run(async (f) => {
+      await f.dismissDeletedThread(input);
       return EMPTY;
     })),
 

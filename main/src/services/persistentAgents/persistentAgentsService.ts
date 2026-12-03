@@ -329,6 +329,17 @@ export class PersistentAgentsService implements PersistentAgentsFacade {
     await outbox.resend(input.messageId);
   }
 
+  /**
+   * Dismiss a thread deleted everywhere that still shows here for what only this machine held (an unsent post with
+   * its reason, pre-cut-over rows): those rows are removed and the thread leaves the list. Local only.
+   */
+  async dismissDeletedThread(input: { threadId: string }): Promise<void> {
+    this.guard();
+    if (!(await this.deps.store.dismissDeletedThread(input.threadId))) {
+      throw new InvalidAgentInputError('Only a thread that was deleted can be dismissed.');
+    }
+  }
+
   /** The thread workers for a user action on cyboflow cloud, or the signed-out refusal. */
   private threadWorkers(): PersistentAgentsThreadsDeps {
     const threads = this.deps.threads;

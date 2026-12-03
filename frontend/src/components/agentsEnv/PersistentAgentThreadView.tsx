@@ -64,6 +64,14 @@ export function PersistentAgentThreadView({
     setScrollToId(null);
   }, [threadId]);
 
+  const dismissDeletedThread = usePersistentAgentsStore((s) => s.dismissDeletedThread);
+  const onDismissDeleted = async (): Promise<void> => {
+    setResendError(null);
+    const res = await dismissDeletedThread(threadId);
+    if (res.ok) onBack();
+    else setResendError(failureCopyAndUnlock(res).copy);
+  };
+
   const onResend = useCallback(
     async (messageId: string): Promise<void> => {
       setResendError(null);
@@ -243,6 +251,12 @@ export function PersistentAgentThreadView({
         >
           <Info className="mt-0.5 h-3 w-3 shrink-0" aria-hidden />
           <span className="min-w-0 break-words">{n.text}</span>
+          {n.id === 'deleted' && (
+            // What only this computer held of it (an unsent post with its reason) stays readable until dismissed.
+            <GhostButton data-testid="thread-dismiss-deleted" className="ml-auto shrink-0" onClick={() => void onDismissDeleted()}>
+              Dismiss
+            </GhostButton>
+          )}
         </div>
       ))}
       <ThreadPausedStrip thread={summary} unavailable={notices.length > 0 && notices.some((n) => n.id !== 'not_in_account')} />

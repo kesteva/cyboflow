@@ -13,6 +13,7 @@ let listThreadsQuery: ReturnType<typeof vi.fn>;
 let markReadMutate: ReturnType<typeof vi.fn>;
 let sendMutate: ReturnType<typeof vi.fn>;
 let resendMutate: ReturnType<typeof vi.fn>;
+let dismissMutate: ReturnType<typeof vi.fn>;
 let threadSubscribe: ReturnType<typeof vi.fn>;
 let threadUnsub: ReturnType<typeof vi.fn>;
 let listAgentsQuery: ReturnType<typeof vi.fn>;
@@ -32,6 +33,7 @@ vi.mock('../../../trpc/client', () => ({
         markRead: { get mutate() { return markReadMutate; } },
         send: { get mutate() { return sendMutate; } },
         resendPost: { get mutate() { return resendMutate; } },
+        dismissDeletedThread: { get mutate() { return dismissMutate; } },
         onAgentsChanged: { subscribe: vi.fn().mockReturnValue({ unsubscribe: vi.fn() }) },
         onThreadEvent: { get subscribe() { return threadSubscribe; } },
       },
@@ -81,6 +83,7 @@ beforeEach(() => {
   markReadMutate = vi.fn().mockResolvedValue({ unread: 0 });
   sendMutate = vi.fn().mockResolvedValue({ ok: true, messageId: 'x' });
   resendMutate = vi.fn().mockResolvedValue({ ok: true });
+  dismissMutate = vi.fn().mockResolvedValue({ ok: true });
   loadOlderMutate = vi.fn().mockResolvedValue({ outcome: 'loaded', added: 0, hasMore: false, earlierNotKept: false });
   listAgentsQuery = vi.fn().mockResolvedValue([makeAgent({ unreadCount: 2 })]);
   listThreadsQuery = vi.fn().mockResolvedValue([makeThread({ unreadCount: 2 })]);
@@ -642,6 +645,22 @@ describe('PersistentAgentThreadView', () => {
       render(<PersistentAgentThreadView threadId="a1" onBack={vi.fn()} onOpenPairing={vi.fn()} onReconnect={vi.fn()} />);
       expect(await screen.findByTestId('thread-notice-deleting')).toBeInTheDocument();
       expect(screen.getByPlaceholderText('Deleting thread')).toBeDisabled();
+    });
+
+    it('a thread deleted everywhere that still holds an unsent post shows it with its reason, and Dismiss drops it', async () => {
+      listThreadsQuery.mockResolvedValue([makeThread({ deletedAt: '2026-12-01T10:00:00.000Z' })]);
+      getThreadQuery.mockResolvedValue(page([
+        mine(1, { band: THREAD_BAND_PENDING, seq: null, epoch: null, postState: 'failed', lastError: 'This thread was deleted on another computer.', body: 'my unsent words' }),
+      ]));
+      teardown = usePersistentAgentsStore.getState().init();
+      await waitFor(() => expect(usePersistentAgentsStore.getState().threadListStatus).toBe('ready'));
+      const onBack = vi.fn();
+      render(<PersistentAgentThreadView threadId="a1" onBack={onBack} onOpenPairing={vi.fn()} onReconnect={vi.fn()} />);
+      expect(await screen.findByText('my unsent words')).toBeInTheDocument();
+      expect(screen.getByText('This thread was deleted on another computer.')).toBeInTheDocument();
+      fireEvent.click(screen.getByTestId('thread-dismiss-deleted'));
+      await waitFor(() => expect(dismissMutate).toHaveBeenCalledWith({ threadId: 'a1' }));
+      await waitFor(() => expect(onBack).toHaveBeenCalled());
     });
 
     it('not in your account (kept after a server restore): informs, the composer stays on', async () => {

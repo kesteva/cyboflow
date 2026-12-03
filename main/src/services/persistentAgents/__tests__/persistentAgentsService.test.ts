@@ -434,8 +434,10 @@ describe('PersistentAgentsService', () => {
     expect(svc.threadStatus(agentId)).toBe('other_account');
     // Its page still opens (read-only), and says why it cannot be posted to.
     expect(svc.getThread({ threadId: agentId, limit: 10 })).toMatchObject({ threadId: agentId, status: 'other_account' });
-    // The signed-in account's own threads are listed beside it; a deleted thread is not listed at all.
+    // A deleted thread is listed only while it holds what only this machine has (here the unsent post), deleted.
     h.raw.prepare(`UPDATE persistent_agent_threads SET deleted_at = '2026-10-07 10:00:00' WHERE id = ?`).run(agentId);
+    expect(svc.listThreads().map((t) => [t.id, t.deletedAt !== null])).toEqual([[agentId, true]]);
+    h.raw.prepare(`UPDATE persistent_agent_thread_messages SET band = 1, seq = 9, epoch = 1 WHERE thread_id = ?`).run(agentId);
     expect(svc.listThreads()).toEqual([]);
     h.raw.prepare(`UPDATE persistent_agent_threads SET deleted_at = NULL WHERE id = ?`).run(agentId);
     // Signed out: not signed in.

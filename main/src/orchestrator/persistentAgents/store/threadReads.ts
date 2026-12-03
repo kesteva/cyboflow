@@ -131,13 +131,17 @@ export function listThreadRows(core: StoreCore, identity: ThreadsIdentity, inclu
  * The threads the rail shows: every thread this machine holds that is not deleted. That is the signed-in
  * account's, any thread not stamped with an account yet (a home thread made before sign-in), and those of
  * another account: signing in as another account leaves them in place and paused (their summary says so, and
- * nothing is posted or synced for them). Newest first.
+ * nothing is posted or synced for them). A thread deleted everywhere still shows while it holds what only this
+ * machine has (an unsent post with its reason, pre-cut-over rows), read-only, until the user dismisses it
+ * (dismissDeletedThread). Newest first.
  */
 export function listVisibleThreadRows(core: StoreCore): ThreadRow[] {
   return core.stmt(
-    `SELECT * FROM persistent_agent_threads
-      WHERE deleted_at IS NULL
-      ORDER BY COALESCE(head_at, relay_created_at, created_at) DESC, id`,
+    `SELECT * FROM persistent_agent_threads t
+      WHERE t.deleted_at IS NULL
+         OR EXISTS (SELECT 1 FROM persistent_agent_thread_messages m
+                     WHERE m.thread_id = t.id AND m.band IN (${THREAD_BAND_LEGACY}, ${THREAD_BAND_PENDING}))
+      ORDER BY COALESCE(t.head_at, t.relay_created_at, t.created_at) DESC, t.id`,
   ).all() as ThreadRow[];
 }
 
