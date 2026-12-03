@@ -393,6 +393,10 @@ export function legacySendFields(
   return { sendState, pickedUpAt, remoteAck };
 }
 
+function toRemoteAck(v: string | null): 'acked' | 'declined' | null {
+  return v === 'acked' || v === 'declined' ? v : null;
+}
+
 function recordDirection(sender: ThreadSenderKind): MessageDirection {
   return sender === 'user' ? 'out' : 'in';
 }
@@ -413,7 +417,8 @@ export interface ThreadMessageViewContext {
 
 /**
  * A row of persistent_agent_thread_messages → ThreadMessageView. Every pre-thread field is filled, so the
- * existing renderer keeps working: band-0 rows read their legacy columns, other rows derive direction,
+ * existing renderer keeps working: band-0 rows read their legacy columns (send state, sent / picked-up time
+ * and the remote acknowledgement included, so a copied message keeps its label), other rows derive direction,
  * author, kind and the send fields (legacySendFields) from the record.
  */
 export function buildThreadMessageViewFromRecord(row: ThreadMessageRow, ctx: ThreadMessageViewContext): ThreadMessageView {
@@ -430,11 +435,11 @@ export function buildThreadMessageViewFromRecord(row: ThreadMessageRow, ctx: Thr
   const legacy = band === THREAD_BAND_LEGACY;
   const direction = legacy && row.legacy_direction !== null ? toMessageDirection(row.legacy_direction) : recordDirection(senderKind);
   const outbound = direction === 'out';
-  const send = legacy
+  const send: LegacySendFields = legacy
     ? {
       sendState: outbound && row.legacy_send_state !== null ? toSendState(row.legacy_send_state) : null,
-      pickedUpAt: null,
-      remoteAck: null,
+      pickedUpAt: outbound ? row.legacy_picked_up_at : null,
+      remoteAck: outbound ? toRemoteAck(row.legacy_remote_ack) : null,
     }
     : legacySendFields(senderKind, postState, deliveries);
   const position = band === THREAD_BAND_LEGACY || band === THREAD_BAND_PENDING ? row.order_key : row.seq ?? row.order_key;
@@ -454,7 +459,9 @@ export function buildThreadMessageViewFromRecord(row: ThreadMessageRow, ctx: Thr
     sendAttempts: outbound ? row.post_attempts : 0,
     nextAttemptAt: outbound ? row.next_attempt_at : null,
     lastError: outbound ? row.last_error : null,
-    sentAt: outbound && postState !== 'pending' && postState !== 'failed' && !legacy ? row.at : null,
+    sentAt: !outbound ? null
+      : legacy ? row.legacy_sent_at
+        : postState !== 'pending' && postState !== 'failed' ? row.at : null,
     pickedUpAt: send.pickedUpAt,
     remoteAck: send.remoteAck,
     readAt: direction === 'in' ? row.read_at : null,

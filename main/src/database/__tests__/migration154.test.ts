@@ -144,7 +144,8 @@ describe('migration 154 — agent threads', () => {
     expect(columns(db, 'persistent_agent_connections')).toContain('bind_state');
     expect(columns(db, 'persistent_agent_thread_messages')).toEqual(expect.arrayContaining([
       'record_id', 'client_op_id', 'epoch', 'seq', 'band', 'order_key', 'post_state', 'attempted_epoch',
-      'account_id', 'origin',
+      'account_id', 'origin', 'legacy_send_state', 'legacy_sent_at', 'legacy_picked_up_at', 'legacy_remote_ack',
+      'legacy_remote_ack_at',
     ]));
     db.close();
   });

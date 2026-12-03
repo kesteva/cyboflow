@@ -307,6 +307,10 @@ export interface ThreadMessageRow {
   legacy_connection_id: string | null;
   legacy_send_state: string | null;
   legacy_remote_event_id: string | null;
+  legacy_sent_at: string | null;
+  legacy_picked_up_at: string | null;
+  legacy_remote_ack: string | null;
+  legacy_remote_ack_at: string | null;
   is_probe: number;
   read_at: string | null;
   created_at: string;

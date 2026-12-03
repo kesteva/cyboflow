@@ -62,7 +62,8 @@ function record(over: Partial<ThreadMessageRow> = {}): ThreadMessageRow {
     body: 'hello', links_json: null, system_json: null, delivery_json: null, moved_json: null, imported_from: null,
     quota_fallback: 0, at: NOW, expires_at: null, post_state: 'posted', post_attempts: 1, next_attempt_at: null,
     last_error: null, attempted_epoch: 1, not_in_account: 0, legacy_direction: null, legacy_author: null,
-    legacy_kind: null, legacy_connection_id: null, legacy_send_state: null, legacy_remote_event_id: null, is_probe: 0,
+    legacy_kind: null, legacy_connection_id: null, legacy_send_state: null, legacy_remote_event_id: null,
+    legacy_sent_at: null, legacy_picked_up_at: null, legacy_remote_ack: null, legacy_remote_ack_at: null, is_probe: 0,
     read_at: null, created_at: NOW, updated_at: NOW,
     ...over,
   };
@@ -101,6 +102,20 @@ const legacyBase: MessageRow = {
   sent_at: null, picked_up_at: null, remote_ack: null, remote_ack_at: null, read_at: null,
   client_correlation_id: null, intent_id: null, assignment_generation: null, created_at: NOW, updated_at: NOW,
 };
+
+/** The band-0 row a pre-thread message becomes once copied into the thread table (column for column). */
+function band0Copy(m: MessageRow): ThreadMessageRow {
+  return record({
+    id: m.id, thread_id: m.agent_id, band: 0, order_key: m._rowid, record_id: null, client_op_id: null, epoch: null,
+    seq: null, record_kind: m.kind === 'text' || m.kind === 'brief' ? 'message' : m.kind,
+    sender_kind: m.author === 'user' ? 'user' : m.author === 'agent' ? 'agent' : 'system', body: m.body,
+    at: m.remote_created_at, post_state: null, post_attempts: m.send_attempts, next_attempt_at: m.next_attempt_at,
+    last_error: m.last_error, attempted_epoch: null, legacy_direction: m.direction, legacy_author: m.author,
+    legacy_kind: m.kind, legacy_connection_id: m.connection_id, legacy_send_state: m.send_state,
+    legacy_remote_event_id: m.remote_event_id, legacy_sent_at: m.sent_at, legacy_picked_up_at: m.picked_up_at,
+    legacy_remote_ack: m.remote_ack, legacy_remote_ack_at: m.remote_ack_at, read_at: m.read_at,
+  });
+}
 
 describe('legacySendFields: post state × deliveries onto the pre-thread send fields', () => {
   const expected = (postState: ThreadPostState, state: ThreadDeliveryState): SendState => {
@@ -150,10 +165,16 @@ describe('deriveSendLabel is unchanged for an equivalent pre-thread row', () => 
     { legacy: { send_state: 'queued' }, post: 'pending', deliveries: [] },
     { legacy: { send_state: 'ambiguous' }, post: 'outcome_unknown', deliveries: [] },
     { legacy: { send_state: 'failed' }, post: 'failed', deliveries: [] },
-    { legacy: { send_state: 'on_bridge' }, post: 'posted', deliveries: ['on_bridge'] },
-    { legacy: { send_state: 'on_bridge', picked_up_at: LATER }, post: 'posted', deliveries: ['picked_up'] },
-    { legacy: { send_state: 'on_bridge', picked_up_at: LATER, remote_ack: 'acked' }, post: 'posted', deliveries: ['accepted'] },
-    { legacy: { send_state: 'on_bridge', picked_up_at: LATER, remote_ack: 'declined' }, post: 'posted', deliveries: ['declined'] },
+    { legacy: { send_state: 'on_bridge', sent_at: NOW }, post: 'posted', deliveries: ['on_bridge'] },
+    { legacy: { send_state: 'on_bridge', sent_at: NOW, picked_up_at: LATER }, post: 'posted', deliveries: ['picked_up'] },
+    {
+      legacy: { send_state: 'on_bridge', sent_at: NOW, picked_up_at: LATER, remote_ack: 'acked', remote_ack_at: LATER },
+      post: 'posted', deliveries: ['accepted'],
+    },
+    {
+      legacy: { send_state: 'on_bridge', sent_at: NOW, picked_up_at: LATER, remote_ack: 'declined', remote_ack_at: LATER },
+      post: 'posted', deliveries: ['declined'],
+    },
   ];
   const states: Array<ConnectionState | null> = ['verified', 'revoked', 'auth_failed', null];
   for (const c of cases) {
@@ -165,7 +186,27 @@ describe('deriveSendLabel is unchanged for an equivalent pre-thread row', () => 
       );
       for (const s of states) expect(deriveSendLabel(recordView, s, NOW_DATE)).toEqual(deriveSendLabel(legacyView, s, NOW_DATE));
     });
+
+    it(`${c.post} [${c.deliveries.join(',')}]: a band-0 copy of the old row reads the same`, () => {
+      const old = { ...legacyBase, ...c.legacy };
+      const legacyView = buildThreadMessageView(old);
+      const band0View = buildThreadMessageViewFromRecord(band0Copy(old), { deliveries: [], agents });
+      for (const s of states) expect(deriveSendLabel(band0View, s, NOW_DATE)).toEqual(deriveSendLabel(legacyView, s, NOW_DATE));
+      expect({ sendState: band0View.sendState, sentAt: band0View.sentAt, pickedUpAt: band0View.pickedUpAt, remoteAck: band0View.remoteAck })
+        .toEqual({ sendState: legacyView.sendState, sentAt: legacyView.sentAt, pickedUpAt: legacyView.pickedUpAt, remoteAck: legacyView.remoteAck });
+    });
   }
+
+  it('a band-0 inbound row carries no send marks; an unknown ack value is dropped', () => {
+    const inbound = buildThreadMessageViewFromRecord(
+      band0Copy({ ...legacyBase, direction: 'in', author: 'agent', send_state: null, sent_at: NOW, picked_up_at: LATER, remote_ack: 'acked' }),
+      { deliveries: [], agents },
+    );
+    expect({ sendState: inbound.sendState, sentAt: inbound.sentAt, pickedUpAt: inbound.pickedUpAt, remoteAck: inbound.remoteAck })
+      .toEqual({ sendState: null, sentAt: null, pickedUpAt: null, remoteAck: null });
+    const odd = buildThreadMessageViewFromRecord(band0Copy({ ...legacyBase, send_state: 'on_bridge', remote_ack: 'maybe' }), { deliveries: [], agents });
+    expect(odd.remoteAck).toBeNull();
+  });
 
   it('a pending post being retried reads "Retrying…" like a queued legacy row', () => {
     const next = '2026-12-02T12:01:00.000Z';

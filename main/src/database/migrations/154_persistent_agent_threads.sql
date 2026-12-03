@@ -126,6 +126,10 @@ CREATE TABLE IF NOT EXISTS persistent_agent_thread_messages (
   legacy_connection_id   TEXT,
   legacy_send_state      TEXT,
   legacy_remote_event_id TEXT,                    -- band 0 only: the v1 envelope id (matches imported_from)
+  legacy_sent_at         TEXT,                    -- band 0 only: the old row's send marks, kept so a copied
+  legacy_picked_up_at    TEXT,                    --   message still reads "Picked up" / "Accepted" / "Declined"
+  legacy_remote_ack      TEXT,                    --   acked | declined
+  legacy_remote_ack_at   TEXT,
   is_probe               INTEGER NOT NULL DEFAULT 0,
   read_at                TEXT,                    -- band 0 only: local read mark
   created_at             TEXT NOT NULL,
