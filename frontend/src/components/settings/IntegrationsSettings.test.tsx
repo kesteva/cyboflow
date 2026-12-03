@@ -443,3 +443,42 @@ describe('IntegrationsSettings: cloud and credentials placement', () => {
     usePersistentAgentsStore.setState({ featureStatus: null });
   });
 });
+
+describe('IntegrationsSettings: history section placement', () => {
+  it('sits directly after the cloud card, before the agent API keys, when running and signed in', async () => {
+    vi.mocked(trpc.cyboflow.cloud.status.query).mockResolvedValue(makeCloudStatus('signed_in'));
+    vi.mocked(trpc.cyboflow.persistentAgents.listCredentials.query).mockResolvedValue([]);
+    useCloudAccountStore.setState({ status: null });
+    usePersistentAgentsStore.setState({ featureStatus: makeStatus() });
+
+    render(<IntegrationsSettings />);
+
+    const cloud = await screen.findByTestId('cloud-account-section');
+    const history = await screen.findByTestId('history-sync-section');
+    const credentials = await screen.findByTestId('vendor-credentials-section');
+    expect(cloud.compareDocumentPosition(history) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(history.compareDocumentPosition(credentials) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    vi.mocked(trpc.cyboflow.cloud.status.query).mockResolvedValue({ available: false });
+    usePersistentAgentsStore.setState({ featureStatus: null });
+  });
+
+  it('is absent when signed out or when the feature is not running', async () => {
+    vi.mocked(trpc.cyboflow.cloud.status.query).mockResolvedValue(makeCloudStatus('signed_out'));
+    useCloudAccountStore.setState({ status: null });
+    usePersistentAgentsStore.setState({ featureStatus: makeStatus() });
+    const { unmount } = render(<IntegrationsSettings />);
+    await screen.findByTestId('cloud-account-section');
+    expect(screen.queryByTestId('history-sync-section')).not.toBeInTheDocument();
+    unmount();
+
+    vi.mocked(trpc.cyboflow.cloud.status.query).mockResolvedValue(makeCloudStatus('signed_in'));
+    useCloudAccountStore.setState({ status: null });
+    usePersistentAgentsStore.setState({ featureStatus: null });
+    render(<IntegrationsSettings />);
+    await screen.findByText('claude@example.com');
+    expect(screen.queryByTestId('history-sync-section')).not.toBeInTheDocument();
+
+    vi.mocked(trpc.cyboflow.cloud.status.query).mockResolvedValue({ available: false });
+  });
+});

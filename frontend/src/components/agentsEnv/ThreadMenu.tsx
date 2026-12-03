@@ -8,6 +8,14 @@ import { ConfirmDialog } from '../ConfirmDialog';
 import { MAX_AUTO_TURN_LIMIT } from '../../../../shared/types/persistentAgents';
 import { THREAD_TITLE_MAX_CHARS } from '../../../../shared/types/relayProtocol';
 import { usePersistentAgentsStore } from '../../stores/persistentAgentsStore';
+import {
+  THREAD_CLEAR_CONFIRM_BUTTON,
+  THREAD_CLEAR_CONFIRM_MESSAGE,
+  THREAD_CLEAR_CONFIRM_TITLE,
+  THREAD_DELETE_CONFIRM_BUTTON,
+  THREAD_DELETE_CONFIRM_MESSAGE,
+  THREAD_DELETE_CONFIRM_TITLE,
+} from '../settings/cloud/historyCopy';
 import { failureCopyAndUnlock } from './agentsVocabulary';
 import type { ThreadSummaryT } from './types';
 
@@ -197,13 +205,9 @@ export function ThreadMenu({
         isOpen={dialog === 'delete'}
         onClose={() => setDialog(null)}
         onConfirm={() => void doDelete()}
-        title={isHome ? 'Clear this thread everywhere?' : 'Delete this thread everywhere?'}
-        message={
-          isHome
-            ? 'This clears the conversation on every computer signed in to your account. What the agent has already read cannot be taken back.'
-            : 'This deletes the thread and its messages from every computer signed in to your account. What the agents have already read cannot be taken back.'
-        }
-        confirmText={isHome ? 'Clear everywhere' : 'Delete everywhere'}
+        title={isHome ? THREAD_CLEAR_CONFIRM_TITLE : THREAD_DELETE_CONFIRM_TITLE}
+        message={isHome ? THREAD_CLEAR_CONFIRM_MESSAGE : THREAD_DELETE_CONFIRM_MESSAGE}
+        confirmText={isHome ? THREAD_CLEAR_CONFIRM_BUTTON : THREAD_DELETE_CONFIRM_BUTTON}
       />
     </>
   );
