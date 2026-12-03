@@ -572,7 +572,11 @@ its own post-commit block.
 Every write to the six persistent-agents tables (migration 151 — `vendor_credentials`,
 `persistent_agents`, `persistent_agent_connections`, `persistent_agent_messages`,
 `persistent_agent_events`, `persistent_agent_usage`) goes through `PersistentAgentStore`
-(`main/src/orchestrator/persistentAgents/persistentAgentStore.ts`): a per-agent
+(`main/src/orchestrator/persistentAgents/persistentAgentStore.ts`). The class is a facade with no SQL:
+it delegates to the store's module directory, `orchestrator/persistentAgents/store/`
+(`storeCore.ts` holds the write discipline; `agentWrites`, `connectionWrites`, `swapWrites`,
+`legacyMessageWrites`, `credentialWrites`, `eventWrites` and `reads` hold the SQL), and that
+directory is the only production code allowed to write the tables. The discipline: a per-agent
 `PQueue({concurrency: 1})` (credential writes on `'__credentials__'`, boot/retention sweeps on
 `'__global__'`), ONE synchronous transaction per operation, and events on `persistentAgentEvents`
 (`orchestrator/persistentAgentsBridge.ts`) only after the transaction returned — they are
@@ -586,8 +590,11 @@ enters only via `insertCredential` / `rotateCredential` and leaves only via `get
 classes live beside it in `orchestrator/persistentAgents/errors.ts` (re-exported from
 `services/persistentAgents/errors.ts`) so the orchestrator layer never imports services at runtime.
 
-- **Canonical example:** `main/src/orchestrator/persistentAgents/persistentAgentStore.ts`.
-- **Enforced by:** `main/src/__tests__/persistentAgentsSoleWriter.test.ts` (production files only).
+- **Canonical example:** `main/src/orchestrator/persistentAgents/store/storeCore.ts` (the facade is
+  `persistentAgentStore.ts`).
+- **Enforced by:** `main/src/__tests__/persistentAgentsSoleWriter.test.ts` (production files only):
+  its allow-list is the `store/` directory, it self-tests the pattern against every table in its
+  `TABLES` list, and it fails when a persistent-agents migration creates a table missing from that list.
 
 ### In-repo workflow prompt bodies (self-containment)
 
