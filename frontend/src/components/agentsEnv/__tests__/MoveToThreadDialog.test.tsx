@@ -46,8 +46,12 @@ beforeEach(() => {
 });
 
 describe('MoveToThreadDialog', () => {
-  it('is closed without a message', () => {
-    render(<MoveToThreadDialog message={null} onClose={vi.fn()} />);
+  it('is closed without a message, and opens once it is given one', () => {
+    const { rerender } = render(<MoveToThreadDialog message={null} onClose={vi.fn()} />);
+    expect(screen.queryByTestId('move-to-thread-dialog')).toBeNull();
+    rerender(<MoveToThreadDialog message={msg()} onClose={vi.fn()} />);
+    expect(screen.getByTestId('move-to-thread-dialog')).toBeInTheDocument();
+    rerender(<MoveToThreadDialog message={null} onClose={vi.fn()} />);
     expect(screen.queryByTestId('move-to-thread-dialog')).toBeNull();
   });
 

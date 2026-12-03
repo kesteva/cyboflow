@@ -1,11 +1,14 @@
 import React from 'react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { act, render, screen, fireEvent, waitFor } from '@testing-library/react';
-import { makeAgent, makeStatus, makeHostsStatus, makeLocalHost, makeThread } from './fixtures';
+import { makeAgent, makeMessage, makeStatus, makeHostsStatus, makeLocalHost, makeThread } from './fixtures';
+import { THREAD_BAND_SEQUENCED, threadOrderKey } from '../../../../../shared/types/persistentAgents';
 
 let unlockMutate: ReturnType<typeof vi.fn>;
 let listAgentsQuery: ReturnType<typeof vi.fn>;
 let listThreadsQuery: ReturnType<typeof vi.fn>;
+let getThreadQuery: ReturnType<typeof vi.fn>;
+let sendMutate: ReturnType<typeof vi.fn>;
 
 vi.mock('../../../trpc/client', () => ({
   trpc: {
@@ -27,7 +30,8 @@ vi.mock('../../../trpc/client', () => ({
         listAgents: { get query() { return listAgentsQuery; } },
         listThreads: { get query() { return listThreadsQuery; } },
         noteThreadOpen: { mutate: vi.fn().mockResolvedValue({ ok: true }) },
-        getThread: { query: vi.fn().mockResolvedValue({ agentId: 'a1', messages: [], hasMore: false }) },
+        getThread: { get query() { return getThreadQuery; } },
+        send: { get mutate() { return sendMutate; } },
         markRead: { mutate: vi.fn().mockResolvedValue({ unread: 0 }) },
         onThreadEvent: { subscribe: vi.fn().mockReturnValue({ unsubscribe: vi.fn() }) },
         onAgentsChanged: { subscribe: vi.fn().mockReturnValue({ unsubscribe: vi.fn() }) },
@@ -67,6 +71,8 @@ afterEach(() => {
 beforeEach(() => {
   listAgentsQuery = vi.fn().mockResolvedValue([]);
   listThreadsQuery = vi.fn().mockResolvedValue([]);
+  getThreadQuery = vi.fn().mockResolvedValue({ agentId: 'a1', threadId: 'a1', messages: [], hasMore: false, earlierNotKept: false });
+  sendMutate = vi.fn().mockResolvedValue({ ok: true, messageId: 'm' });
   unlockMutate = vi.fn().mockResolvedValue({ available: false });
   localStorage.clear();
   useNavigationStore.setState({ agentsEnvOpen: true, agentsEnvTab: 'agents', agentsEnvThreadId: null });
@@ -188,6 +194,50 @@ describe('AgentsEnvironmentsView', () => {
     });
     await waitFor(() => expect(screen.getByTestId('persistent-agent-thread')).not.toBe(first));
     expect(screen.getByTestId('thread-composer-input')).toHaveValue('');
+  });
+
+  it('switching threads resets the composer draft, its error and the reading position', async () => {
+    const home = makeThread();
+    const group = makeThread({ id: 'th_g', kind: 'group', title: 'Launch plan', homeAgentId: null });
+    const run = (threadId: string, n: number) =>
+      Array.from({ length: n }, (_, k) =>
+        makeMessage({
+          id: `${threadId}-m${k + 1}`, threadId, body: `${threadId} body ${k + 1}`, band: THREAD_BAND_SEQUENCED, seq: k + 1, epoch: 1,
+          orderKey: threadOrderKey(THREAD_BAND_SEQUENCED, k + 1, 1),
+        }),
+      );
+    getThreadQuery.mockImplementation(async ({ threadId }: { threadId: string }) => ({
+      agentId: threadId, threadId, messages: run(threadId, threadId === 'a1' ? 450 : 3), hasMore: false, earlierNotKept: false,
+    }));
+    sendMutate.mockResolvedValue({ ok: false, error: 'service_unavailable', message: '' });
+    listAgentsQuery.mockResolvedValue([makeAgent()]);
+    listThreadsQuery.mockResolvedValue([home, group]);
+    seed([makeAgent()], 'ready', [home, group]);
+    useNavigationStore.setState({ agentsEnvThreadId: 'a1' });
+    teardown = usePersistentAgentsStore.getState().init();
+    render(<AgentsEnvironmentsView />);
+    await screen.findByText('a1 body 450');
+
+    // The reader scrolled back: the window moved up and Jump to latest counts the newer messages.
+    fireEvent.click(screen.getByTestId('thread-load-earlier'));
+    expect(await screen.findByTestId('thread-jump-latest')).toHaveTextContent('newer');
+    // A send that failed leaves its draft and its error in the composer.
+    fireEvent.change(screen.getByTestId('thread-composer-input'), { target: { value: 'not sent' } });
+    fireEvent.click(screen.getByTestId('thread-send'));
+    const sendError = (await screen.findByRole('alert')).textContent ?? '';
+    expect(sendError).not.toBe('');
+    expect(screen.getByTestId('thread-composer-input')).toHaveValue('not sent');
+
+    act(() => {
+      useNavigationStore.setState({ agentsEnvThreadId: 'th_g' });
+    });
+    expect(await screen.findByText('th_g body 3')).toBeInTheDocument();
+    expect(screen.getByTestId('thread-composer-input')).toHaveValue('');
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.queryByText(sendError)).toBeNull();
+    // The other thread opens at its newest messages, not in the first thread's reading position.
+    expect(screen.queryByTestId('thread-jump-latest')).toBeNull();
+    expect(screen.queryByText('a1 body 450')).toBeNull();
   });
 
   it('another account\'s agent still opens its home thread, read-only, saying it belongs to another account', async () => {

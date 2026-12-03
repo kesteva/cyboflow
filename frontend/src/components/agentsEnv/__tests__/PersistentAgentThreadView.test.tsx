@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
 import {
+  THREAD_BAND_LEGACY,
   THREAD_BAND_PENDING,
   THREAD_BAND_SEQUENCED,
   threadOrderKey,
@@ -510,6 +511,37 @@ describe('PersistentAgentThreadView', () => {
       fireEvent.click(btn);
       await screen.findByText('body 3');
       expect(loadOlderMutate).toHaveBeenCalledWith({ threadId: 'a1' });
+    });
+
+    it('paging back over pre-cut-over rows loads the records not fetched yet first, never stepping over them', async () => {
+      const legacy = (i: number) =>
+        makeMessage({
+          id: `old${i}`, body: `old ${i}`, band: THREAD_BAND_LEGACY, seq: null, epoch: null, recordId: null,
+          orderKey: threadOrderKey(THREAD_BAND_LEGACY, i),
+        });
+      // This computer holds records 71 and 72 and two pre-cut-over rows; records 1 to 70 are still on cyboflow cloud.
+      getThreadQuery.mockResolvedValue(page([mk(71), mk(72)], { hasMore: true }));
+      await mount();
+      await screen.findByText('body 72');
+      // Main stops the page before the pre-cut-over rows (an empty page) while older records remain to fetch; the
+      // view then asks for them, and reads back the records, not the rows below them.
+      getThreadQuery.mockReset();
+      getThreadQuery
+        .mockResolvedValueOnce(page([], { hasMore: true }))
+        .mockResolvedValueOnce(page(run(21, 70), { hasMore: true }));
+      fireEvent.click(screen.getByTestId('thread-load-earlier'));
+      await screen.findByText('body 21');
+      expect(loadOlderMutate).toHaveBeenCalledWith({ threadId: 'a1' });
+      expect(getThreadQuery.mock.calls.map((c) => (c[0] as { before?: string }).before)).toEqual(['m71', 'm71']);
+      const ids = (): Array<string | undefined> =>
+        [...screen.getByRole('log').querySelectorAll<HTMLElement>('[data-message-id]')].map((el) => el.dataset.messageId);
+      expect(ids()).toEqual(run(21, 72).map((m) => m.id));
+
+      // Nothing older is left on cyboflow cloud: the next page reaches the pre-cut-over rows, below every record.
+      getThreadQuery.mockResolvedValueOnce(page([legacy(1), legacy(2), ...run(1, 20)], { hasMore: false }));
+      fireEvent.click(screen.getByTestId('thread-load-earlier'));
+      await screen.findByText('old 1');
+      expect(ids()).toEqual(['old1', 'old2', ...run(1, 72).map((m) => m.id)]);
     });
 
     it('threads paused: says older messages load when threads resume; scrolling up stops asking until the button', async () => {

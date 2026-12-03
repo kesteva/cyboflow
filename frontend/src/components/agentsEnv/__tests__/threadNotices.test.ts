@@ -6,9 +6,10 @@ const ids = (t: Partial<ReturnType<typeof makeThread>>, status: Parameters<typeo
   deriveThreadNotices(makeThread(t), status).map((n) => n.id);
 
 describe('deriveThreadNotices', () => {
-  it('says nothing about a thread that is ready', () => {
+  it('says nothing about a thread that is ready, and something once it is not', () => {
     expect(ids({}, 'ready')).toEqual([]);
     expect(ids({}, null)).toEqual([]);
+    expect(ids({}, 'paused')).toEqual(['paused']);
   });
 
   it('names each state: paused, signed out, another account (summary or page), deleted, deleting, archived, not in account', () => {
@@ -74,7 +75,19 @@ describe('deriveThreadNotices', () => {
   });
 
   it('uses plain wording with no implementation terms', () => {
-    const all = deriveThreadNotices(makeThread({ archived: true, notInAccount: true, deleting: true }), 'paused');
+    const all = [
+      ...deriveThreadNotices(makeThread({ archived: true, notInAccount: true, deleting: true }), 'paused'),
+      ...deriveThreadNotices(makeThread({ deletedAt: '2026-12-01T10:00:00.000Z', otherAccount: true }), 'ready'),
+      ...deriveThreadNotices(makeThread(), 'not_signed_in'),
+      ...deriveThreadNotices(makeThread(), 'awaiting_cutover'),
+      ...deriveThreadNotices(makeThread({ deleteStatus: { action: 'clear', state: 'pending', reason: null } }), 'ready'),
+      ...deriveThreadNotices(makeThread({ deleteStatus: { action: 'delete', state: 'refused', reason: null } }), 'ready'),
+    ];
+    // Every kind of notice is checked, so the loop below cannot pass on an empty list.
+    expect(new Set(all.map((n) => n.id))).toEqual(new Set([
+      'deleting', 'paused', 'archived', 'not_in_account', 'deleted', 'other_account', 'not_signed_in', 'awaiting_cutover',
+      'delete_pending', 'delete_refused',
+    ]));
     for (const n of all) expect(n.text).not.toMatch(/relay|durable|epoch|seq|outbox/i);
   });
 });
