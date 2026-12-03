@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import type { ConnectorAvailability } from '../../../../../shared/types/persistentAgents';
-import { selectThreadBanner } from '../ThreadBanner';
+import { selectMemberBanners, selectThreadBanner, worstTone } from '../ThreadBanner';
 import { makeAgent, makeConnection } from './fixtures';
 
 const NOW = Date.parse('2026-10-07T12:00:00Z');
@@ -136,5 +136,43 @@ describe('selectThreadBanner', () => {
 
   it('is null for a verified, recently seen agent', () => {
     expect(pick({})).toBeNull();
+  });
+});
+
+describe('selectMemberBanners / worstTone', () => {
+  const healthy = makeAgent({ id: 'ok', displayName: 'Healthy' });
+  const revoked = makeAgent({ id: 'rv', displayName: 'Revoked', connection: makeConnection({ state: 'revoked' }) });
+  const quiet = makeAgent({ id: 'st', displayName: 'Quiet', connection: makeConnection({ state: 'stale', lastSeenAt: null }) });
+  const pending = makeAgent({ id: 'pd', displayName: 'Pending', connection: makeConnection({ state: 'pending' }) });
+
+  it('lists only the members that show a banner, each with its own, in order', () => {
+    const out = selectMemberBanners({ members: [healthy, quiet, revoked], bridgeDisabled: false, now: NOW });
+    expect(out.map((e) => [e.agent.id, e.banner.kind])).toEqual([['st', 'stale'], ['rv', 'revoked']]);
+  });
+
+  it('is empty when every member is healthy', () => {
+    expect(selectMemberBanners({ members: [healthy, makeAgent({ id: 'b' })], bridgeDisabled: false, now: NOW })).toEqual([]);
+  });
+
+  it('a Bridge turned off applies to every Bridge member', () => {
+    const out = selectMemberBanners({ members: [healthy, makeAgent({ id: 'b' })], bridgeDisabled: true, now: NOW });
+    expect(out.map((e) => e.banner.kind)).toEqual(['bridge_disabled', 'bridge_disabled']);
+  });
+
+  it('the tone is error if any banner is error, else warning, else neutral', () => {
+    const tone = (...agents: ReturnType<typeof makeAgent>[]) =>
+      worstTone(agents.map((agent) => ({ agent, banner: selectThreadBanner({ agent, bridgeDisabled: false, now: NOW }) })));
+    expect(tone(pending)).toBe('neutral');
+    expect(tone(pending, quiet)).toBe('warning');
+    expect(tone(pending, quiet, revoked)).toBe('error');
+    expect(tone(healthy)).toBe('neutral');
+  });
+
+  it('a revoke that keeps failing makes a quiet thread a warning', () => {
+    const retired = makeAgent({
+      id: 'rt',
+      retiredConnections: [{ connectionId: 'old', connectorDisplayName: 'cyboflow Bridge', remoteRevoke: { state: 'gave_up', attempts: 9, lastError: null } }],
+    });
+    expect(worstTone([{ agent: retired, banner: null }])).toBe('warning');
   });
 });

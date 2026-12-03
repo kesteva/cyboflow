@@ -50,7 +50,7 @@ describe('ThreadBanner with the inline cloud prompt', () => {
     const agent = makeAgent({
       connection: makeConnection({ availability: { state: 'signed_out', message: null, retryAt: null } }),
     });
-    render(<ThreadBanner agent={agent} onOpenPairing={vi.fn()} onReconnect={vi.fn()} />);
+    render(<ThreadBanner members={[agent]} onOpenPairing={vi.fn()} onReconnect={vi.fn()} />);
     expect(await screen.findByRole('button', { name: 'Sign in with GitHub' })).toBeInTheDocument();
   });
 
@@ -60,7 +60,7 @@ describe('ThreadBanner with the inline cloud prompt', () => {
     const agent = makeAgent({
       connection: makeConnection({ availability: { state: 'locked', message: 'Waiting for the sign-in.', retryAt: null } }),
     });
-    render(<ThreadBanner agent={agent} onOpenPairing={vi.fn()} onReconnect={vi.fn()} />);
+    render(<ThreadBanner members={[agent]} onOpenPairing={vi.fn()} onReconnect={vi.fn()} />);
     // The header's connection line already carries the reason: the banner shows only the remedy.
     expect(screen.queryByText('Waiting for the sign-in.')).toBeNull();
     fireEvent.click(await screen.findByRole('button', { name: 'Try again' }));
@@ -77,7 +77,7 @@ describe('ThreadBanner with the inline cloud prompt', () => {
     const agent = makeAgent({
       connection: makeConnection({ availability: { state: 'locked', message: null, retryAt: null } }),
     });
-    render(<ThreadBanner agent={agent} onOpenPairing={vi.fn()} onReconnect={vi.fn()} />);
+    render(<ThreadBanner members={[agent]} onOpenPairing={vi.fn()} onReconnect={vi.fn()} />);
     expect(
       await screen.findByText('macOS blocked access to the keychain. Restart cyboflow and choose Allow when macOS asks.'),
     ).toBeInTheDocument();
@@ -88,14 +88,14 @@ describe('ThreadBanner with the inline cloud prompt', () => {
   });
 
   it('renders nothing for a healthy agent', () => {
-    const { container } = render(<ThreadBanner agent={makeAgent()} onOpenPairing={vi.fn()} onReconnect={vi.fn()} />);
+    const { container } = render(<ThreadBanner members={[makeAgent()]} onOpenPairing={vi.fn()} onReconnect={vi.fn()} />);
     expect(container).toBeEmptyDOMElement();
   });
 
   it('a revoked Bridge connection offers Reconnect…', async () => {
     const onReconnect = vi.fn();
     const agent = makeAgent({ connection: makeConnection({ state: 'revoked' }) });
-    render(<ThreadBanner agent={agent} onOpenPairing={vi.fn()} onReconnect={onReconnect} />);
+    render(<ThreadBanner members={[agent]} onOpenPairing={vi.fn()} onReconnect={onReconnect} />);
     fireEvent.click(screen.getByRole('button', { name: 'Reconnect…' }));
     expect(onReconnect).toHaveBeenCalledWith('a1');
   });
@@ -108,8 +108,84 @@ describe('ThreadBanner with the inline cloud prompt', () => {
         { connectionId: 'old', connectorDisplayName: 'cyboflow Bridge', remoteRevoke: { state: 'pending', attempts: 3, lastError: null } },
       ],
     });
-    render(<ThreadBanner agent={agent} onOpenPairing={vi.fn()} onReconnect={vi.fn()} />);
+    render(<ThreadBanner members={[agent]} onOpenPairing={vi.fn()} onReconnect={vi.fn()} />);
     expect(screen.getByText('Reconnecting · waiting for the new connection to verify.')).toBeInTheDocument();
     expect(screen.getByTestId('agent-retired-revoke-warning')).toHaveTextContent('(3 tries) · retrying');
+  });
+
+  describe('a thread with several members', () => {
+    const ok = makeAgent({ id: 'ok', displayName: 'Healthy' });
+    const quiet = makeAgent({ id: 'st', displayName: 'Quiet one', connection: makeConnection({ state: 'stale', lastSeenAt: null }) });
+    const revoked = makeAgent({ id: 'rv', displayName: 'Revoked one', connection: makeConnection({ state: 'revoked' }) });
+    const pending = makeAgent({ id: 'pd', displayName: 'New one', connection: makeConnection({ state: 'pending' }) });
+    const handlers = () => ({ onOpenPairing: vi.fn(), onReconnect: vi.fn() });
+
+    it('three members with two banners show one summary line saying 2, expanding to two named banners', () => {
+      render(<ThreadBanner members={[ok, quiet, revoked]} {...handlers()} />);
+      const summary = screen.getByTestId('thread-banner-summary');
+      expect(summary).toHaveTextContent('2 members need attention');
+      expect(screen.queryByTestId('thread-banner')).toBeNull();
+      fireEvent.click(screen.getByTestId('thread-banner-toggle'));
+      expect(screen.getByTestId('thread-banner-toggle')).toHaveAttribute('aria-expanded', 'true');
+      const banners = screen.getAllByTestId('thread-banner');
+      expect(banners).toHaveLength(2);
+      expect(banners[0]).toHaveTextContent('Quiet one: Quiet');
+      expect(banners[1]).toHaveTextContent("Revoked one: Token revoked. This agent can't receive messages.");
+      expect(screen.queryByText(/Healthy/)).toBeNull();
+      fireEvent.click(screen.getByTestId('thread-banner-toggle'));
+      expect(screen.queryByTestId('thread-banner')).toBeNull();
+    });
+
+    it('says 1 member needs attention for one', () => {
+      render(<ThreadBanner members={[ok, quiet]} {...handlers()} />);
+      expect(screen.getByTestId('thread-banner-summary')).toHaveTextContent('1 member needs attention');
+    });
+
+    it('takes the worst tone: error with a revoked member, warning with a quiet one, neutral with a pending one', () => {
+      const { rerender } = render(<ThreadBanner members={[ok, quiet, revoked]} {...handlers()} />);
+      expect(screen.getByTestId('thread-banner-summary')).toHaveAttribute('data-tone', 'error');
+      rerender(<ThreadBanner members={[ok, quiet, pending]} {...handlers()} />);
+      expect(screen.getByTestId('thread-banner-summary')).toHaveAttribute('data-tone', 'warning');
+      rerender(<ThreadBanner members={[ok, pending]} {...handlers()} />);
+      expect(screen.getByTestId('thread-banner-summary')).toHaveAttribute('data-tone', 'neutral');
+    });
+
+    it('renders nothing when every member is healthy', () => {
+      const { container } = render(<ThreadBanner members={[ok, makeAgent({ id: 'b' })]} {...handlers()} />);
+      expect(container).toBeEmptyDOMElement();
+    });
+
+    it('renders nothing for members this computer has no rows for', () => {
+      const { container } = render(<ThreadBanner members={[]} {...handlers()} />);
+      expect(container).toBeEmptyDOMElement();
+    });
+
+    it('the actions of an expanded banner act on that member', () => {
+      const h = handlers();
+      render(<ThreadBanner members={[revoked, pending]} {...h} />);
+      fireEvent.click(screen.getByTestId('thread-banner-toggle'));
+      fireEvent.click(screen.getByRole('button', { name: 'Reconnect…' }));
+      expect(h.onReconnect).toHaveBeenCalledWith('rv');
+      fireEvent.click(screen.getByRole('button', { name: 'Pairing details' }));
+      expect(h.onOpenPairing).toHaveBeenCalledWith('pd');
+    });
+
+    it('a reconnect in flight and a failing revoke count, and show per member inside the expanded list', () => {
+      const switching = makeAgent({
+        id: 'sw',
+        displayName: 'Moving',
+        pendingSwitch: { connectionId: 'c2', swapState: 'awaiting_verify', startedAt: '2026-10-07T10:00:00.000Z', connection: makeConnection({ id: 'c2', state: 'pending' }) },
+        retiredConnections: [
+          { connectionId: 'old', connectorDisplayName: 'cyboflow Bridge', remoteRevoke: { state: 'pending', attempts: 3, lastError: null } },
+        ],
+      });
+      render(<ThreadBanner members={[ok, switching]} {...handlers()} />);
+      expect(screen.getByTestId('thread-banner-summary')).toHaveTextContent('1 member needs attention');
+      expect(screen.getByTestId('thread-banner-summary')).toHaveAttribute('data-tone', 'warning');
+      expect(screen.queryByTestId('thread-banner-switching')).toBeNull();
+      fireEvent.click(screen.getByTestId('thread-banner-toggle'));
+      expect(screen.getByTestId('thread-banner-switching')).toHaveTextContent('Moving: Reconnecting');
+      expect(screen.getByTestId('agent-retired-revoke-warning')).toBeInTheDocument();
+    });
   });
 });

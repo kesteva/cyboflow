@@ -5,7 +5,7 @@ import {
   THREAD_BAND_SEQUENCED,
   threadOrderKey,
 } from '../../../../../shared/types/persistentAgents';
-import { makeAgent, makeMember, makeMessage, makeThread } from './fixtures';
+import { makeAgent, makeConnection, makeMember, makeMessage, makeThread } from './fixtures';
 import type { ThreadEvent, ThreadSummaryT } from '../types';
 
 let getThreadQuery: ReturnType<typeof vi.fn>;
@@ -273,6 +273,25 @@ describe('PersistentAgentThreadView', () => {
     expect(screen.getByTestId('thread-group-readonly')).toBeInTheDocument();
     expect(screen.queryByTestId('thread-composer-input')).toBeNull();
     expect(threadSubscribe.mock.calls[0][0]).toEqual({ threadId: 'th_g' });
+  });
+
+  it('a thread with several agents shows one banner line for the members that need attention', async () => {
+    listThreads(
+      makeThread({
+        id: 'th_g',
+        kind: 'group',
+        title: 'Launch plan',
+        homeAgentId: null,
+        members: [makeMember(), makeMember({ agentId: 'a2', handle: 'muse', displayName: 'Muse', vendor: 'meta-muse' })],
+      }),
+    );
+    listAgentsQuery.mockResolvedValue([
+      makeAgent({ connection: makeConnection({ state: 'revoked' }) }),
+      makeAgent({ id: 'a2', handle: 'muse', displayName: 'Muse' }),
+    ]);
+    getThreadQuery.mockResolvedValue(page([mk(1, { threadId: 'th_g' })], { threadId: 'th_g', agentId: 'th_g' }));
+    await mount('th_g');
+    expect(await screen.findByTestId('thread-banner-summary')).toHaveTextContent('1 member needs attention');
   });
 
   describe('history', () => {

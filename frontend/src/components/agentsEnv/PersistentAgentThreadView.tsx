@@ -173,6 +173,7 @@ export function PersistentAgentThreadView({
     return m !== undefined ? (m.displayName ?? m.handle) : null;
   };
   const isBridge = agent?.connection?.kind === 'bridge';
+  const memberAgents = summary.members.flatMap((m) => agents.find((a) => a.id === m.agentId) ?? []);
 
   return (
     <div className="flex h-full flex-col">
@@ -183,7 +184,7 @@ export function PersistentAgentThreadView({
         onOpenPairing={onOpenPairing}
         onReconnect={onReconnect}
       />
-      {agent !== null && <ThreadBanner agent={agent} onOpenPairing={onOpenPairing} onReconnect={onReconnect} />}
+      <ThreadBanner members={memberAgents} onOpenPairing={onOpenPairing} onReconnect={onReconnect} />
       {notices.map((n) => (
         <div
           key={n.id}
