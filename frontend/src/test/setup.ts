@@ -170,8 +170,17 @@ vi.mock('../trpc/client', () => ({
         reopenSignInPage: { mutate: vi.fn().mockResolvedValue({ opened: false }) },
       },
       persistentAgents: {
-        status: { query: vi.fn().mockResolvedValue({ devBuild: false, configEnabled: false, enabled: false, killed: false, running: false, bridgeDisabled: false }) },
+        status: { query: vi.fn().mockResolvedValue({ devBuild: false, configEnabled: false, enabled: false, killed: false, running: false, bridgeDisabled: false, threadsDisabled: false }) },
         listAgents: { query: vi.fn().mockResolvedValue([]) },
+        // Inert thread surfaces: unrelated mounting tests stay network-free.
+        listThreads: { query: vi.fn().mockResolvedValue([]) },
+        threadsStatus: { query: vi.fn().mockResolvedValue({ state: 'off', account: null }) },
+        historyState: {
+          query: vi.fn().mockResolvedValue({
+            known: false, enabled: false, keptBytes: 0, quotaBytes: 0, historyFull: false, storeFull: false,
+            historyGeneration: null, deletePending: false, deleteRefused: false, disclosureVersion: 1,
+          }),
+        },
         listConnectors: { query: vi.fn().mockResolvedValue([]) },
         listCredentials: { query: vi.fn().mockResolvedValue([]) },
         onAgentsChanged: { subscribe: vi.fn().mockReturnValue({ unsubscribe: vi.fn() }) },

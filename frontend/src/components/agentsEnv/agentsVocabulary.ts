@@ -120,6 +120,8 @@ const FIXED_COPY: Partial<Record<PersistentAgentsErrorCode, string>> = {
   auth_rejected: 'The API key was rejected. Rotate it in Settings → Integrations.',
   secrets_unavailable: "This computer's keychain isn't available, so cyboflow can't store this safely.",
   credential_undecryptable: "The stored key can't be read on this computer. Re-enter it.",
+  thread_deleted: 'This thread was deleted.',
+  thread_not_writable: "This thread can't take messages now.",
 };
 
 /** Codes whose copy is the server/connector message verbatim. */

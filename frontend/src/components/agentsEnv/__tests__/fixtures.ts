@@ -11,12 +11,17 @@ import type {
   PreflightCheckResult,
   PreflightResult,
 } from '../../../../../shared/types/hosts';
+import { THREAD_BAND_SEQUENCED, threadOrderKey } from '../../../../../shared/types/persistentAgents';
 import type {
   AgentViewT,
   AgentsFeatureStatus,
   ConnectionViewT,
   ConnectorViewT,
+  DeliveryT,
+  HistoryStateT,
+  ThreadMemberT,
   ThreadMessage,
+  ThreadSummaryT,
 } from '../types';
 
 export const bridgeDescriptor: ConnectorCapabilities = {
@@ -141,6 +146,85 @@ export function makeMessage(over: Partial<ThreadMessage> = {}): ThreadMessage {
     movedByUser: false,
     expiresAt: null,
     notInAccount: false,
+    ...over,
+  };
+}
+
+/** A member of the home thread of {@link makeAgent}. */
+export function makeMember(over: Partial<ThreadMemberT> = {}): ThreadMemberT {
+  return {
+    agentId: 'a1',
+    handle: 'my-dot',
+    displayName: 'My dot',
+    vendor: 'openai-dots',
+    joinedSeq: 0,
+    ...over,
+  };
+}
+
+/** The home thread of {@link makeAgent}: id 'a1' (a home thread's id is its agent's id), one member, nothing unread. */
+export function makeThread(over: Partial<ThreadSummaryT> = {}): ThreadSummaryT {
+  return {
+    id: 'a1',
+    kind: 'home',
+    title: null,
+    homeAgentId: 'a1',
+    members: [makeMember()],
+    unreadCount: 0,
+    lastRecordAt: null,
+    round: { round: 0, autoUsed: 0, limit: 6, paused: false, heldCount: 0 },
+    archived: false,
+    deleting: false,
+    deletedAt: null,
+    earlierNotKept: false,
+    notInAccount: false,
+    otherAccount: false,
+    ...over,
+  };
+}
+
+/** One delivery of a record to the agent of {@link makeAgent}. */
+export function makeDelivery(over: Partial<DeliveryT> = {}): DeliveryT {
+  return { agentId: 'a1', state: 'queued', reason: null, addressed: true, at: null, ...over };
+}
+
+/**
+ * A record the user posted that the relay sequenced (band 1, order key from `seq`), with one delivery to the agent
+ * unless `deliveries` says otherwise. Override `postState` / `deliveries` for the other states.
+ */
+export function makeUserPost(over: Partial<ThreadMessage> = {}): ThreadMessage {
+  const seq = over.seq ?? 1;
+  return makeMessage({
+    id: `u${seq}`,
+    direction: 'out',
+    author: 'user',
+    sendState: 'on_bridge',
+    sender: { kind: 'user', agentId: null, handle: null, displayName: null },
+    addressed: { all: true, agentIds: [] },
+    band: THREAD_BAND_SEQUENCED,
+    epoch: 1,
+    seq,
+    recordId: `rec_${seq}`,
+    orderKey: threadOrderKey(THREAD_BAND_SEQUENCED, seq, 1),
+    postState: 'posted',
+    deliveries: [makeDelivery()],
+    ...over,
+  });
+}
+
+/** Account history state: known, off, nothing kept. */
+export function makeHistoryState(over: Partial<HistoryStateT> = {}): HistoryStateT {
+  return {
+    known: true,
+    enabled: false,
+    keptBytes: 0,
+    quotaBytes: 1_000_000_000,
+    historyFull: false,
+    storeFull: false,
+    historyGeneration: 0,
+    deletePending: false,
+    deleteRefused: false,
+    disclosureVersion: 1,
     ...over,
   };
 }
