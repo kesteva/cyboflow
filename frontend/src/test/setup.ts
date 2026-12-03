@@ -179,7 +179,7 @@ vi.mock('../trpc/client', () => ({
         historyState: {
           query: vi.fn().mockResolvedValue({
             known: false, enabled: false, keptBytes: 0, quotaBytes: 0, historyFull: false, storeFull: false,
-            historyGeneration: null, deletePending: false, deleteRefused: false, disclosureVersion: HISTORY_DISCLOSURE_VERSION,
+            historyGeneration: null, deletePending: false, deleteReason: null, deleteRefused: false, disclosureVersion: HISTORY_DISCLOSURE_VERSION,
           }),
         },
         refreshHistoryState: { mutate: vi.fn().mockResolvedValue({ ok: false, error: 'not_signed_in', message: '' }) },
