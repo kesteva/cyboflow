@@ -147,7 +147,8 @@ describe('Delete thread everywhere', () => {
 
     const out = await a.management.remove({ threadId });
     expect(out).toMatchObject({ kind: 'delete_thread', state: 'pending' });
-    expect(ledger(a)).toEqual([expect.objectContaining({ op_id: out.opId, kind: 'delete_thread', thread_id: threadId, through_epoch: 1, through_seq: 0 })]);
+    // The bound is the head: the create's join record for its one member (seq 1).
+    expect(ledger(a)).toEqual([expect.objectContaining({ op_id: out.opId, kind: 'delete_thread', thread_id: threadId, through_epoch: 1, through_seq: 1 })]);
     // Posts are refused here while it is being deleted.
     expect(a.store.getThreadRow(threadId)?.deleting).toBe(1);
     await expect(a.store.enqueueThreadPost(a.identity, threadId, { body: 'x' })).rejects.toBeInstanceOf(ThreadNotWritableError);

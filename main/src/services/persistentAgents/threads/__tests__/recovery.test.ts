@@ -53,6 +53,8 @@ afterEach(() => {
 const shown = (threadId: string): Array<[string, number | null, number | null, number]> =>
   localRows(m, threadId).filter((r) => r.band === 1).map((r) => [r.body, r.epoch, r.seq, r.not_in_account]);
 const byBody = <T extends [string, ...unknown[]]>(rows: T[]): T[] => [...rows].sort((x, y) => x[0].localeCompare(y[0]));
+/** What the relay holds in the group thread: a system record by its code, any other by its body. */
+const groupContent = (): string[] => relay.records(GROUP).map((r) => r.system?.code ?? r.body);
 const ledgerRow = (opId: string) => m.store.listThreadDeleteLedgerRows(m.identity).find((r) => r.op_id === opId);
 
 /** Record the queries this machine's delete calls send (the bound a replay carries). */
@@ -110,7 +112,8 @@ describe('a server restore, on one machine', () => {
     // The attempted post: outcome unknown, kept with its text, never re-sent on its own.
     const p = localRows(m, GROUP).find((r) => r.id === post.messageId);
     expect(p).toMatchObject({ post_state: 'outcome_unknown', last_error: OUTCOME_UNKNOWN_POST_ERROR, body: 'did it land?' });
-    expect(relay.records(GROUP)).toEqual([]);
+    // The group keeps only its member's join record: the post was lost with the restore.
+    expect(groupContent()).toEqual(['member_joined']);
 
     // The ledger replay carries the original bound: it erases the restored m1, m2 (written before the clear)
     // and nothing written in the new epoch, although n1 and n2 reuse seqs 3 and 4.
@@ -129,12 +132,12 @@ describe('a server restore, on one machine', () => {
     // Nothing was re-uploaded: the relay holds only what was written after the restore.
     expect(relay.records(AGENT_A).map((r) => r.body)).toEqual(['n1', 'n2']);
     await m.outbox.runNow();
-    expect(relay.records(GROUP)).toEqual([]);
+    expect(groupContent()).toEqual(['member_joined']);
 
     // Resend is the explicit way back: the same clientOpId, posted under the new epoch.
     await m.outbox.resend(post.messageId);
     await m.outbox.runNow();
-    expect(relay.records(GROUP).map((r) => [r.body, r.epoch])).toEqual([['did it land?', 2]]);
+    expect(relay.records(GROUP).filter((r) => r.kind !== 'system').map((r) => [r.body, r.epoch])).toEqual([['did it land?', 2]]);
     expect(localRows(m, GROUP).find((r) => r.id === post.messageId)).toMatchObject({ post_state: 'posted', epoch: 2 });
   });
 
@@ -220,11 +223,12 @@ describe('a server restore, on one machine', () => {
     expect(relay.summary(GROUP)).toBeNull();
     expect(m.store.getThreadRow(GROUP)?.deleted_at).not.toBeNull();
     const bound = ledgerRow('del-1');
-    expect(bound).toMatchObject({ state: 'done', through_epoch: 1, through_seq: 1, sent_epoch: 1 });
+    // The head: the member's join record is seq 1, g1 seq 2.
+    expect(bound).toMatchObject({ state: 'done', through_epoch: 1, through_seq: 2, sent_epoch: 1 });
 
-    // The restore brings the thread back with its record, and no tombstone.
+    // The restore brings the thread back with its records, and no tombstone.
     relay.restore(cp, { fencesLost: true });
-    expect(relay.records(GROUP).map((r) => r.body)).toEqual(['g1']);
+    expect(groupContent()).toEqual(['member_joined', 'g1']);
     await m.feed.runNow();
     // Still deleted here: a thread this machine deleted is not brought back by the snapshot.
     expect(m.store.getThreadRow(GROUP)?.deleted_at).not.toBeNull();
@@ -232,7 +236,7 @@ describe('a server restore, on one machine', () => {
 
     const seen = spyDeletes();
     expect(await m.deletes.runNow()).toEqual({ outcome: 'done', sent: 0, replayed: 1, failed: 0 });
-    expect(seen).toEqual([{ opId: 'del-1', throughEpoch: 1, throughSeq: 1 }]);
+    expect(seen).toEqual([{ opId: 'del-1', throughEpoch: 1, throughSeq: 2 }]);
     relay.completeOperations();
     expect(relay.summary(GROUP)).toBeNull();
     expect(relay.records(GROUP)).toEqual([]);
@@ -260,7 +264,8 @@ describe('a server restore, on one machine', () => {
     await m.feed.runNow();
     const seen = spyDeletes();
     expect(await m.deletes.runNow()).toEqual({ outcome: 'done', sent: 0, replayed: 0, failed: 1 });
-    expect(seen).toEqual([{ opId: 'del-2', throughEpoch: 1, throughSeq: 1 }]);
+    // Bounded at the head the delete first got: the member's join record (seq 1) and late 1 (seq 2).
+    expect(seen).toEqual([{ opId: 'del-2', throughEpoch: 1, throughSeq: 2 }]);
     expect(relay.requests.filter((r) => r.route === ROUTE.deleteThread).map((r) => r.outcome).at(-1)).toBe('thread_not_found');
     expect(ledgerRow('del-2')).toMatchObject({ state: 'done', last_error: DELETE_LEDGER_COPY.alreadyGone, sent_epoch: 2 });
     // Not sent again, and still deleted here (not kept as "not in your account").

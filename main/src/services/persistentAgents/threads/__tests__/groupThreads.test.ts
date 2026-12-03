@@ -110,6 +110,28 @@ describe('creating a group thread', () => {
     expect(members(a, threadId)).toEqual([AGENT_A, AGENT_B].sort());
     expect(members(b, threadId)).toEqual([AGENT_A, AGENT_B].sort());
   });
+
+  it('a new group arrives with one join record per member before its first message; each member joined at its record', async () => {
+    const threadId = await openGroup([AGENT_A, AGENT_B, AGENT_C]);
+    await a.store.enqueueThreadPost(a.identity, threadId, { body: 'first' });
+    await sync(a, b);
+    for (const m of [a, b]) {
+      expect(localRows(m, threadId).map((r) => [r.seq, r.system_json === null ? r.body : JSON.parse(r.system_json).agentId])).toEqual([
+        [1, AGENT_A], [2, AGENT_B], [3, AGENT_C], [4, 'first'],
+      ]);
+      expect(m.store.listThreadMemberRows([threadId]).map((r) => [r.agent_id, r.joined_seq]))
+        .toEqual([[AGENT_A, 1], [AGENT_B, 2], [AGENT_C, 3]].sort());
+      expect(m.store.getThreadRow(threadId)).toMatchObject({ head_seq: 4 });
+      // The join records are no one's unread message: the post is this machine's own, so nothing is unread.
+      expect(m.store.getThreadRow(threadId)?.unread_count).toBe(relay.summary(threadId)?.unread);
+    }
+    // A delete of the group is bounded at its head, the post (seq 4), and erases the join records with it.
+    const out = await b.management.remove({ threadId });
+    expect(b.store.listThreadDeleteLedgerRows(b.identity).find((r) => r.op_id === out.opId)).toMatchObject({ through_seq: 4 });
+    relay.completeOperations();
+    await sync(a, b);
+    for (const m of [a, b]) expect(localRows(m, threadId)).toEqual([]);
+  });
 });
 
 describe('members', () => {
@@ -132,7 +154,12 @@ describe('members', () => {
     // Linked to the folded records this machine holds.
     expect(digest.digest?.messageIds.map((id) => views(b, threadId).find((v) => v.id === id)?.body)).toEqual(['kickoff', 'a reply']);
     expect(digest.deliveries.map((d) => d.agentId)).toEqual([AGENT_C]);
-    expect(views(b, threadId).find((v) => v.systemCode === 'member_joined')?.system).toEqual({ code: 'member_joined', agentId: AGENT_C, shareLast: 20 });
+    // The initial members' join records (sharing nothing) come first, then C's, which shared the last 20.
+    expect(views(b, threadId).filter((v) => v.systemCode === 'member_joined').map((v) => v.system)).toEqual([
+      { code: 'member_joined', agentId: AGENT_A, shareLast: 0 },
+      { code: 'member_joined', agentId: AGENT_B, shareLast: 0 },
+      { code: 'member_joined', agentId: AGENT_C, shareLast: 20 },
+    ]);
     // Adding again is refused here without a request, and so is a ninth member.
     await expect(a.management.addMember({ threadId, agentId: AGENT_C, share: 'none', acknowledgedGroupDisclosureVersion: ACK }))
       .rejects.toMatchObject({ message: THREADS_ACTION_COPY.alreadyMember });

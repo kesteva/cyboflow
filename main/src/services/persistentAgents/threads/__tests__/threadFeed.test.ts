@@ -147,7 +147,8 @@ describe('ThreadFeed: bootstrap and feed', () => {
     await m2.feed.runNow();
     await m2.feed.noteThreadOpen(GROUP);
     await m2.feed.runNow();
-    expect(bodies(m2, GROUP)).toEqual(['in the group']);
+    // The group arrives with one join record per member before its first message.
+    expect(localRows(m2, GROUP).map((r) => [r.seq, r.record_kind, r.body])).toEqual([[1, 'system', ''], [2, 'system', ''], [3, 'message', 'in the group']]);
 
     m2.feed.stop();
     await m1.device.deleteThread(AGENT_A, { opId: op('clear') });

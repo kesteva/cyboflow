@@ -71,7 +71,8 @@ async function sync(...ms: Machine[]): Promise<void> {
 
 const shown = (m: Machine, threadId: string): Array<[string, number]> =>
   localRows(m, threadId).filter((r) => r.band === 1).map((r) => [r.body, r.not_in_account]);
-const onRelay = (threadId: string): string[] => relay.records(threadId).map((r) => r.body);
+/** The messages the relay holds in a thread (system records, such as a group's join records, left out). */
+const onRelay = (threadId: string): string[] => relay.records(threadId).filter((r) => r.kind !== 'system').map((r) => r.body);
 
 describe('D2 acceptance, two machines', () => {
   it('a machine offline for 8 days comes back: its own copy is kept, what expired meanwhile is a closed gap, the rest syncs', async () => {
@@ -243,6 +244,8 @@ describe('D2 acceptance, two machines', () => {
     // The replay erased the restored m1 and m2 and nothing written after the clear, though n1 reuses seq 3.
     expect(relay.records(AGENT_A).map((r) => [r.body, r.epoch, r.seq])).toEqual([['n1 after the restore', 2, 3]]);
     expect(onRelay(threadId)).toEqual([]);
+    // The group's member join record (written at the create, before the checkpoint) survived the restore.
+    expect(relay.records(threadId).map((r) => r.system?.code)).toEqual(['member_joined']);
 
     await sync(b, a);
     expect(shown(a, AGENT_A)).toEqual([['n1 after the restore', 0], ['m5 after the clear', 1]]);
@@ -254,6 +257,6 @@ describe('D2 acceptance, two machines', () => {
     await a.outbox.resend(post.messageId);
     await sync(a, b);
     expect(onRelay(threadId)).toEqual(['did it land?']);
-    expect(bodies(b, threadId)).toEqual(['did it land?']);
+    expect(localRows(b, threadId).filter((r) => r.record_kind !== 'system').map((r) => r.body)).toEqual(['did it land?']);
   });
 });

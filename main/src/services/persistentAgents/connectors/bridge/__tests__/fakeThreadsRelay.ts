@@ -1057,10 +1057,12 @@ export class FakeThreadsRelay {
     if (this.s.threads.size >= THREADS_PER_ACCOUNT_MAX) fail(CODE.thread_limit, { max: THREADS_PER_ACCOUNT_MAX });
     const turnLimit = this.turnLimitOf(body.turnLimit) ?? TURN_LIMIT_DEFAULT;
     if (this.storeFull) fail(CODE.store_full);
-    // The service also writes a member_joined record per initial member; this double does not (its threads start
-    // empty, which the delete-bound tests rely on), and records only later joins and removals.
-    const t = this.newThread(body.threadId, false, body.title, members, turnLimit);
-    this.rememberOp(body.clientOpId, ROUTE.createThread, null, null);
+    // Membership changes only by records: each initial member joins by its own member_joined record (sharing
+    // nothing, carrying the create's clientOpId), so a new group arrives with one system record per member before
+    // its first message and every member's join position is that record's.
+    const t = this.newThread(body.threadId, false, body.title, [], turnLimit);
+    const joins = members.map((m) => this.joinMember(t, m, 0, body.clientOpId));
+    this.rememberOp(body.clientOpId, ROUTE.createThread, joins[0]?.recordId ?? null, null);
     return this.summaryOf(t);
   }
 
@@ -1132,8 +1134,8 @@ export class FakeThreadsRelay {
     if (current.includes(body.agentId)) fail(CODE.already_member, { agentId: body.agentId });
     if (current.length >= THREAD_MEMBERS_MAX) fail(CODE.member_limit, { max: THREAD_MEMBERS_MAX });
     if (this.storeFull) fail(CODE.store_full);
-    const rec = this.joinMember(t, body.agentId, body.shareLast);
-    if (body.shareLast > 0) this.joinDigest(t, body.agentId, body.shareLast);
+    const rec = this.joinMember(t, body.agentId, body.shareLast, body.clientOpId);
+    if (body.shareLast > 0) this.joinDigest(t, body.agentId, body.shareLast, body.clientOpId);
     t.changeSeq = this.bump();
     const response: MembershipResponse = { thread: this.summaryOf(t), record: clone(rec), duplicate: false };
     this.rememberOp(body.clientOpId, ROUTE.addMember, rec.recordId, response);
@@ -1151,7 +1153,7 @@ export class FakeThreadsRelay {
     const current = this.currentMembers(t);
     if (!current.includes(q.agentId)) fail(CODE.not_member, { agentId: q.agentId });
     if (current.length <= 1) fail(CODE.last_member, { agentId: q.agentId });
-    const rec = this.appendSystem(t, { code: 'member_left', agentId: q.agentId });
+    const rec = this.appendSystem(t, { code: 'member_left', agentId: q.agentId }, q.clientOpId);
     const m = t.members.find((x) => x.agentId === q.agentId && x.leftSeq === null);
     if (m) m.leftSeq = rec.seq;
     // Withdraw from the member's mailbox through the remove record: copies already handed off are never served.
@@ -1278,7 +1280,7 @@ export class FakeThreadsRelay {
     this.expect(body);
     if (body.expectRound !== t.round.round) fail(CODE.stale_round, { round: t.round.round });
     if (this.storeFull) fail(CODE.store_full);
-    const digests = this.openRound(t, 'continue', { all: true, agentIds: [] });
+    const digests = this.openRound(t, 'continue', { all: true, agentIds: [] }, body.clientOpId);
     t.changeSeq = this.bump();
     const response: ContinueResponse = { round: this.roundView(t), digests: clone(digests), duplicate: false };
     this.rememberOp(body.clientOpId, ROUTE.continueRound, digests[0]?.recordId ?? null, response);
@@ -1344,6 +1346,9 @@ export class FakeThreadsRelay {
     };
     this.s.agents.set(a.agentId, a);
     this.fences.agentGenerations.set(a.agentId, a.generation);
+    // The service also writes the agent's member_joined record in its home thread here; this double starts a home
+    // thread empty with its agent a member at seq 0 (the home-thread tests count seqs from 1). Group threads are
+    // faithful: their members join by records (createThread).
     const home = this.newThread(a.agentId, true, null, [a.agentId], TURN_LIMIT_DEFAULT);
     this.rememberOp(body.clientOpId, ROUTE.registerAgent, null, null);
     return { agent: this.agentView(a), homeThread: this.summaryOf(home), duplicate: false };
@@ -1683,10 +1688,10 @@ export class FakeThreadsRelay {
     return view;
   }
 
-  private appendSystem(t: ThreadState, system: ThreadSystemView): ThreadRecordView {
+  private appendSystem(t: ThreadState, system: ThreadSystemView, clientOpId: string | null = null): ThreadRecordView {
     return this.appendRecord(t, {
       kind: 'system', sender: { kind: 'system', agentId: null }, addressed: { all: false, agentIds: [] }, body: '', links: [],
-      clientOpId: null, delivery: null, system,
+      clientOpId, delivery: null, system,
     });
   }
 
@@ -1828,8 +1833,14 @@ export class FakeThreadsRelay {
    * messages addressed (every member when they addressed none); a Continue with nothing held has no opening record
    * and addresses every member. On a round opened by a user message or a Move the digest is context only.
    */
+  /**
+   * Open the next round, releasing what the last one held as a digest. Only a Continue's digest carries the act's
+   * clientOpId (on every part); the context digest ahead of a post or a move carries none (the post's id names the
+   * post alone).
+   */
   private openRound(
     t: ThreadState, reason: Extract<DigestReason, 'held' | 'continue'>, openerAddressed: ThreadRecordView['addressed'],
+    clientOpId: string | null = null,
   ): ThreadRecordView[] {
     const heldIds = t.held.filter((id) => this.findRecord(id) !== null);
     t.round = { round: t.round.round + 1, autoUsed: 0, paused: false, openerAddressed: clone(openerAddressed), posted: [] };
@@ -1846,11 +1857,12 @@ export class FakeThreadsRelay {
     for (const d of this.s.deliveries.values()) {
       if (d.threadId === t.threadId && d.state === 'held') this.moveDelivery(d, 'digested', null);
     }
-    return this.appendDigest(t, heldIds, reason, addressed, null);
+    return this.appendDigest(t, heldIds, reason, addressed, null, clientOpId);
   }
 
   private appendDigest(
     t: ThreadState, recordIds: string[], reason: DigestReason, addressed: ThreadRecordView['addressed'], forAgentId: string | null,
+    clientOpId: string | null,
   ): ThreadRecordView[] {
     const folded = recordIds.map((id) => this.findRecord(id)!.rec.view);
     const parts: ThreadRecordView[][] = [];
@@ -1873,7 +1885,7 @@ export class FakeThreadsRelay {
       const expiries = p.map((r) => r.expiresAt).filter((x): x is number => x !== null);
       const cap = expiries.length > 0 ? Math.min(...expiries) : null;
       const rec = this.appendRecord(t, {
-        kind: 'system', sender: { kind: 'system', agentId: null }, addressed: clone(addressed), body: '', links: [], clientOpId: null,
+        kind: 'system', sender: { kind: 'system', agentId: null }, addressed: clone(addressed), body: '', links: [], clientOpId,
         delivery: null, expiresAtCap: cap,
         system: { code: 'digest', reason, round: t.round.round, recordIds: p.map((r) => r.recordId), forAgentId, part: i + 1, parts: parts.length },
       });
@@ -1891,8 +1903,10 @@ export class FakeThreadsRelay {
   }
 
   /** A member joins: its member_joined record, then its member row at that position. */
-  private joinMember(t: ThreadState, agentId: string, shareLast: (typeof SHARE_LAST_OPTIONS)[number]): ThreadRecordView {
-    const rec = this.appendSystem(t, { code: 'member_joined', agentId, shareLast });
+  private joinMember(
+    t: ThreadState, agentId: string, shareLast: (typeof SHARE_LAST_OPTIONS)[number], clientOpId: string | null = null,
+  ): ThreadRecordView {
+    const rec = this.appendSystem(t, { code: 'member_joined', agentId, shareLast }, clientOpId);
     t.members.push({ agentId, joinedEpoch: rec.epoch, joinedSeq: rec.seq, leftSeq: null });
     return rec;
   }
@@ -1903,13 +1917,14 @@ export class FakeThreadsRelay {
     return m ? { epoch: m.joinedEpoch, seq: m.joinedSeq } : null;
   }
 
-  private joinDigest(t: ThreadState, agentId: string, shareLast: number): void {
+  /** "Share the last N messages": a join digest to the new member only, carrying the add's clientOpId. */
+  private joinDigest(t: ThreadState, agentId: string, shareLast: number, clientOpId: string): void {
     const recent = [...t.records.values()]
       .filter((r) => r.view.kind !== 'system' && this.isReadable(t, r))
       .sort((a, b) => a.view.seq - b.view.seq)
       .slice(-shareLast)
       .map((r) => r.view.recordId);
-    if (recent.length > 0) this.appendDigest(t, recent, 'join', { all: false, agentIds: [] }, agentId);
+    if (recent.length > 0) this.appendDigest(t, recent, 'join', { all: false, agentIds: [] }, agentId, clientOpId);
   }
 
   /**

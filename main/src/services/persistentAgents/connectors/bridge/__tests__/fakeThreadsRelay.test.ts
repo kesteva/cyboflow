@@ -388,9 +388,10 @@ describe('fake thread store: deletes', () => {
     await acc.d1.createThread({ threadId: G, clientOpId: op('ct'), title: 'Plan', memberAgentIds: [A], ...acc.w() });
     await post(acc, G, 'one');
     const accepted = await acc.d1.deleteThread(G, { opId: 'op-del' });
-    expect(accepted).toEqual({ opId: 'op-del', bound: { kind: 'delete_thread', threadId: G, through: { epoch: 1, seq: 1 } }, state: 'pending', repeat: false });
+    // The head is the post at seq 2: the create wrote the member's join record at seq 1.
+    expect(accepted).toEqual({ opId: 'op-del', bound: { kind: 'delete_thread', threadId: G, through: { epoch: 1, seq: 2 } }, state: 'pending', repeat: false });
     expect((await failure(post(acc, G, 'late'))).hasCode(CODE.thread_deleting)).toBe(true);
-    const repeat = await acc.d2.deleteThread(G, { opId: 'op-del', throughEpoch: 1, throughSeq: 1 });
+    const repeat = await acc.d2.deleteThread(G, { opId: 'op-del', throughEpoch: 1, throughSeq: 2 });
     expect(repeat).toEqual({ ...accepted, repeat: true });
     acc.relay.completeOperations();
     const feed = await readFeed(acc.d1, snap.cursor);
@@ -469,16 +470,17 @@ describe('fake thread store: deletes', () => {
       const accepted = await acc.d1.deleteThread(G, { opId: 'op-del' });
       acc.relay.completeOperations();
       acc.relay.restore(cp, { fencesLost: true });
-      expect(acc.relay.records(G).map((r) => r.body)).toEqual(['one']);
+      // The member's join record (seq 1) and the post (seq 2) came back.
+      expect(acc.relay.records(G).map((r) => r.system?.code ?? r.body)).toEqual(['member_joined', 'one']);
       expect((await acc.d1.getSnapshot()).deletedThreadIds).toEqual([]);
       await post(acc, G, 'written after the restore');
-      const resent = await acc.d2.deleteThread(G, { opId: 'op-del', throughEpoch: 1, throughSeq: 1 });
+      const resent = await acc.d2.deleteThread(G, { opId: 'op-del', throughEpoch: 1, throughSeq: 2 });
       expect(resent.bound).toEqual(accepted.bound);
       acc.relay.completeOperations();
       expect(acc.relay.records(G).map((r) => r.body)).toEqual(['written after the restore']);
       const snap = await acc.d1.getSnapshot();
       expect(snap.deletedThreadIds).toEqual([]);
-      expect(snap.threads.find((t) => t.threadId === G)).toMatchObject({ deleting: false, clearedThrough: { epoch: 1, seq: 1 } });
+      expect(snap.threads.find((t) => t.threadId === G)).toMatchObject({ deleting: false, clearedThrough: { epoch: 1, seq: 2 } });
     });
 
     it('a history delete re-sent with its generation erases what predates the restore and keeps the rest', async () => {
@@ -1038,6 +1040,46 @@ describe('fake thread store: group threads', () => {
     // idempotent on the id and on the clientOpId
     expect(await acc.d2.createThread({ threadId: G, clientOpId: 'op-create', title: 'x', memberAgentIds: [A], ...acc.w() })).toEqual(created);
     expect((await acc.d2.createThread({ threadId: G, clientOpId: op('ct'), title: 'y', memberAgentIds: [A], ...acc.w() })).title).toBe('x');
+  });
+
+  it("a create writes one member_joined record per member, sharing nothing and carrying the create's clientOpId", async () => {
+    const acc = await account([A, B, C]);
+    const created = await acc.d1.createThread({ threadId: G, clientOpId: 'op-create', title: 'x', memberAgentIds: [A, B, C], ...acc.w() });
+    // Each member joined at its own record, and the thread's head is the last of them.
+    expect(created.members).toEqual([{ agentId: A, joinedSeq: 1 }, { agentId: B, joinedSeq: 2 }, { agentId: C, joinedSeq: 3 }]);
+    expect(created.head).toEqual({ epoch: 1, seq: 3 });
+    expect(acc.relay.records(G).map((r) => [r.seq, r.clientOpId, r.system])).toEqual([
+      [1, 'op-create', { code: 'member_joined', agentId: A, shareLast: 0 }],
+      [2, 'op-create', { code: 'member_joined', agentId: B, shareLast: 0 }],
+      [3, 'op-create', { code: 'member_joined', agentId: C, shareLast: 0 }],
+    ]);
+    // Join records go to no one.
+    for (const r of acc.relay.records(G)) expect(acc.relay.deliveries(r.recordId)).toEqual([]);
+    // A repeat writes nothing more.
+    await acc.d2.createThread({ threadId: G, clientOpId: 'op-create', title: 'x', memberAgentIds: [A, B, C], ...acc.w() });
+    expect(acc.relay.records(G)).toHaveLength(3);
+  });
+
+  it("a join digest carries the add's clientOpId, a Continue digest the Continue's; the digest ahead of a post carries none", async () => {
+    const acc = await account([A, B, C]);
+    await acc.d1.createThread({ threadId: G, clientOpId: op('ct'), title: 'x', memberAgentIds: [A, B], turnLimit: 0, ...acc.w() });
+    await post(acc, G, 'go', { mentions: [A] });
+    acc.relay.vendorPost(A, { body: 'free', threadId: G });
+    acc.relay.vendorPost(B, { body: 'held 1', threadId: G });
+    await acc.d1.addMember(G, { clientOpId: 'op-add', agentId: C, shareLast: 20, ...acc.w() });
+    const join = acc.relay.records(G).filter((r) => r.clientOpId === 'op-add');
+    expect(join.map((r) => r.system?.code)).toEqual(['member_joined', 'digest']);
+    const cont = await acc.d1.continueRound(G, { clientOpId: 'op-cont', expectRound: acc.relay.summary(G)!.round.round, ...acc.w() });
+    expect(cont.digests.map((d) => d.clientOpId)).toEqual(['op-cont']);
+    const left = await acc.d1.removeMember(G, { agentId: C, clientOpId: 'op-rm', ...acc.w() });
+    expect([left.record.system?.code, left.record.clientOpId]).toEqual(['member_left', 'op-rm']);
+    // The Continue digest addressed every member: B's first reply is free, its second is held (limit 0).
+    acc.relay.vendorPost(B, { body: 'free for B', threadId: G });
+    acc.relay.vendorPost(B, { body: 'held 2', threadId: G });
+    expect(acc.relay.summary(G)?.round.heldCount).toBe(1);
+    const posted = await post(acc, G, 'next round', { clientOpId: 'op-next' });
+    const released = acc.relay.records(G).find((r) => r.system?.code === 'digest' && r.system.reason === 'held')!;
+    expect([released.clientOpId, posted.clientOpId]).toEqual([null, 'op-next']);
   });
 });
 
