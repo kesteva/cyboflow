@@ -817,7 +817,7 @@ export interface AgentThreadDeleteOutcome { opId: string; action: 'clear' | 'del
  * the option on is accepted only with acknowledgedDisclosureVersion equal to it; raise it whenever what the dialog
  * discloses changes.
  */
-export const HISTORY_DISCLOSURE_VERSION = 2;
+export const HISTORY_DISCLOSURE_VERSION = 3;
 /** The account's history option as this machine knows it (Settings → Integrations). */
 export interface AgentThreadsHistoryView {
   /** False until this machine has the account's state (never synced, or signed out): the numbers are then 0. */

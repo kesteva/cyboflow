@@ -6,15 +6,20 @@
  * defined here, never a number echoed back from main; the test pins the version and the points as one pair, so the
  * text cannot change without the version changing too.
  *
- * DRAFT: the exact words are still for the owner to review. The five points they must cover are what is kept,
- * where, how it is protected (and that it is not end-to-end encrypted), how long, and how to delete it.
+ * DRAFT: the exact words are still for the owner to review. The points they must cover are what is kept, where,
+ * how it is protected (and that it is not end-to-end encrypted), how long, how to delete it, and that thread titles
+ * and membership are held whatever the setting.
  */
 
 import { HISTORY_DISCLOSURE_VERSION } from '../../../../../shared/types/persistentAgents';
 
 export const HISTORY_SECTION_TITLE = 'Thread history';
 export const HISTORY_SECTION_DESCRIPTION =
-  'Messages in your threads reach your other computers through your account. With history off, each new message is held for 7 days and then removed.';
+  "Messages in your threads reach your other computers through your account. With history off, each new message is held for 7 days and then removed. Thread titles and who is in each thread stay on cyboflow's servers for as long as the thread exists, whatever this setting.";
+
+/** Said in every delete confirmation: what a delete removes can outlive it for a while in the provider's recovery copies. */
+export const DELETE_RECOVERY_NOTE =
+  "Deleted data can remain in recovery copies kept by Cloudflare, cyboflow's storage provider, still encrypted, for about 30 days.";
 
 export const HISTORY_SWITCH_LABEL = 'Keep history in my account';
 export const HISTORY_SWITCH_HELP_OFF =
@@ -36,13 +41,13 @@ export const HISTORY_DELETE_DONE_NOTE = 'History deleted in your account.';
 /** The confirmation for "Delete history in my account". */
 export const HISTORY_DELETE_CONFIRM_TITLE = 'Delete history in your account?';
 export const HISTORY_DELETE_CONFIRM_MESSAGE =
-  'This deletes every message in every thread from your account, kept or not, and your other computers drop them when they next connect. Threads and their members stay. What an agent has already read cannot be recalled.';
+  `This deletes every message in every thread from your account, kept or not, and your other computers drop them when they next connect. Threads and their members stay. What an agent has already read cannot be recalled. ${DELETE_RECOVERY_NOTE}`;
 export const HISTORY_DELETE_CONFIRM_BUTTON = 'Delete history';
 
 /** The disclosure version of the text below: what the enable dialog acknowledges when the user confirms it. */
 export const HISTORY_DISCLOSURE_TEXT_VERSION: number = HISTORY_DISCLOSURE_VERSION;
 
-/** The enable dialog. The six points are separate constants so each can be pinned and none dropped quietly. */
+/** The enable dialog. The seven points are separate constants so each can be pinned and none dropped quietly. */
 export const HISTORY_ENABLE_TITLE = 'Keep history in your account?';
 export const HISTORY_ENABLE_INTRO = 'Read this before you turn it on.';
 export const HISTORY_DISCLOSURE_KEPT =
@@ -57,6 +62,8 @@ export const HISTORY_DISCLOSURE_RECOVERY =
   "Deleted data can stay in Cloudflare's recovery history, still encrypted, for about 30 days.";
 export const HISTORY_DISCLOSURE_DELETE =
   'How to delete: delete one thread from its menu, or choose Delete history in my account in Settings. Turning this off does not delete what is already kept.';
+export const HISTORY_DISCLOSURE_TITLES =
+  "Whatever this setting: thread titles and who is in each thread stay on cyboflow's servers for as long as the thread exists. Deleting history leaves them; deleting the thread removes them.";
 
 /** The disclosure in the order the dialog shows it. */
 export const HISTORY_DISCLOSURE_POINTS: readonly string[] = [
@@ -66,6 +73,7 @@ export const HISTORY_DISCLOSURE_POINTS: readonly string[] = [
   HISTORY_DISCLOSURE_HOW_LONG,
   HISTORY_DISCLOSURE_RECOVERY,
   HISTORY_DISCLOSURE_DELETE,
+  HISTORY_DISCLOSURE_TITLES,
 ];
 export const HISTORY_ENABLE_CONFIRM = 'Keep history';
 export const HISTORY_ENABLE_CANCEL = 'Cancel';
@@ -73,11 +81,11 @@ export const HISTORY_ENABLE_CANCEL = 'Cancel';
 /** The confirmations of the thread menu: what a vendor already read cannot be recalled. */
 export const THREAD_DELETE_CONFIRM_TITLE = 'Delete this thread everywhere?';
 export const THREAD_DELETE_CONFIRM_MESSAGE =
-  "This deletes the thread and its messages from your account and from every computer signed in to it. What an agent's vendor has already read cannot be recalled.";
+  `This deletes the thread and its messages from your account and from every computer signed in to it. What an agent's vendor has already read cannot be recalled. ${DELETE_RECOVERY_NOTE}`;
 export const THREAD_DELETE_CONFIRM_BUTTON = 'Delete everywhere';
 export const THREAD_CLEAR_CONFIRM_TITLE = 'Clear this thread everywhere?';
 export const THREAD_CLEAR_CONFIRM_MESSAGE =
-  "This clears the conversation from your account and from every computer signed in to it. The agent stays. What its vendor has already read cannot be recalled.";
+  `This clears the conversation from your account and from every computer signed in to it. The agent stays. What its vendor has already read cannot be recalled. ${DELETE_RECOVERY_NOTE}`;
 export const THREAD_CLEAR_CONFIRM_BUTTON = 'Clear everywhere';
 
 const UNITS = ['B', 'KB', 'MB', 'GB', 'TB'] as const;
