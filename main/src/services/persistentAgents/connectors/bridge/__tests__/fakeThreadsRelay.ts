@@ -583,8 +583,9 @@ export class FakeThreadsRelay {
   /**
    * The bind's import (design 8): the connection's protocol-1 inbound becomes agent records in the home thread
    * (importedFrom = the envelope), every outbound envelope still held becomes a user record whose clientOpId is the
-   * envelope id, with one delivery under that envelope id. Each expires 7 days after its envelope was created. The
-   * imported inbound leaves the mailbox. Idempotent by envelope id.
+   * envelope id, with one delivery under that envelope id, unless a delivery already holds that envelope id (a
+   * re-post of the same send came first). Each expires 7 days after its envelope was created. The imported inbound
+   * leaves the mailbox. Idempotent by envelope id.
    */
   private importV1(a: AgentState, connectionId: string): void {
     const box = this.v1.get(connectionId);
@@ -602,8 +603,13 @@ export class FakeThreadsRelay {
       rec.importedFrom = env.id;
     }
     box.inbound = [];
+    const held = new Set<string>();
+    for (const d of this.s.deliveries.values()) held.add(d.envelopeId);
     for (const env of box.outbound) {
       if (imported.has(env.id)) continue;
+      // A delivery already holds this envelope id (a re-post of the same protocol-1 send reached the relay first):
+      // that delivery is the one its receipts land on, so the envelope is not imported again.
+      if (held.has(env.id)) continue;
       const rec = this.appendRecord(t, {
         kind: 'message', sender: { kind: 'user', agentId: null }, addressed: { all: true, agentIds: [] },
         body: env.body, links: [...(env.links ?? [])], clientOpId: env.id, delivery: null,

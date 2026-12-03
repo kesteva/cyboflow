@@ -1175,4 +1175,21 @@ describe('FakeThreadsRelay — the bind\'s import of a protocol-1 mailbox', () =
     await d.bindAgent(A, { clientOpId: 'bind-2', expectGeneration: 1 });
     expect(relay.records(A).filter((r) => r.importedFrom !== null)).toHaveLength(2);
   });
+
+  it('skips an outbound envelope whose id a delivery already holds: the re-post that came first is the only record', async () => {
+    const relay = new FakeThreadsRelay();
+    const d = checked(relay.device());
+    const conn = relay.createConnection();
+    await d.registerAgent({ agentId: A, clientOpId: 'reg-1', handle: 'duet', name: 'Duet', vendor: 'v', connectionId: conn });
+    relay.v1Outbound(conn, { id: 'out-2', body: 'sent twice?', createdAt: relay.nowMs - 3_600_000 });
+    // The cut-over re-post of the same send reaches the relay before the bind's import.
+    const state = relay.accountState();
+    const reposted = await d.postMessage(A, {
+      clientOpId: 'out-2', body: 'sent twice?', mentions: [], expectEpoch: state.epoch, expectHistoryGeneration: state.historyGeneration,
+    });
+    await d.bindAgent(A, { clientOpId: 'bind-1', expectGeneration: 1 });
+    const users = relay.records(A).filter((r) => r.sender.kind === 'user');
+    expect(users.map((r) => [r.recordId, r.clientOpId, r.importedFrom])).toEqual([[reposted.record.recordId, 'out-2', null]]);
+    expect(relay.deliveries(reposted.record.recordId)).toHaveLength(1);
+  });
 });

@@ -189,6 +189,36 @@ describe('two machines, one account: the cut-over and parity of the home thread'
     expect(a.comp.service.getThread({ threadId: AGENT, limit: 50 }).status).toBe('ready');
   });
 
+  it('a re-post of a held send that reaches the server before the bind\'s import leaves one record, shown once', async () => {
+    const relay = new FakeThreadsRelay();
+    const relayConnectionId = relay.createConnection();
+    // The send A had put on the bridge before the upgrade is still held by the protocol-1 mailbox.
+    relay.v1Outbound(relayConnectionId, { id: 'out-1', body: 'question one', createdAt: relay.nowMs - 50 * MIN });
+    const a = machine(relay, 'a', seedPreCutover(relay, relayConnectionId));
+    a.fake.script.pushReconcile(async (): Promise<ReconcileResult[]> => [{ messageId: 'amb-1', outcome: 'not_found' }]);
+    // The bind is held back until the re-post of the same send (its envelope id as clientOpId) has landed.
+    relay.inject({ route: 'bindAgent', times: 1_000 }, { kind: 'error', code: 'unavailable', retryAfterMs: 1 });
+    a.comp.start();
+    await vi.waitFor(() => expect(a.raw.prepare('SELECT directory_state FROM persistent_agents').get())
+      .toEqual({ directory_state: 'registered' }), { timeout: 5_000 });
+    const w = relay.accountState();
+    await checked(relay.device({ deviceId: 'dev_repost' })).postMessage(AGENT, {
+      clientOpId: 'out-1', body: 'question one', mentions: [], expectEpoch: w.epoch, expectHistoryGeneration: w.historyGeneration,
+    });
+    relay.clearFaults();
+    for (let i = 0; i < 10 && a.raw.prepare('SELECT bind_state FROM persistent_agent_connections WHERE id = ?').pluck().get('conn-a') !== 'bound'; i++) {
+      relay.advance(30 * MIN);
+      await settle(a);
+    }
+    expect(a.raw.prepare('SELECT bind_state FROM persistent_agent_connections WHERE id = ?').get('conn-a')).toEqual({ bind_state: 'bound' });
+    await settle(a);
+    // No duplicate row: the import skipped the envelope a delivery already held.
+    const asked = relay.records(AGENT).filter((r) => r.body === 'question one');
+    expect(asked.map((r) => [r.clientOpId, r.importedFrom])).toEqual([['out-1', null]]);
+    expect(relay.deliveries(asked[0].recordId)).toHaveLength(1);
+    expect(bodies(a).filter((t) => t === 'question one')).toHaveLength(1);
+  });
+
   it('a reply to an agent created here is stored without its thread being opened; an adopted agent\'s thread syncs once opened', async () => {
     const relay = new FakeThreadsRelay();
     const relayConnectionId = relay.createConnection();
