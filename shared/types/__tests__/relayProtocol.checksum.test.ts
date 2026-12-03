@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 /** Same value the relay pins for its copy. Change both copies in lockstep, then re-pin both tests. */
-const PINNED_SHA256 = '7bc110b5c0ad41743c120737d8e849c918c17dc8c281c8a3fa661161841a36d6';
+const PINNED_SHA256 = 'b0237113eeb93eece5f093fbbf4f9c542eb80ea7f4c27e8b6158b3c6c9f1e176';
 const SOURCE = join(__dirname, '..', 'relayProtocol.ts');
 
 describe('vendored relay protocol', () => {
