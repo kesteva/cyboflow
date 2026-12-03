@@ -131,8 +131,10 @@ import {
 import type { ConnectorAvailability } from '../../../../../../../shared/types/persistentAgents';
 import {
   THREADS_ERROR_CODES as CODE,
+  THREADS_IDENTITY_CHANGED_CODE,
   THREADS_ROUTE_NAMES as ROUTE,
   ThreadsTransportError,
+  sameThreadsIdentity,
   type ThreadsAvailabilityOptions,
   type ThreadsCallOptions,
   type ThreadsHttpRouteName,
@@ -1910,8 +1912,12 @@ export class FakeThreadsDevice implements ThreadsTransport {
   }
 
   private call<T>(route: ThreadsHttpRouteName, body: unknown, run: () => T, o?: ThreadsCallOptions): Promise<T> {
-    if (!this.signedIn) {
+    const id = this.identity();
+    if (!id) {
       return Promise.reject(new ThreadsTransportError({ kind: 'paused', code: 'signed_out', maybeReachedServer: false }));
+    }
+    if (o?.expectIdentity && !sameThreadsIdentity(o.expectIdentity, id)) {
+      return Promise.reject(new ThreadsTransportError({ kind: 'paused', code: THREADS_IDENTITY_CHANGED_CODE, maybeReachedServer: false }));
     }
     if (o?.signal?.aborted) {
       return Promise.reject(new ThreadsTransportError({ kind: 'network', code: 'aborted', maybeReachedServer: false }));

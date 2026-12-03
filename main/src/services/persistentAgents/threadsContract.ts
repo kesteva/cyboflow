@@ -88,9 +88,26 @@ export interface ThreadsTransportIdentity {
   deviceId: string;
 }
 
+/** Local code of a call refused because it would have been sent as another identity than expectIdentity. */
+export const THREADS_IDENTITY_CHANGED_CODE = 'identity_changed';
+
+/** True when two identities name the same origin, account and device. */
+export function sameThreadsIdentity(a: ThreadsTransportIdentity, b: ThreadsTransportIdentity): boolean {
+  return a.origin === b.origin && a.accountId === b.accountId && a.deviceId === b.deviceId;
+}
+
 export interface ThreadsCallOptions {
   /** Aborts the call (the budget wait included); the call then rejects with kind 'network'. */
   signal?: AbortSignal;
+  /**
+   * The identity the caller will apply the result under, read from identity() when the work started. The
+   * transport compares it with the device it is about to send as, in the same step that reads the device
+   * token, and refuses without network (kind 'paused', code THREADS_IDENTITY_CHANGED_CODE) on any difference.
+   * A result that resolves is therefore known to come from that origin and account, however long the call
+   * waited and whatever sign-in change happened meanwhile. Every caller that applies a result to one account's
+   * local state passes it.
+   */
+  expectIdentity?: ThreadsTransportIdentity;
 }
 
 export interface ThreadsAvailabilityOptions {
@@ -110,7 +127,11 @@ export interface ThreadsTransport {
    * Without options it answers for the calls that need the entitlement; see ThreadsAvailabilityOptions.lifecycle.
    */
   availability(o?: ThreadsAvailabilityOptions): ConnectorAvailability;
-  /** The device and account the next request would use; null when signed out. */
+  /**
+   * The device and account the next request would use; null when signed out. It can change between two
+   * calls (a sign-in switch), so it says nothing about which account answered an earlier call: pass the value
+   * read here as ThreadsCallOptions.expectIdentity to pin a call to it.
+   */
   identity(): ThreadsTransportIdentity | null;
 
   getState(o?: ThreadsCallOptions): Promise<ThreadsAccountState>;

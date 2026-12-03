@@ -18,6 +18,7 @@ import {
 import {
   THREADS_ERROR_CODES as CODE,
   THREADS_HTTP_ROUTE_NAMES,
+  THREADS_IDENTITY_CHANGED_CODE,
   THREADS_ROUTE_NAMES as ROUTE,
   ThreadsTransportError,
   type ThreadsHttpRouteName,
@@ -668,6 +669,16 @@ describe('fake thread store: admission', () => {
     expect(dev.availability({ lifecycle: true }).state).toBe('locked');
     dev.signedIn = false;
     expect(dev.availability({ lifecycle: true }).state).toBe('signed_out');
+  });
+
+  it('a call pinned to another identity is refused without reaching the server', async () => {
+    const relay = new FakeThreadsRelay();
+    const dev = relay.device();
+    const id = dev.identity()!;
+    await dev.getState({ expectIdentity: id });
+    const e = await failure(dev.getState({ expectIdentity: { ...id, accountId: 'acct_other' } }));
+    expect([e.kind, e.code, e.maybeReachedServer]).toEqual(['paused', THREADS_IDENTITY_CHANGED_CODE, false]);
+    expect(relay.requests.map((r) => r.outcome)).toEqual(['ok']);
   });
 
   it('a signed-out device sends nothing', async () => {

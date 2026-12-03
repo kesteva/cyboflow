@@ -25,6 +25,7 @@ import {
   THREADS_CODE_FAILURE_KIND,
   THREADS_ERROR_CODES,
   THREADS_HTTP_ROUTE_NAMES,
+  THREADS_IDENTITY_CHANGED_CODE,
   ThreadsTransportError,
   type ThreadsHttpRouteName,
   type ThreadsTransport,
@@ -35,7 +36,7 @@ import { wireBridgeConnector } from '../index';
 import { RelayHttpError, toConnectorError, type RelayErrorKind } from '../relayErrors';
 import { THREADS_KILLED_CODE, toThreadsTransportError } from '../threadsClient';
 import { FakeCore, setupBridge, type BridgeHarness } from './fakeCore';
-import { FakeCloud } from './fakeCloud';
+import { FakeCloud, fakeDevice } from './fakeCloud';
 import { FakeRelay } from './fakeRelay';
 
 // ---- A scripted thread API server ---------------------------------------------------------------------
@@ -371,6 +372,25 @@ describe('ThreadsRelayClient gates', () => {
     expect(e.code).toBe('signed_out');
     expect(v2.requests).toHaveLength(0);
     expect(client.identity()).toEqual({ origin: 'https://cloud.test', accountId: 'acct_1', deviceId: 'dev_1' });
+  });
+
+  it('a call pinned to an identity is sent only as that origin, account and device', async () => {
+    const client = setup();
+    const before = client.identity()!;
+    expect(await client.getSnapshot({ expectIdentity: before })).toEqual(VALID.getSnapshot);
+    // a sign-in switch between reading the identity and sending
+    h.cloud.signIn(fakeDevice({ accountId: 'acct_2', deviceId: 'dev_2' }));
+    const e = await failure(client.getSnapshot({ expectIdentity: before }));
+    expect([e.kind, e.code, e.maybeReachedServer]).toEqual(['paused', THREADS_IDENTITY_CHANGED_CODE, false]);
+    expect((await failure(client.getState({ expectIdentity: { ...client.identity()!, origin: 'https://other.test' } }))).code)
+      .toBe(THREADS_IDENTITY_CHANGED_CODE);
+    expect(v2.requests).toHaveLength(1);
+    // the new identity is accepted, and a pin that names nothing different changes nothing
+    await client.getState({ expectIdentity: client.identity()! });
+    await client.getState();
+    expect(v2.requests).toHaveLength(3);
+    // a refused call never touches the runtime
+    expect(h.bridge.runtime.status().state).toBe('ready');
   });
 
   it('the agent-threads kill switch sends nothing and reports disabled', async () => {

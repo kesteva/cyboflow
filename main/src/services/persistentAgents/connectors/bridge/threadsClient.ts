@@ -289,6 +289,7 @@ export class ThreadsRelayClient implements ThreadsTransport {
         gate: lifecycle ? 'lifecycle' : 'threads',
         validate: THREADS_RESPONSE_GUARDS[name],
         opts: o?.signal ? { signal: o.signal } : undefined,
+        expectIdentity: o?.expectIdentity,
       });
       return r.data;
     } catch (e) {

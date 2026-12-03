@@ -33,6 +33,11 @@ import { computeBackoffMs } from '../../../cloud/backoff';
 import type { CloudAccountHandle } from '../../../cloud/cloudAccountHandle';
 import type { FetchLike } from '../../../cloud/fetchLike';
 import {
+  THREADS_IDENTITY_CHANGED_CODE,
+  sameThreadsIdentity,
+  type ThreadsTransportIdentity,
+} from '../../threadsContract';
+import {
   BACKOFF_TRANSIENT,
   CAPTURE_THROTTLE_MS,
   RELAY_BASE_PATH,
@@ -204,6 +209,8 @@ interface RequestSpec<T> {
   priority: BudgetPriority;
   validate: (v: unknown) => v is T;
   opts?: RelayCallOptions;
+  /** Refuse (paused, sent: false) unless the device read for this request is exactly this one. */
+  expectIdentity?: ThreadsTransportIdentity;
 }
 
 /** One thread API request: the route by name, its path parameters and query, and its body. */
@@ -217,6 +224,11 @@ export interface ThreadsRequestSpec<T> {
   gate: Extract<RelayGateKind, 'threads' | 'lifecycle'>;
   validate: (v: unknown) => v is T;
   opts?: RelayCallOptions;
+  /**
+   * The identity the caller applies the result under: compared with the device read for this request (the
+   * one whose token is sent), and the request is refused without network when they differ.
+   */
+  expectIdentity?: ThreadsTransportIdentity;
 }
 
 export class RelayClient {
@@ -360,6 +372,7 @@ export class RelayClient {
       priority: spec.priority,
       validate: spec.validate,
       opts: spec.opts,
+      expectIdentity: spec.expectIdentity,
     });
   }
 
@@ -428,6 +441,9 @@ export class RelayClient {
     const dev = cloud.getDevice();
     const tok = dev ? cloud.getToken() : null;
     if (!dev || !tok) throw new RelayHttpError({ status: 0, code: 'signed_out', kind: 'signed_out', sent: false });
+    if (spec.expectIdentity && !sameThreadsIdentity(spec.expectIdentity, dev)) {
+      throw new RelayHttpError({ status: 0, code: THREADS_IDENTITY_CHANGED_CODE, kind: 'paused', sent: false });
+    }
     const requestDeviceId = dev.deviceId;
 
     // 3. origin
