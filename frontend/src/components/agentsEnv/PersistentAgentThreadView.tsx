@@ -1,18 +1,21 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { ArrowLeft, Info, Loader2 } from 'lucide-react';
+import { ArrowLeft, ArrowDown, Info, Loader2 } from 'lucide-react';
 import { Button, IconButton } from '../ui/Button';
 import { EmptyStrip, GhostButton } from '../landing/QueuePrimitives';
 import { useNow } from '../../hooks/useNow';
-import { usePersistentAgentsStore } from '../../stores/persistentAgentsStore';
+import { THREAD_PAGE_SIZE, usePersistentAgentsStore } from '../../stores/persistentAgentsStore';
 import { AgentMessageBubble } from './AgentMessageBubble';
 import { ThreadBanner } from './ThreadBanner';
 import { ThreadComposer } from './ThreadComposer';
 import { ThreadHeader } from './ThreadHeader';
-import { failureCopyAndUnlock } from './agentsVocabulary';
+import { EARLIER_NOT_KEPT_NOTE, failureCopyAndUnlock, gapRowText } from './agentsVocabulary';
+import { buildTimeline, computeRenderWindow, gapSize } from './threadWindow';
 import { composerLockReason, deriveThreadNotices } from './threadNotices';
-import type { AgentViewT, ThreadSummaryT } from './types';
+import type { AgentViewT, ThreadMessage, ThreadSummaryT } from './types';
 
 const NEAR_BOTTOM_PX = 80;
+const NEAR_TOP_PX = 40;
+const NO_MESSAGES: ThreadMessage[] = [];
 
 /** Who a thread is with, in the thread's own words: its title, or the members' names (a home thread: the agent). */
 function threadLabel(thread: ThreadSummaryT): string {
@@ -57,6 +60,8 @@ export function PersistentAgentThreadView({
   const now = useNow(30_000);
   const [reloadKey, setReloadKey] = useState(0);
   const [resendError, setResendError] = useState<string | null>(null);
+  // null = following the newest messages; else the window starts at this message and stays put as new ones arrive.
+  const [historyAnchorId, setHistoryAnchorId] = useState<string | null>(null);
 
   // A one-member thread reads exactly as a conversation with that agent: its header, banner and composer.
   const onlyMember = summary !== null && summary.members.length === 1 ? summary.members[0] : null;
@@ -64,7 +69,10 @@ export function PersistentAgentThreadView({
     onlyMember !== null ? (agents.find((a) => a.id === onlyMember.agentId) ?? null) : null;
 
   useEffect(() => openThread(threadId), [openThread, threadId, reloadKey]);
-  useEffect(() => setResendError(null), [threadId]);
+  useEffect(() => {
+    setResendError(null);
+    setHistoryAnchorId(null);
+  }, [threadId]);
 
   const onResend = useCallback(
     async (messageId: string): Promise<void> => {
@@ -75,7 +83,12 @@ export function PersistentAgentThreadView({
     [resendPost],
   );
 
-  const messages = thread?.messages ?? [];
+  const messages = thread?.messages ?? NO_MESSAGES;
+  const anchorIndex = historyAnchorId === null ? -1 : messages.findIndex((m) => m.id === historyAnchorId);
+  const inHistory = anchorIndex >= 0;
+  const win = computeRenderWindow(messages, inHistory ? { mode: 'history', startIndex: anchorIndex } : { mode: 'latest' });
+  const shown = win.shown;
+  const timeline = buildTimeline(shown, thread?.gaps ?? [], { firstShownIsOldest: win.hiddenAbove === 0 });
   let latestOtherId: string | null = null;
   for (let i = messages.length - 1; i >= 0; i--) {
     // Anything not written by the user counts: an agent's reply, a note from the relay.
@@ -96,25 +109,67 @@ export function PersistentAgentThreadView({
     return () => document.removeEventListener('visibilitychange', mark);
   }, [threadId, latestOtherId, markRead]);
 
-  // Scroll: stick to the bottom for new messages while the reader is near it; keep the viewport still when
-  // earlier messages are prepended.
+  // Scroll: stick to the bottom for new messages while the reader is near it; keep what the reader is looking at
+  // still when earlier messages are revealed above it.
   const listRef = useRef<HTMLDivElement>(null);
-  const prev = useRef<{ height: number; nearBottom: boolean; firstId: string | null; lastId: string | null } | null>(null);
+  const prev = useRef<{
+    height: number;
+    nearBottom: boolean;
+    firstId: string | null;
+    lastId: string | null;
+    anchorId: string | null;
+    anchorTop: number;
+  } | null>(null);
+  const firstId = shown[0]?.id ?? null;
+  const lastId = shown[shown.length - 1]?.id ?? null;
+
+  /** The first message row at or below the top edge, and where it sits relative to that edge. */
+  const readAnchor = (el: HTMLDivElement): { anchorId: string | null; anchorTop: number } => {
+    const rows = el.querySelectorAll<HTMLElement>('[data-message-id]');
+    for (const row of rows) {
+      if (row.offsetTop + row.offsetHeight > el.scrollTop) {
+        return { anchorId: row.dataset.messageId ?? null, anchorTop: row.offsetTop - el.scrollTop };
+      }
+    }
+    return { anchorId: null, anchorTop: 0 };
+  };
+
+  /** Show earlier messages: the ones already held but off screen first, else the next page from the store. */
+  const showEarlier = useCallback(async (): Promise<void> => {
+    if (win.hiddenAbove > 0) {
+      const next = Math.max(0, win.start - THREAD_PAGE_SIZE);
+      setHistoryAnchorId(messages[next]?.id ?? null);
+      return;
+    }
+    if (thread?.hasMore !== true || thread.loadingEarlier || firstId === null) return;
+    const oldestShown = firstId;
+    await loadEarlier(threadId);
+    const held = usePersistentAgentsStore.getState().threads[threadId]?.messages ?? [];
+    const at = held.findIndex((m) => m.id === oldestShown);
+    if (at > 0) setHistoryAnchorId(held[Math.max(0, at - THREAD_PAGE_SIZE)]?.id ?? null);
+  }, [win.hiddenAbove, win.start, messages, thread?.hasMore, thread?.loadingEarlier, firstId, loadEarlier, threadId]);
+
   const onScroll = useCallback((): void => {
     const el = listRef.current;
     if (!el || prev.current === null) return;
     prev.current.nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight <= NEAR_BOTTOM_PX;
+    if (el.scrollTop <= NEAR_TOP_PX) void showEarlier();
+  }, [showEarlier]);
+
+  const jumpToLatest = useCallback((): void => {
+    setHistoryAnchorId(null);
+    if (prev.current !== null) prev.current.nearBottom = true;
   }, []);
-  const firstId = messages[0]?.id ?? null;
-  const lastId = messages[messages.length - 1]?.id ?? null;
+
   useLayoutEffect(() => {
     const el = listRef.current;
     if (!el) return;
     const p = prev.current;
     if (p === null) {
       el.scrollTop = el.scrollHeight;
-    } else if (p.firstId !== firstId && p.lastId === lastId) {
-      el.scrollTop += el.scrollHeight - p.height;
+    } else if (p.firstId !== firstId && p.anchorId !== null && !p.nearBottom) {
+      const same = [...el.querySelectorAll<HTMLElement>('[data-message-id]')].find((r) => r.dataset.messageId === p.anchorId);
+      if (same) el.scrollTop = same.offsetTop - p.anchorTop;
     } else if (p.nearBottom) {
       el.scrollTop = el.scrollHeight;
     }
@@ -123,8 +178,9 @@ export function PersistentAgentThreadView({
       nearBottom: p === null ? true : el.scrollHeight - el.scrollTop - el.clientHeight <= NEAR_BOTTOM_PX,
       firstId,
       lastId,
+      ...readAnchor(el),
     };
-  }, [firstId, lastId, messages.length, thread?.status]);
+  }, [firstId, lastId, shown.length, thread?.status, historyAnchorId]);
 
   if (summary === null) return null;
 
@@ -169,16 +225,21 @@ export function PersistentAgentThreadView({
         aria-live="polite"
         className="min-h-0 flex-1 space-y-3 overflow-y-auto px-7 py-4"
       >
-        {thread?.hasMore === true && (
+        {(win.hiddenAbove > 0 || thread?.hasMore === true) && (
           <div className="flex justify-center">
             <GhostButton
               data-testid="thread-load-earlier"
-              disabled={thread.loadingEarlier}
-              onClick={() => void loadEarlier(threadId)}
+              disabled={thread?.loadingEarlier === true}
+              onClick={() => void showEarlier()}
             >
-              {thread.loadingEarlier ? 'Loading…' : 'Load earlier messages'}
+              {thread?.loadingEarlier === true ? 'Loading…' : 'Load earlier messages'}
             </GhostButton>
           </div>
+        )}
+        {win.hiddenAbove === 0 && thread?.hasMore !== true && thread?.earlierNotKept === true && (
+          <p data-testid="thread-earlier-not-kept" className="text-center text-[11px] text-text-tertiary">
+            {EARLIER_NOT_KEPT_NOTE}
+          </p>
         )}
         {status === 'loading' && messages.length === 0 && (
           <div className="flex justify-center py-6 text-text-tertiary">
@@ -200,18 +261,43 @@ export function PersistentAgentThreadView({
               : 'No messages yet.'}
           </EmptyStrip>
         )}
-        {messages.map((m) => (
-          <AgentMessageBubble
-            key={m.id}
-            message={m}
-            agentName={agent?.displayName ?? label}
-            connectionState={agent?.connection?.state ?? null}
-            now={now}
-            threadStatus={thread?.pageStatus ?? null}
-            onResend={(id) => void onResend(id)}
-            nameOf={memberName}
-          />
-        ))}
+        {timeline.map((row) =>
+          row.kind === 'gap' ? (
+            <p
+              key={row.key}
+              data-testid="thread-gap-row"
+              data-gap-reason={row.gap.reason}
+              className="border-y border-dashed border-border-primary py-1 text-center text-[11px] text-text-tertiary"
+            >
+              {gapRowText(row.gap.reason, gapSize(row.gap))}
+            </p>
+          ) : (
+            <div key={row.message.id} data-message-id={row.message.id}>
+              <AgentMessageBubble
+                message={row.message}
+                agentName={agent?.displayName ?? label}
+                connectionState={agent?.connection?.state ?? null}
+                now={now}
+                threadStatus={thread?.pageStatus ?? null}
+                onResend={(id) => void onResend(id)}
+                nameOf={memberName}
+              />
+            </div>
+          ),
+        )}
+        {inHistory && win.hiddenBelow > 0 && (
+          <div className="sticky bottom-0 flex justify-center">
+            <Button
+              variant="secondary"
+              size="sm"
+              icon={<ArrowDown className="h-3 w-3" />}
+              data-testid="thread-jump-latest"
+              onClick={jumpToLatest}
+            >
+              {`Jump to latest (${win.hiddenBelow} newer)`}
+            </Button>
+          </div>
+        )}
       </div>
       {resendError !== null && (
         <div role="alert" data-testid="thread-resend-error" className="border-t border-border-primary px-7 py-2 text-[11px] text-status-error">

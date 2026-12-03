@@ -14,12 +14,14 @@
 import { parseTimestamp } from '../utils/timestamp';
 import {
   THREAD_DELIVERY_STATES,
+  THREAD_GAP_REASONS,
   THREAD_POST_STATES,
   THREAD_RECORD_KINDS,
   THREAD_SENDER_KINDS,
   THREAD_SKIP_REASONS,
   THREAD_SYSTEM_CODES,
   type DigestReason,
+  type ThreadGapReason,
   type ThreadDeliveryState,
   type ThreadPostState,
   type ThreadRecordKind,
@@ -188,6 +190,7 @@ export const PERSISTENT_AGENTS_ERROR_NAMES = {
 
 export {
   THREAD_DELIVERY_STATES,
+  THREAD_GAP_REASONS,
   THREAD_POST_STATES,
   THREAD_RECORD_KINDS,
   THREAD_SENDER_KINDS,
@@ -196,6 +199,7 @@ export {
 };
 export type {
   ThreadDeliveryState,
+  ThreadGapReason,
   ThreadPostState,
   ThreadRecordKind,
   ThreadSenderKind,
@@ -637,6 +641,16 @@ export const AGENT_THREAD_STATUSES = ['ready', 'paused', 'not_signed_in', 'other
 export type AgentThreadStatus = (typeof AGENT_THREAD_STATUSES)[number];
 
 /**
+ * A closed run of positions the account no longer holds in a thread: `deleted` (cleared or deleted), `expired` (not
+ * kept past 7 days) or `unreadable`. The renderer shows it as one row between the messages that surround it.
+ */
+export interface ThreadGapView {
+  fromSeq: number;
+  toSeq: number;
+  reason: ThreadGapReason;
+}
+
+/**
  * Messages oldest → newest; `before` (a message id or an order key) pages backwards. agentId is the home
  * thread's agent (a home thread's id is its agent's id; a group thread carries its own id here);
  * earlierNotKept is true when the account no longer holds older history.
@@ -649,6 +663,8 @@ export interface ThreadPage {
   earlierNotKept: boolean;
   /** Absent only on pages built before threads were wired (tests, fixtures). */
   status?: AgentThreadStatus;
+  /** The thread's closed gaps, ascending (the whole thread, not only this page). Absent on pages built before gaps. */
+  gaps?: ThreadGapView[];
 }
 
 /** loadOlder: what one older page brought. */

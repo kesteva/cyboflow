@@ -435,6 +435,9 @@ export class PersistentAgentsService implements PersistentAgentsFacade {
       hasMore: page.hasMore || (history?.hasMore ?? false),
       earlierNotKept: history?.earlierNotKept ?? false,
       status: this.threadStatus(threadId),
+      gaps: (history?.ranges ?? [])
+        .filter((r) => r.kind === 'gap')
+        .map((r) => ({ fromSeq: r.fromSeq, toSeq: r.toSeq, reason: r.reason ?? 'expired' })),
     };
   }
 

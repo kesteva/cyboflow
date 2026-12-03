@@ -43,7 +43,9 @@ import type {
   SendResult,
   SwitchResult,
   ThreadEvent,
+  ThreadGapT,
   ThreadMessage,
+  ThreadPageT,
   ThreadStatusT,
   ThreadSummaryT,
   VerifyResult,
@@ -66,6 +68,8 @@ export interface ThreadState {
   error: string | null;
   /** The account no longer holds older history (the last page said so). */
   earlierNotKept: boolean;
+  /** Closed runs of positions the account no longer holds (deleted, expired, unreadable), ascending. */
+  gaps: ThreadGapT[];
   /** Whether this machine can post to and sync the thread now; null until a page that says so arrived. */
   pageStatus: ThreadStatusT | null;
 }
@@ -296,6 +300,7 @@ export const usePersistentAgentsStore = create<PersistentAgentsState>((set, get)
           loadingEarlier: false,
           error: null,
           earlierNotKept: page.earlierNotKept === true,
+          gaps: page.gaps ?? [],
           pageStatus: page.status ?? null,
         };
       });
@@ -309,6 +314,7 @@ export const usePersistentAgentsStore = create<PersistentAgentsState>((set, get)
         status: prev !== undefined && prev.messages.length > 0 ? 'ready' : 'error',
         error: errorText(e) ?? 'Could not load this thread.',
         earlierNotKept: prev?.earlierNotKept ?? false,
+        gaps: prev?.gaps ?? [],
         pageStatus: prev?.pageStatus ?? null,
       }));
     }
@@ -485,6 +491,7 @@ export const usePersistentAgentsStore = create<PersistentAgentsState>((set, get)
             loadingEarlier: false,
             error: null,
             earlierNotKept: false,
+            gaps: [],
             pageStatus: null,
           }));
         }
@@ -520,12 +527,24 @@ export const usePersistentAgentsStore = create<PersistentAgentsState>((set, get)
       if (!t || !t.hasMore || t.loadingEarlier || t.messages.length === 0) return;
       const before = t.messages[0].id;
       patchThread(threadId, (prev) => ({ ...(prev ?? t), loadingEarlier: true }));
+      const queryPage = (): Promise<ThreadPageT> =>
+        trpc.cyboflow.persistentAgents.getThread.query({ threadId, before, limit: THREAD_PAGE_SIZE });
       try {
-        const page = await trpc.cyboflow.persistentAgents.getThread.query({
-          threadId,
-          before,
-          limit: THREAD_PAGE_SIZE,
-        });
+        let page = await queryPage();
+        if (page.messages.length === 0 && page.hasMore) {
+          // This machine holds nothing older: ask cyboflow cloud for the next older page, then read it back.
+          const res = await trpc.cyboflow.persistentAgents.loadOlder.mutate({ threadId });
+          if (res.outcome === 'paused' || res.outcome === 'failed') {
+            if (tornDown) return;
+            patchThread(threadId, (prev) => ({
+              ...(prev ?? t),
+              loadingEarlier: false,
+              error: res.outcome === 'paused' ? 'Earlier messages load when threads resume.' : 'Could not load earlier messages.',
+            }));
+            return;
+          }
+          page = await queryPage();
+        }
         if (tornDown) return;
         patchThread(threadId, (prev) => {
           const cur = prev ?? t;
@@ -535,6 +554,7 @@ export const usePersistentAgentsStore = create<PersistentAgentsState>((set, get)
             hasMore: page.hasMore,
             loadingEarlier: false,
             earlierNotKept: page.earlierNotKept === true,
+            gaps: page.gaps ?? cur.gaps,
           };
         });
       } catch (e) {

@@ -16,6 +16,7 @@ let resendMutate: ReturnType<typeof vi.fn>;
 let threadSubscribe: ReturnType<typeof vi.fn>;
 let threadUnsub: ReturnType<typeof vi.fn>;
 let listAgentsQuery: ReturnType<typeof vi.fn>;
+let loadOlderMutate: ReturnType<typeof vi.fn>;
 let threadHandlers: { onData: (e: ThreadEvent) => void } | null;
 
 vi.mock('../../../trpc/client', () => ({
@@ -26,6 +27,7 @@ vi.mock('../../../trpc/client', () => ({
         listAgents: { get query() { return listAgentsQuery; } },
         listThreads: { get query() { return listThreadsQuery; } },
         getThread: { get query() { return getThreadQuery; } },
+        loadOlder: { get mutate() { return loadOlderMutate; } },
         noteThreadOpen: { mutate: vi.fn().mockResolvedValue({ ok: true }) },
         markRead: { get mutate() { return markReadMutate; } },
         send: { get mutate() { return sendMutate; } },
@@ -79,6 +81,7 @@ beforeEach(() => {
   markReadMutate = vi.fn().mockResolvedValue({ unread: 0 });
   sendMutate = vi.fn().mockResolvedValue({ ok: true, messageId: 'x' });
   resendMutate = vi.fn().mockResolvedValue({ ok: true });
+  loadOlderMutate = vi.fn().mockResolvedValue({ outcome: 'loaded', added: 0, hasMore: false, earlierNotKept: false });
   listAgentsQuery = vi.fn().mockResolvedValue([makeAgent({ unreadCount: 2 })]);
   listThreadsQuery = vi.fn().mockResolvedValue([makeThread({ unreadCount: 2 })]);
   threadSubscribe = vi.fn().mockImplementation((_i: { threadId: string }, h: { onData: (e: ThreadEvent) => void }) => {
@@ -267,6 +270,144 @@ describe('PersistentAgentThreadView', () => {
     expect(screen.getByTestId('thread-group-readonly')).toBeInTheDocument();
     expect(screen.queryByTestId('thread-composer-input')).toBeNull();
     expect(threadSubscribe.mock.calls[0][0]).toEqual({ threadId: 'th_g' });
+  });
+
+  describe('history', () => {
+    const run = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => mk(from + i));
+    const countBubbles = (log: HTMLElement): number => log.querySelectorAll('[data-message-id]').length;
+
+    it('asks for a first page of 50, then pages back from the oldest held id by button', async () => {
+      getThreadQuery.mockResolvedValue(page(run(51, 100), { hasMore: true }));
+      await mount();
+      await screen.findByText('body 100');
+      expect(getThreadQuery).toHaveBeenCalledWith({ threadId: 'a1', limit: 50 });
+      getThreadQuery.mockResolvedValue(page(run(1, 50)));
+      fireEvent.click(screen.getByTestId('thread-load-earlier'));
+      await waitFor(() => expect(getThreadQuery).toHaveBeenLastCalledWith({ threadId: 'a1', before: 'm51', limit: 50 }));
+      await screen.findByText('body 1');
+      expect(screen.queryByTestId('thread-load-earlier')).toBeNull();
+    });
+
+    it('scrolling to the top pages back without pressing the button', async () => {
+      getThreadQuery.mockResolvedValue(page([mk(5), mk(6)], { hasMore: true }));
+      await mount();
+      const log = await screen.findByRole('log');
+      await screen.findByText('body 6');
+      getThreadQuery.mockResolvedValue(page([mk(3), mk(4)]));
+      log.scrollTop = 0;
+      fireEvent.scroll(log);
+      await screen.findByText('body 3');
+      expect(getThreadQuery).toHaveBeenLastCalledWith({ threadId: 'a1', before: 'm5', limit: 50 });
+    });
+
+    it('asks cyboflow cloud for older messages when this computer holds none', async () => {
+      getThreadQuery.mockResolvedValue(page([mk(5), mk(6)], { hasMore: true }));
+      await mount();
+      const btn = await screen.findByTestId('thread-load-earlier');
+      // First read-back finds nothing older locally, the second (after the pull) finds the page.
+      getThreadQuery
+        .mockResolvedValueOnce(page([], { hasMore: true }))
+        .mockResolvedValueOnce(page([mk(3), mk(4)]));
+      fireEvent.click(btn);
+      await screen.findByText('body 3');
+      expect(loadOlderMutate).toHaveBeenCalledWith({ threadId: 'a1' });
+    });
+
+    it('renders at most 400 messages of 1000 loaded', async () => {
+      getThreadQuery.mockResolvedValue(page(run(951, 1000), { hasMore: true }));
+      await mount();
+      await screen.findByText('body 1000');
+      // Fill the store with 1000 held messages (as if paged in), then let the view follow.
+      act(() => {
+        usePersistentAgentsStore.setState((st) => ({
+          threads: { ...st.threads, a1: { ...st.threads.a1, messages: run(1, 1000), hasMore: false } },
+        }));
+      });
+      const log = screen.getByRole('log');
+      await waitFor(() => expect(countBubbles(log)).toBe(400));
+      expect(screen.queryByText('body 600')).toBeNull();
+      expect(screen.getByText('body 601')).toBeInTheDocument();
+      expect(screen.getByText('body 1000')).toBeInTheDocument();
+      expect(screen.queryByTestId('thread-jump-latest')).toBeNull();
+    });
+
+    it('revealing held messages above the window enters history mode; Jump to latest counts newer ones and returns', async () => {
+      getThreadQuery.mockResolvedValue(page(run(951, 1000), { hasMore: true }));
+      await mount();
+      await screen.findByText('body 1000');
+      act(() => {
+        usePersistentAgentsStore.setState((st) => ({
+          threads: { ...st.threads, a1: { ...st.threads.a1, messages: run(1, 1000), hasMore: false } },
+        }));
+      });
+      const log = screen.getByRole('log');
+      await waitFor(() => expect(countBubbles(log)).toBe(400));
+      fireEvent.click(screen.getByTestId('thread-load-earlier'));
+      // The window moved up by one page of 50: it holds 551..950, so 50 newer messages are off screen.
+      await screen.findByText('body 551');
+      expect(countBubbles(log)).toBe(400);
+      expect(screen.queryByText('body 951')).toBeNull();
+      const jump = screen.getByTestId('thread-jump-latest');
+      expect(jump).toHaveTextContent('50 newer');
+
+      // New arrivals do not move the window; the count grows.
+      act(() => {
+        usePersistentAgentsStore.setState((st) => ({
+          threads: { ...st.threads, a1: { ...st.threads.a1, messages: run(1, 1010) } },
+        }));
+      });
+      await waitFor(() => expect(screen.getByTestId('thread-jump-latest')).toHaveTextContent('60 newer'));
+      expect(screen.getByText('body 551')).toBeInTheDocument();
+
+      fireEvent.click(screen.getByTestId('thread-jump-latest'));
+      await screen.findByText('body 1010');
+      expect(screen.queryByTestId('thread-jump-latest')).toBeNull();
+      expect(countBubbles(log)).toBe(400);
+      expect(screen.queryByText('body 551')).toBeNull();
+    });
+
+    it('draws explicit rows for deleted, expired and unreadable ranges', async () => {
+      getThreadQuery.mockResolvedValue(
+        page([mk(1), mk(6), mk(10), mk(14)], {
+          gaps: [
+            { fromSeq: 2, toSeq: 5, reason: 'deleted' },
+            { fromSeq: 7, toSeq: 9, reason: 'expired' },
+            { fromSeq: 11, toSeq: 13, reason: 'unreadable' },
+          ],
+        }),
+      );
+      await mount();
+      await screen.findByText('body 14');
+      const rows = screen.getAllByTestId('thread-gap-row');
+      expect(rows.map((r) => r.textContent)).toEqual([
+        '4 messages deleted',
+        '3 messages expired and were not kept',
+        '3 messages could not be read',
+      ]);
+      expect(rows.map((r) => r.getAttribute('data-gap-reason'))).toEqual(['deleted', 'expired', 'unreadable']);
+    });
+
+    it('shows the not-kept note only when the account says so and nothing older can be loaded', async () => {
+      getThreadQuery.mockResolvedValue(page([mk(5)], { earlierNotKept: true }));
+      const first = await mount();
+      expect(await screen.findByTestId('thread-earlier-not-kept')).toHaveTextContent(
+        'Earlier messages were not kept in your account. They may be on the machine that wrote them.',
+      );
+      first.unmount();
+      teardown?.();
+      usePersistentAgentsStore.setState({ threads: {} });
+      getThreadQuery.mockResolvedValue(page([mk(5)], { earlierNotKept: false }));
+      await mount();
+      await screen.findByText('body 5');
+      expect(screen.queryByTestId('thread-earlier-not-kept')).toBeNull();
+    });
+
+    it('does not show the note while older messages can still be loaded', async () => {
+      getThreadQuery.mockResolvedValue(page([mk(5)], { earlierNotKept: true, hasMore: true }));
+      await mount();
+      await screen.findByText('body 5');
+      expect(screen.queryByTestId('thread-earlier-not-kept')).toBeNull();
+    });
   });
 
   describe('thread notices', () => {

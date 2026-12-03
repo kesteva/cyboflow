@@ -260,6 +260,26 @@ describe('PersistentAgentsService', () => {
     expect(svc.listAgents({ includeArchived: false }).map((v) => v.id)).toEqual([a.agentId, c.agentId, b.agentId]);
   });
 
+  it('getThread carries the thread\'s closed gaps, and not the ranges it holds', async () => {
+    h = makeHarness({ connectors: [createFakeConnector()], cutover: true });
+    const threads = stubThreads();
+    (threads.pager.view as ReturnType<typeof vi.fn>).mockReturnValue({
+      hasMore: false,
+      earlierNotKept: true,
+      ranges: [
+        { fromSeq: 1, toSeq: 4, kind: 'gap', reason: 'deleted' },
+        { fromSeq: 5, toSeq: 9, kind: 'held', reason: null },
+        { fromSeq: 10, toSeq: 12, kind: 'gap', reason: 'unreadable' },
+      ],
+    });
+    const svc = makeService(ON, threads);
+    const { agentId } = await svc.connect({ agent: { displayName: 'Dot', vendor: 'openai-dots' }, connection: BRIDGE });
+    expect(svc.getThread({ threadId: agentId, limit: 10 }).gaps).toEqual([
+      { fromSeq: 1, toSeq: 4, reason: 'deleted' },
+      { fromSeq: 10, toSeq: 12, reason: 'unreadable' },
+    ]);
+  });
+
   it('thread-keyed: listThreads, the thread status, getThread and send by threadId, loadOlder, noteThreadOpen, resendPost', async () => {
     h = makeHarness({ connectors: [createFakeConnector()], cutover: true });
     const threads = stubThreads();

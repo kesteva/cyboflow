@@ -6,6 +6,7 @@ import {
   type PersistentAgentVendor,
   type PersistentAgentsErrorCode,
   type BridgeTransport,
+  type ThreadGapReason,
 } from '../../../../shared/types/persistentAgents';
 
 export interface VendorMeta {
@@ -165,5 +166,22 @@ export function failureCopy(f: FailureLike): FailureCopy {
     default:
       if (VERBATIM.has(f.error)) return { ...base, copy: nonEmpty ?? 'Something went wrong. Try again.' };
       return { ...base, copy: FIXED_COPY[f.error] ?? nonEmpty ?? 'Something went wrong. Try again.' };
+  }
+}
+
+/** Top of a thread whose older history the account does not hold (design 5.1). */
+export const EARLIER_NOT_KEPT_NOTE =
+  'Earlier messages were not kept in your account. They may be on the machine that wrote them.';
+
+/** One row standing in for a run of messages the account no longer holds. */
+export function gapRowText(reason: ThreadGapReason, count: number): string {
+  const n = count === 1 ? '1 message' : `${count} messages`;
+  switch (reason) {
+    case 'deleted':
+      return `${n} deleted`;
+    case 'unreadable':
+      return `${n} could not be read`;
+    default:
+      return `${n} expired and ${count === 1 ? 'was' : 'were'} not kept`;
   }
 }

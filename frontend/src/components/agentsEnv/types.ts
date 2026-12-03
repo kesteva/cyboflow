@@ -16,6 +16,7 @@ export type AgentViewT = RO['persistentAgents']['listAgents'][number];
 export type ConnectionViewT = NonNullable<AgentViewT['connection']>;
 export type ThreadPageT = RO['persistentAgents']['getThread'];
 export type ThreadMessage = ThreadPageT['messages'][number];
+export type ThreadGapT = NonNullable<ThreadPageT['gaps']>[number];
 /** One thread as the rail and the header show it (a home thread's id is its agent's id). */
 export type ThreadSummaryT = RO['persistentAgents']['listThreads'][number];
 export type ThreadMemberT = ThreadSummaryT['members'][number];
