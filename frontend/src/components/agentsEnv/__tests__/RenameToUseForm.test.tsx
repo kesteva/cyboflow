@@ -21,9 +21,9 @@ import { RenameToUseForm } from '../RenameToUseForm';
 
 const agent = makeAgent({ handle: 'my-dot-1a2b', registration: 'handle_conflict' });
 
-function mount() {
+function mount(scope: 'account' | 'this_computer' = 'account') {
   const onClose = vi.fn();
-  render(<RenameToUseForm agent={agent} onClose={onClose} />);
+  render(<RenameToUseForm agent={agent} scope={scope} onClose={onClose} />);
   return { onClose, input: screen.getByTestId('rename-to-use-input'), submit: screen.getByTestId('rename-to-use-submit') };
 }
 
@@ -35,6 +35,17 @@ describe('RenameToUseForm', () => {
   it('says that renaming changes the cf/<handle>/ branch prefix', () => {
     mount();
     expect(screen.getByText(/changes this agent's cf\/<handle>\/ branch prefix/)).toBeInTheDocument();
+  });
+
+  it('says where the rename lands: all your computers, or this computer only', () => {
+    mount('account');
+    expect(screen.getByText(/branch prefix on all your computers/)).toBeInTheDocument();
+  });
+
+  it('a rename for this computer only says the other computers keep theirs', () => {
+    mount('this_computer');
+    expect(screen.getByText(/on this computer only\. Your other computers keep theirs\./)).toBeInTheDocument();
+    expect(screen.queryByText(/all your computers/)).toBeNull();
   });
 
   it('cannot be submitted empty, and fires nothing on its own', () => {

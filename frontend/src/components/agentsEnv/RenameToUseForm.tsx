@@ -9,14 +9,19 @@ import type { AgentViewT } from './types';
 const HANDLE_RULE_COPY = 'Use lowercase letters, digits and dashes (up to 32).';
 
 /**
- * "Rename to use": a new handle for an agent whose requested one another computer already holds. Nothing is renamed
- * until the user presses the button; the handle is also the agent's `cf/<handle>/` branch prefix.
+ * "Rename to use": a new handle for an agent that works under a stand-in. `scope` says where the rename lands:
+ * 'account' (the account keeps the agent under a stand-in, so every computer follows the new handle) or
+ * 'this_computer' (only another agent here holds the account's handle; the other computers keep theirs). Main
+ * decides the route from the agent itself; this only says it. Nothing is renamed until the user presses the
+ * button; the handle is also the agent's `cf/<handle>/` branch prefix.
  */
 export function RenameToUseForm({
   agent,
+  scope,
   onClose,
 }: {
   agent: AgentViewT;
+  scope: 'account' | 'this_computer';
   onClose: () => void;
 }): React.JSX.Element {
   const renameAgent = usePersistentAgentsStore((s) => s.renameAgent);
@@ -67,7 +72,11 @@ export function RenameToUseForm({
           setServerError(null);
         }}
         error={serverError ?? clientError ?? undefined}
-        helperText="Renaming changes this agent's cf/<handle>/ branch prefix. Branches already pushed keep the old one."
+        helperText={
+          scope === 'this_computer'
+            ? "Renaming changes this agent's cf/<handle>/ branch prefix on this computer only. Your other computers keep theirs. Branches already pushed keep the old one."
+            : "Renaming changes this agent's cf/<handle>/ branch prefix on all your computers. Branches already pushed keep the old one."
+        }
       />
       <div className="flex gap-2">
         <Button type="submit" size="sm" variant="primary" data-testid="rename-to-use-submit" loading={busy} disabled={!canSubmit}>

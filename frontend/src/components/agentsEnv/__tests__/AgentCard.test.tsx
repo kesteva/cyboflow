@@ -238,9 +238,31 @@ describe('AgentCard', () => {
 
     it('a conflicted agent shows the warning with the handle it asked for, and Rename to use', () => {
       render(<AgentCard agent={conflicted()} {...handlers()} />);
-      expect(screen.getByTestId('agent-handle-conflict')).toHaveTextContent('Another computer already uses cf/my-dot/.');
+      expect(screen.getByTestId('agent-handle-conflict')).toHaveTextContent('Another agent in your account already uses cf/my-dot/.');
       expect(screen.getByTestId('agent-handle-conflict')).toHaveTextContent('works as cf/my-dot-1a2b/ until you rename it');
       expect(screen.getByTestId('agent-rename-to-use')).toHaveTextContent('Rename to use');
+      fireEvent.click(screen.getByTestId('agent-rename-to-use'));
+      expect(screen.getByText(/branch prefix on all your computers/)).toBeInTheDocument();
+    });
+
+    it('an agent whose account handle another agent on this computer uses says so, and its rename is for this computer', () => {
+      const placeholder = makeAgent({
+        handle: 'scout-9f3c', accountHandle: 'scout', registration: 'local_placeholder', adopted: true,
+      });
+      render(<AgentCard agent={placeholder} {...handlers()} />);
+      const warning = screen.getByTestId('agent-handle-conflict');
+      expect(warning).toHaveTextContent('Another agent on this computer already uses cf/scout/.');
+      expect(warning).toHaveTextContent('Here this agent works as cf/scout-9f3c/ until you rename it.');
+      expect(warning).toHaveTextContent('The new name is for this computer only.');
+      expect(warning).not.toHaveTextContent('in your account');
+      fireEvent.click(screen.getByTestId('agent-rename-to-use'));
+      expect(screen.getByText(/on this computer only\. Your other computers keep theirs\./)).toBeInTheDocument();
+    });
+
+    it('the account handle is named even when the local handle is not a stand-in of it', () => {
+      // Renamed to "scout" on another computer while this one keeps "muse" (another agent here has "scout").
+      render(<AgentCard agent={makeAgent({ handle: 'muse', accountHandle: 'scout', registration: 'local_placeholder' })} {...handlers()} />);
+      expect(screen.getByTestId('agent-handle-conflict')).toHaveTextContent('already uses cf/scout/. Here this agent works as cf/muse/');
     });
 
     it('a normal agent has neither the warning nor the action', () => {

@@ -102,6 +102,7 @@ export function makeAgent(over: Partial<AgentViewT> = {}): AgentViewT {
     lastSwitchError: null,
     retiredConnections: [],
     registration: 'ok',
+    accountHandle: null,
     adopted: false,
     ...over,
   };

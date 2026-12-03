@@ -20,6 +20,8 @@
  * - renameAgent() checks the handle and that no other agent on this machine uses it, renames the agent in the
  *   directory (PATCH /agents/:id; a handle taken there is refused as HandleTakenError), then on this machine.
  *   An agent never registered is renamed on this machine only; its registration then asks for the new handle.
+ *   So is an agent whose account handle only clashes with another agent on this machine (a local placeholder):
+ *   the account's handle is fine on every other computer, so renaming it there would be wrong.
  *
  * Every call is pinned to the identity read when the work started, and a result that comes back after another
  * identity signed in is dropped.
@@ -28,6 +30,7 @@ import { randomUUID } from 'node:crypto';
 import { PERSISTENT_AGENT_HANDLE_RE } from '../../../../../shared/types/persistentAgents';
 import { isAgentHandle, type DirectoryAgentView } from '../../../../../shared/types/relayProtocol';
 import type { LoggerLike } from '../../../orchestrator/types';
+import { agentRegistration } from '../../../orchestrator/persistentAgents/rows';
 import type { AgentToRegister, PersistentAgentStore } from '../../../orchestrator/persistentAgents/persistentAgentStore';
 import { AgentNotFoundError, HandleTakenError, InvalidAgentInputError } from '../errors';
 import { ConnectorError } from '../connectorErrors';
@@ -222,6 +225,12 @@ export class DirectorySync {
     if ((row.directory_state ?? 'local') === 'local') {
       await store.renameAgentHandle(null, agentId, { handle });
       return { handle, relayHandle: null };
+    }
+    if (agentRegistration(row) === 'local_placeholder') {
+      // A clash with another agent on this machine only: the rename stays here.
+      await store.renameAgentHandle(null, agentId, { handle });
+      this.deps.logger.info('[persistent-agents] agent renamed on this computer', { agentId });
+      return { handle, relayHandle: row.relay_handle ?? null };
     }
     const gate = this.gate();
     if (!gate.ok) {

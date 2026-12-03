@@ -69,7 +69,7 @@ import {
   toPostStateOrNull,
   toRecordKind,
   toSenderKind,
-  agentHandleConflict,
+  agentRegistration,
   toSkipReason,
   toThreadBand,
   type AgentRow,
@@ -249,7 +249,8 @@ export function buildAgentView(input: AgentViewInput, lookup: ConnectorLookup): 
     pendingSwitch,
     lastSwitchError: input.connections.lastSwitchError,
     retiredConnections,
-    registration: agentHandleConflict(input.agent) ? 'handle_conflict' : 'ok',
+    registration: agentRegistration(input.agent),
+    accountHandle: input.agent.relay_handle ?? null,
     adopted: input.agent.directory_state === 'adopted',
   };
 }

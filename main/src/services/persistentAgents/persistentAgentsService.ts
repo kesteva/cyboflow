@@ -586,7 +586,10 @@ export class PersistentAgentsService implements PersistentAgentsFacade {
     await this.deps.connections.archive(input.agentId);
   }
 
-  /** "Rename to use": the agent's new handle, in the account directory first and then on this computer. */
+  /**
+   * "Rename to use": the agent's new handle, in the account directory first and then on this computer; for a
+   * clash with another agent on this computer only (a local placeholder), on this computer alone.
+   */
   async renameAgent(input: RenameAgentInput): Promise<{ handle: string; relayHandle: string | null }> {
     this.guard();
     return this.threadWorkers().directory.renameAgent(input.agentId, input.handle);

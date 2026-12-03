@@ -22,19 +22,21 @@ import {
 } from '../../../../../shared/types/relayProtocol';
 import { PERSISTENT_AGENT_HANDLE_RE, isOneOf } from '../../../../../shared/types/persistentAgents';
 import { AgentNotFoundError, HandleTakenError, InvalidAgentInputError } from '../errors';
-import { parseRemote, type AgentRow, type ConnectionRow, type ThreadsIdentity } from '../rows';
+import {
+  HANDLE_CONFLICT_COPY,
+  HANDLE_PLACEHOLDER_COPY,
+  parseRemote,
+  type AgentRow,
+  type ConnectionRow,
+  type ThreadsIdentity,
+} from '../rows';
 import { MAX_ERROR_CHARS, a, failSwapInTxn, mergeRemoteJson, type StoreCore } from './storeCore';
 import { ensureHomeThreadInTxn } from './threadWrites';
 import { cut } from './sanitize';
 import { getAgentRow, getSwapTarget } from './reads';
 import { REPLACE_LOST_COPY, THREADS_REPLACE_FROM } from './lifecycleWrites';
 
-/** Shown on an adopted agent whose directory handle another agent on this machine already uses. */
-export const HANDLE_PLACEHOLDER_COPY =
-  'Another agent on this computer already uses this handle. Rename this agent to use it here.';
-
-/** Shown on an agent the directory registered under a provisional handle. */
-export const HANDLE_CONFLICT_COPY = 'Another agent in your account already uses this handle. Rename this agent to use it.';
+export { HANDLE_CONFLICT_COPY, HANDLE_PLACEHOLDER_COPY };
 
 /** A local agent the account directory does not know yet, with what POST /agents needs. */
 export interface AgentToRegister {
@@ -114,7 +116,11 @@ export function writeDirectoryEntryInTxn(
             relay_handle = COALESCE(?, relay_handle),
             directory_state = CASE WHEN directory_state = 'adopted' THEN 'adopted' WHEN ? = 1 THEN 'handle_conflict'
                                    ELSE 'registered' END,
-            directory_error = CASE WHEN ? = 1 THEN ? WHEN COALESCE(?, relay_handle) IS NOT handle THEN ? ELSE NULL END,
+            directory_error = CASE WHEN ? = 1 THEN ?
+                                   WHEN COALESCE(?, relay_handle) IS NOT handle
+                                    AND (directory_error IS NOT NULL OR relay_handle IS NULL
+                                         OR COALESCE(?, relay_handle) IS NOT relay_handle) THEN ?
+                                   ELSE NULL END,
             registered_at = COALESCE(registered_at, ?), updated_at = ?
       WHERE id = ?`,
   ).run(
@@ -122,7 +128,8 @@ export function writeDirectoryEntryInTxn(
     isGeneration(view.generation) ? view.generation : null, isGeneration(view.generation) ? view.generation : null,
     isAgentHandle(view.handle) ? view.handle : null,
     conflict ? 1 : 0, conflict ? 1 : 0, HANDLE_CONFLICT_COPY,
-    isAgentHandle(view.handle) ? view.handle : null, HANDLE_PLACEHOLDER_COPY, now, now, row.id,
+    isAgentHandle(view.handle) ? view.handle : null, isAgentHandle(view.handle) ? view.handle : null,
+    HANDLE_PLACEHOLDER_COPY, now, now, row.id,
   );
   return true;
 }
@@ -161,8 +168,10 @@ export function recordAgentDirectoryError(core: StoreCore, agentId: string, mess
 
 /**
  * Rename an agent on this machine. `relay` is the directory entry the rename was accepted with (PATCH
- * /agents/:id answered), so the directory's handle and generation are recorded with it; without it (an agent
- * never registered) only the local handle changes. Refuses a malformed handle or one another local agent uses.
+ * /agents/:id answered), so the directory's handle and generation are recorded with it. Without it only the
+ * local handle changes: an agent never registered, or one whose account handle another local agent uses (a local
+ * placeholder), whose rename stays here; the handle the user picks then settles it (its reason is cleared).
+ * Refuses a malformed handle or one another local agent uses.
  */
 export function renameAgentHandle(
   core: StoreCore, identity: ThreadsIdentity | null, agentId: string,
@@ -176,7 +185,11 @@ export function renameAgentHandle(
     if (!row) throw new AgentNotFoundError(agentId);
     if (isHandleTakenLocally(core, input.handle, agentId)) throw new HandleTakenError(input.handle);
     const now = core.iso();
-    core.stmt('UPDATE persistent_agents SET handle = ?, updated_at = ? WHERE id = ?').run(input.handle, now, agentId);
+    core.stmt(
+      `UPDATE persistent_agents
+          SET handle = ?, directory_error = CASE WHEN relay_handle IS NULL THEN directory_error ELSE NULL END, updated_at = ?
+        WHERE id = ?`,
+    ).run(input.handle, now, agentId);
     if (input.relay && identity) {
       const fresh = getAgentRow(core, agentId) ?? row;
       writeDirectoryEntryInTxn(core, identity, fresh, input.relay, now);

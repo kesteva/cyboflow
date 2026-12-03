@@ -463,10 +463,15 @@ export interface AgentView {
    *  remote_revoke_attempts >= REVOKE_SURFACE_AFTER; oldest first. [] normally. */
   retiredConnections: RetiredConnectionView[];
   /**
-   * 'handle_conflict': another agent in the account already holds the handle this agent asked for, so it works under
-   * a stand-in handle until the user renames it ("Rename to use"). Never renamed automatically.
+   * Why this agent needs a new handle ("Rename to use"); never renamed automatically.
+   * - 'handle_conflict': another agent in the account already holds the handle this agent asked for, so the account
+   *   keeps it under a stand-in handle. Renaming goes to the account, for every computer.
+   * - 'local_placeholder': the account's handle (`accountHandle`) is fine, but another agent on this computer
+   *   already uses it, so here it works under a stand-in. Renaming stays on this computer.
    */
-  registration: 'ok' | 'handle_conflict';
+  registration: 'ok' | 'handle_conflict' | 'local_placeholder';
+  /** The agent's handle in the account; null before it is registered. */
+  accountHandle: string | null;
   /** Adopted from another computer of the account: no pairing here, its connection is a read-only mirror. */
   adopted: boolean;
 }

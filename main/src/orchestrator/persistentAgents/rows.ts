@@ -504,15 +504,40 @@ export const toRecordKind = (v: unknown, logger?: LoggerLike): ThreadRecordKind 
   narrow(THREAD_RECORD_KINDS, v, 'system', 'thread_message.record_kind', logger);
 export const toDirectoryState = (v: unknown, logger?: LoggerLike): AgentDirectoryState =>
   narrow(AGENT_DIRECTORY_STATES, v, 'local', 'agent.directory_state', logger);
+/** Shown on an agent whose account handle another agent on this machine already uses (a local placeholder). */
+export const HANDLE_PLACEHOLDER_COPY =
+  'Another agent on this computer already uses this handle. Rename this agent to use it here.';
+
+/** Shown on an agent the directory registered under a provisional handle. */
+export const HANDLE_CONFLICT_COPY = 'Another agent in your account already uses this handle. Rename this agent to use it.';
+
 /**
- * The agent is not usable under one handle: the account directory stored it under a provisional handle (its
- * requested one was taken there), or this machine uses another handle for it than the directory does (a
- * placeholder, because the directory's handle is taken by another agent on this machine). The user renames it.
+ * Why an agent needs a new handle, if it does. Two different cases, fixed in different places:
+ * - 'handle_conflict': the account directory stored it under a provisional handle, because another agent of the
+ *   account holds the one it asked for. Account-wide: its rename goes to the directory.
+ * - 'local_placeholder': the directory's handle is fine, but another agent on THIS machine already uses it, so
+ *   it works here under a placeholder (an adopted agent, or a rename made on another computer that this machine
+ *   could not follow). Local only: its rename stays on this machine and never renames it for the other
+ *   computers. Once renamed here (directory_error cleared), a local handle that differs from the account's is the
+ *   user's choice and is no longer flagged, until the account's handle changes again.
  */
-export function agentHandleConflict(row: Pick<AgentRow, 'handle' | 'directory_state' | 'relay_handle'>): boolean {
-  if (row.directory_state === 'handle_conflict') return true;
+export type AgentRegistration = 'ok' | 'handle_conflict' | 'local_placeholder';
+
+export function agentRegistration(
+  row: Pick<AgentRow, 'handle' | 'directory_state' | 'relay_handle' | 'directory_error'>,
+): AgentRegistration {
+  // An adopted agent stays 'adopted'; its directory conflict is recorded by its reason alone.
+  if (row.directory_state === 'handle_conflict' || row.directory_error === HANDLE_CONFLICT_COPY) return 'handle_conflict';
   const relay = row.relay_handle ?? null;
-  return relay !== null && relay !== row.handle;
+  if (relay !== null && relay !== row.handle && (row.directory_error ?? null) !== null) return 'local_placeholder';
+  return 'ok';
+}
+
+/** The agent needs a new handle, of either kind (see {@link agentRegistration}). */
+export function agentHandleConflict(
+  row: Pick<AgentRow, 'handle' | 'directory_state' | 'relay_handle' | 'directory_error'>,
+): boolean {
+  return agentRegistration(row) !== 'ok';
 }
 export const toRangeKind = (v: unknown, logger?: LoggerLike): ThreadRangeKind =>
   narrow(THREAD_RANGE_KINDS, v, 'gap', 'thread_range.kind', logger);

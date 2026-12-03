@@ -180,13 +180,19 @@ export function AgentCard({
         </span>
       </div>
 
-      {agent.registration === 'handle_conflict' && (
+      {agent.registration !== 'ok' && (
         <div role="status" data-testid="agent-handle-conflict" className="flex flex-col gap-1.5 text-[11px] text-status-warning">
           <span className="break-words">
-            {`Another computer already uses cf/${requestedHandle(agent.handle)}/. This agent works as cf/${agent.handle}/ until you rename it.`}
+            {agent.registration === 'local_placeholder'
+              ? `Another agent on this computer already uses cf/${agent.accountHandle ?? requestedHandle(agent.handle)}/. Here this agent works as cf/${agent.handle}/ until you rename it. The new name is for this computer only.`
+              : `Another agent in your account already uses cf/${requestedHandle(agent.handle)}/. This agent works as cf/${agent.handle}/ until you rename it.`}
           </span>
           {renaming ? (
-            <RenameToUseForm agent={agent} onClose={() => setRenaming(false)} />
+            <RenameToUseForm
+              agent={agent}
+              scope={agent.registration === 'local_placeholder' ? 'this_computer' : 'account'}
+              onClose={() => setRenaming(false)}
+            />
           ) : (
             <span>
               <Button size="sm" variant="secondary" data-testid="agent-rename-to-use" onClick={() => setRenaming(true)}>

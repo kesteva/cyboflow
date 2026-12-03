@@ -12,7 +12,7 @@ import {
   type ConnectorLookup,
   type ViewConnector,
 } from '../views';
-import type { AgentRow, ConnectionRow, MessageRow, UsageRow } from '../rows';
+import { HANDLE_CONFLICT_COPY, HANDLE_PLACEHOLDER_COPY, type AgentRow, type ConnectionRow, type MessageRow, type UsageRow } from '../rows';
 import { BRIDGE_FIXTURE_DEFINITION } from '../../../../../shared/types/__tests__/persistentAgentsFixtures';
 import type { AgentView, ConnectorAvailability } from '../../../../../shared/types/persistentAgents';
 
@@ -122,12 +122,21 @@ describe('buildAgentView', () => {
       agent: { ...agent, ...over }, connections: { current: connRow(), swap: null, retired: [], lastSwitchError: null },
       unreadCount: 0, lastMessageAt: null, credentials: new Map(),
     }, lookupWith());
-    expect(view({})).toMatchObject({ registration: 'ok', adopted: false });
-    expect(view({ directory_state: 'registered', relay_handle: agent.handle })).toMatchObject({ registration: 'ok', adopted: false });
-    // The directory stored the agent under a stand-in handle.
-    expect(view({ directory_state: 'handle_conflict' })).toMatchObject({ registration: 'handle_conflict', adopted: false });
-    // This computer uses another handle than the directory does (a local placeholder).
-    expect(view({ directory_state: 'adopted', relay_handle: 'other-handle' })).toMatchObject({ registration: 'handle_conflict', adopted: true });
+    expect(view({})).toMatchObject({ registration: 'ok', accountHandle: null, adopted: false });
+    expect(view({ directory_state: 'registered', relay_handle: agent.handle })).toMatchObject({ registration: 'ok', accountHandle: agent.handle, adopted: false });
+    // The directory stored the agent under a stand-in handle: account-wide.
+    expect(view({ directory_state: 'handle_conflict', relay_handle: `${agent.handle}-1a2b`, directory_error: HANDLE_CONFLICT_COPY }))
+      .toMatchObject({ registration: 'handle_conflict', adopted: false });
+    // An adopted agent the directory holds under a stand-in: still the account's conflict.
+    expect(view({ directory_state: 'adopted', relay_handle: agent.handle, directory_error: HANDLE_CONFLICT_COPY }))
+      .toMatchObject({ registration: 'handle_conflict', adopted: true });
+    // This computer uses another handle than the directory does because another agent here has it: local only.
+    expect(view({ directory_state: 'adopted', relay_handle: 'other-handle', directory_error: HANDLE_PLACEHOLDER_COPY }))
+      .toMatchObject({ registration: 'local_placeholder', accountHandle: 'other-handle', adopted: true });
+    expect(view({ directory_state: 'registered', relay_handle: 'other-handle', directory_error: HANDLE_PLACEHOLDER_COPY }))
+      .toMatchObject({ registration: 'local_placeholder', adopted: false });
+    // Renamed here on purpose (its reason cleared): a local handle of the user's choosing.
+    expect(view({ directory_state: 'adopted', relay_handle: 'other-handle', directory_error: null })).toMatchObject({ registration: 'ok', adopted: true });
     expect(view({ directory_state: 'adopted', relay_handle: agent.handle })).toMatchObject({ registration: 'ok', adopted: true });
   });
 
@@ -135,7 +144,7 @@ describe('buildAgentView', () => {
     const mk = (id: string, createdAt: string, lastMessageAt: string | null): AgentView => ({
       id, handle: id, displayName: id, vendor: 'other', githubLogin: null, archivedAt: null, createdAt, unreadCount: 0,
       lastMessageAt, connection: null, pendingSwitch: null, lastSwitchError: null, retiredConnections: [],
-      registration: 'ok', adopted: false,
+      registration: 'ok', accountHandle: null, adopted: false,
     });
     const out = sortAgentViews([
       mk('old', '2026-10-01T00:00:00.000Z', null),

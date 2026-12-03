@@ -5,7 +5,7 @@
  * a local handle collision gets a placeholder handle; one entry that cannot be applied never stalls the feed.
  */
 import { afterEach, describe, expect, it } from 'vitest';
-import { agentHandleConflict } from '../../../../orchestrator/persistentAgents/rows';
+import { agentHandleConflict, agentRegistration } from '../../../../orchestrator/persistentAgents/rows';
 import { FakeThreadsRelay } from '../../connectors/bridge/__tests__/fakeThreadsRelay';
 import { AgentLifecycle } from '../agentLifecycle';
 import { DirectorySync } from '../directorySync';
@@ -110,7 +110,7 @@ describe('directory adoption', () => {
     expect(b.store.getAgentRow(agent.agentId)?.display_name).toBe('Muse Two');
   });
 
-  it('a local handle collision yields a placeholder that needs a rename; renaming it renames it everywhere', async () => {
+  it('a local handle collision yields a placeholder that needs a rename here; the rename stays on this computer', async () => {
     const { relay, a, b } = await twoMachines();
     // B already uses "muse" for an agent of another account.
     await seedLocalAgent(b, relay, { displayName: 'Muse', accountId: 'acct_other' });
@@ -121,16 +121,62 @@ describe('directory adoption', () => {
     expect(row.relay_handle).toBe('muse');
     expect(row.directory_state).toBe('adopted');
     expect(agentHandleConflict(row)).toBe(true);
+    expect(agentRegistration(row)).toBe('local_placeholder');
     expect(row.directory_error).toMatch(/Rename/);
     // A later report keeps the placeholder and its reason.
     await a.device.patchAgent(agent.agentId, { clientOpId: op('pa'), name: 'Muse!' });
     await b.feed.runNow();
     expect(b.store.getAgentRow(agent.agentId)).toMatchObject({ handle: row.handle, directory_error: row.directory_error });
-    // Rename to use, on B: the directory takes the new handle and A follows it.
-    await directoryOf(b).renameAgent(agent.agentId, 'muse-b');
-    expect(agentHandleConflict(b.store.getAgentRow(agent.agentId)!)).toBe(false);
+    // Rename to use, on B: only B's handle changes. Nothing goes to the account, so A (which owns "muse") keeps it.
+    const from = relay.requests.length;
+    expect(await directoryOf(b).renameAgent(agent.agentId, 'muse-b')).toEqual({ handle: 'muse-b', relayHandle: 'muse' });
+    expect(relay.requests.slice(from).filter((r) => r.route === 'patchAgent')).toEqual([]);
+    const renamed = b.store.getAgentRow(agent.agentId)!;
+    expect(renamed).toMatchObject({ handle: 'muse-b', relay_handle: 'muse', directory_error: null });
+    expect(agentHandleConflict(renamed)).toBe(false);
+    // Later reports keep B's choice: no new rename asked for while the account's handle stays the same.
+    await a.device.patchAgent(agent.agentId, { clientOpId: op('pa'), name: 'Muse again' });
+    await b.feed.runNow();
+    expect(agentRegistration(b.store.getAgentRow(agent.agentId)!)).toBe('ok');
     await a.feed.runNow();
-    expect(a.store.getAgentRow(agent.agentId)).toMatchObject({ handle: 'muse-b', relay_handle: 'muse-b' });
+    expect(a.store.getAgentRow(agent.agentId)).toMatchObject({ handle: 'muse', relay_handle: 'muse' });
+  });
+
+  it('a rename on another computer to a handle this computer uses asks for a rename here, which stays here', async () => {
+    const { relay, a, b } = await twoMachines();
+    await seedLocalAgent(b, relay, { displayName: 'Scout', accountId: 'acct_other' });
+    const agent = await agentOnA(relay, a);
+    await b.feed.runNow();
+    expect(agentRegistration(b.store.getAgentRow(agent.agentId)!)).toBe('ok');
+    // A renames the agent in the account to "scout", which B already uses for another agent.
+    await directoryOf(a).renameAgent(agent.agentId, 'scout');
+    await b.feed.runNow();
+    const row = b.store.getAgentRow(agent.agentId)!;
+    expect(row).toMatchObject({ handle: 'muse', relay_handle: 'scout' });
+    expect(agentRegistration(row)).toBe('local_placeholder');
+    const from = relay.requests.length;
+    await directoryOf(b).renameAgent(agent.agentId, 'scout-b');
+    expect(relay.requests.slice(from).filter((r) => r.route === 'patchAgent')).toEqual([]);
+    expect(agentRegistration(b.store.getAgentRow(agent.agentId)!)).toBe('ok');
+    await a.feed.runNow();
+    expect(a.store.getAgentRow(agent.agentId)?.handle).toBe('scout');
+  });
+
+  it('an adopted agent the account holds under a stand-in handle is the account\'s conflict: its rename goes to the account', async () => {
+    const { relay, a, b } = await twoMachines();
+    // "muse" is taken in the account by an agent registered first from B.
+    await agentOnA(relay, b, 'Muse');
+    const ours = await agentOnA(relay, a, 'Muse');
+    await b.feed.runNow();
+    const row = b.store.getAgentRow(ours.agentId)!;
+    expect(row.directory_state).toBe('adopted');
+    expect(row.relay_handle).toMatch(/^muse-[0-9a-f]{4}$/);
+    expect(agentRegistration(row)).toBe('handle_conflict');
+    await directoryOf(b).renameAgent(ours.agentId, 'muse-two');
+    expect(relay.requests.filter((r) => r.route === 'patchAgent')).toHaveLength(1);
+    expect(agentRegistration(b.store.getAgentRow(ours.agentId)!)).toBe('ok');
+    await a.feed.runNow();
+    expect(a.store.getAgentRow(ours.agentId)).toMatchObject({ handle: 'muse-two', relay_handle: 'muse-two' });
   });
 
   it('a provisional handle from registration is never followed on its own', async () => {
