@@ -199,6 +199,23 @@ describe('applyThreadHistoryPage', () => {
   });
 });
 
+describe('applyThreadHistoryPage with seedSync', () => {
+  it('starts thread sync above a first page from the head, only while nothing was synced', async () => {
+    await store.applyThreadHistoryPage(IDENTITY, G1, {
+      threadId: G1, epoch: 1, records: [recordView(G1, 9), recordView(G1, 10)], gaps: [{ fromSeq: 11, toSeq: 11, reason: 'expired' }], more: true,
+    }, { epoch: 1, seedSync: true });
+    expect(store.getThreadRow(G1)?.synced_seq).toBe(11);
+    await store.applyThreadHistoryPage(IDENTITY, G1, {
+      threadId: G1, epoch: 1, records: [recordView(G1, 20)], gaps: [], more: true,
+    }, { epoch: 1, seedSync: true });
+    expect(store.getThreadRow(G1)?.synced_seq).toBe(11);
+    await store.applyThreadHistoryPage(IDENTITY, AGENT_A, {
+      threadId: AGENT_A, epoch: 1, records: [recordView(AGENT_A, 4)], gaps: [], more: true,
+    }, { epoch: 1 });
+    expect(store.getThreadRow(AGENT_A)?.synced_seq).toBe(0);
+  });
+});
+
 describe('getThreadMessagePage: the order key is decided in the read', () => {
   it('pre-cut-over rows, then records by seq then epoch, a stopped post frozen where it was, then pending posts in insert order', async () => {
     insertLegacy('l2', G1, 2);

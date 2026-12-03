@@ -467,8 +467,9 @@ export class PersistentAgentStore {
     return threadSyncWrites.applyThreadSyncPage(this.core, identity, threadId, page, expected);
   }
 
+  /** expected.seedSync: a first page from the head of a never-synced thread; thread sync then starts above it. */
   applyThreadHistoryPage(
-    identity: ThreadsIdentity, threadId: string, page: ThreadHistoryPage, expected: { epoch: number },
+    identity: ThreadsIdentity, threadId: string, page: ThreadHistoryPage, expected: { epoch: number; seedSync?: boolean },
   ): Promise<threadSyncWrites.ThreadPageApplyResult> {
     return threadSyncWrites.applyHistoryPage(this.core, identity, threadId, page, expected);
   }

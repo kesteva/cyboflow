@@ -109,6 +109,11 @@ export interface ThreadFeedDeps {
   hasPendingPosts?: (identity: ThreadsIdentity) => boolean;
   /** After a run that applied a snapshot or feed rows (the post outbox's cue: an epoch it can claim under). */
   onApplied?: (e: ThreadFeedApplied) => void;
+  /**
+   * The history pager: an opened thread this machine never synced gets its newest page first, and thread sync
+   * then starts above it (older records come by request). Without it, sync starts at the thread's first record.
+   */
+  history?: { ensureNewest(threadId: string): Promise<unknown> };
 }
 
 export type ThreadFeedRunResult =
@@ -501,6 +506,10 @@ export class ThreadFeed {
     let changed = false;
     for (const listed of store.listThreadRows(identity)) {
       if (listed.opened_at === null || listed.deleted_at !== null || !threadNeedsSync(listed)) continue;
+      if (this.deps.history && listed.synced_seq === 0 && (listed.head_seq ?? 0) > 0) {
+        await this.deps.history.ensureNewest(listed.id);
+        live();
+      }
       for (let pages = 0; pages < SYNC_MAX_PAGES_PER_THREAD; pages++) {
         const fs = store.getThreadsFeedState(identity);
         const t = store.getThreadRow(listed.id);

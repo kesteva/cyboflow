@@ -14,6 +14,7 @@ import { FakeThreadsRelay, type FakeThreadsDevice } from '../../connectors/bridg
 import { makeThreadsTestDb } from '../../__tests__/threadsFixtures';
 import { ThreadFeed, type ThreadFeedDeps } from '../threadFeed';
 import { PostOutbox, type PostOutboxDeps } from '../postOutbox';
+import { HistoryPager } from '../historyPager';
 
 export const AGENT_A = '11111111-2222-4333-8444-555555555555';
 export const AGENT_B = '66666666-7777-4888-9999-aaaaaaaaaaaa';
@@ -94,6 +95,7 @@ export interface Machine {
   env: { running: boolean; killed: boolean; doorbellOpen: boolean };
   feed: ThreadFeed;
   outbox: PostOutbox;
+  pager: HistoryPager;
 }
 
 let machineNo = 0;
@@ -107,7 +109,7 @@ export function inertTimer(): ReturnType<typeof setInterval> {
 
 export function makeMachine(
   relay: FakeThreadsRelay, clock: SharedClock,
-  opts: { name?: string; feed?: Partial<ThreadFeedDeps>; outbox?: Partial<PostOutboxDeps> } = {},
+  opts: { name?: string; feed?: Partial<ThreadFeedDeps>; outbox?: Partial<PostOutboxDeps>; pagerSeedsSync?: boolean } = {},
 ): Machine {
   const { raw, db } = makeThreadsTestDb();
   machineNo += 1;
@@ -119,6 +121,14 @@ export function makeMachine(
   const logger = new SpyLogger();
   const seamErrors: Array<{ seam: string; err: unknown }> = [];
   const env = { running: true, killed: false, doorbellOpen: false };
+  const pager = new HistoryPager({
+    store,
+    transport: switcher.transport,
+    isRunning: () => env.running,
+    isThreadsKilled: () => env.killed,
+    logger,
+    captureSeamError: (seam, err) => { seamErrors.push({ seam, err }); },
+  });
   const feed = new ThreadFeed({
     store,
     transport: switcher.transport,
@@ -132,6 +142,7 @@ export function makeMachine(
     captureSeamError: (seam, err) => { seamErrors.push({ seam, err }); },
     doorbellOpen: () => env.doorbellOpen,
     hasPendingPosts: (identity) => store.hasPendingThreadPosts(identity),
+    ...(opts.pagerSeedsSync ? { history: pager } : {}),
     ...opts.feed,
   });
   const outbox = new PostOutbox({
@@ -151,7 +162,7 @@ export function makeMachine(
   });
   return {
     name: tag, raw, store, device, switcher, transport: switcher.transport,
-    identity: { origin: relay.origin, accountId: relay.accountId }, logger, seamErrors, env, feed, outbox,
+    identity: { origin: relay.origin, accountId: relay.accountId }, logger, seamErrors, env, feed, outbox, pager,
   };
 }
 

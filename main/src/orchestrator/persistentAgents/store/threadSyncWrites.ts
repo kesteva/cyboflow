@@ -125,9 +125,16 @@ export function applyThreadSyncPage(
   });
 }
 
-/** One page of GET /threads/:id/messages (backward): its records and gaps, checked against the epoch. */
+/**
+ * One page of GET /threads/:id/messages (backward): its records and gaps, checked against the epoch.
+ *
+ * `seedSync`: the page was asked from the head (no beforeSeq) for a thread this machine has never synced, so
+ * thread sync starts above it instead of from the thread's first record (recent first, older pages on demand).
+ * The sync position moves only while it is still 0.
+ */
 export function applyHistoryPage(
-  core: StoreCore, identity: ThreadsIdentity, threadId: string, page: ThreadHistoryPage, expected: { epoch: number },
+  core: StoreCore, identity: ThreadsIdentity, threadId: string, page: ThreadHistoryPage,
+  expected: { epoch: number; seedSync?: boolean },
 ): Promise<ThreadPageApplyResult> {
   return core.write<ThreadPageApplyResult>(THREADS_QUEUE, () => {
     if (page.threadId !== threadId || page.epoch !== expected.epoch || !Array.isArray(page.records) || !Array.isArray(page.gaps)) {
@@ -137,6 +144,13 @@ export function applyHistoryPage(
     if (!('id' in t)) return { result: t, emits: [] };
     const now = core.iso();
     const applied = applyRecordsAndGaps(core, identity, t, expected.epoch, page.records, page.gaps, now);
+    if (expected.seedSync && t.synced_seq === 0) {
+      const top = Math.max(0, ...page.records.map((r) => r.seq), ...page.gaps.map((g) => g.toSeq));
+      if (Number.isSafeInteger(top) && top > 0) {
+        core.stmt('UPDATE persistent_agent_threads SET synced_seq = ?, updated_at = ? WHERE id = ? AND synced_seq = 0')
+          .run(top, now, threadId);
+      }
+    }
     const touches = new ThreadTouches();
     if (applied.messageIds.length > 0 || applied.removedIds.length > 0) touches.touch(t, [...applied.messageIds, ...applied.removedIds]);
     return {
