@@ -17,9 +17,11 @@
  *   into a group thread the agent is a current member of, addressing only the members the user names. Cyboflow
  *   cloud appends one new record there, sent by the agent and marked moved by the user, and re-checks the agent's
  *   membership in the same step; the message stays in the home thread. Moving is a user act, so it opens a round.
+ *   The clientOpId is derived from the message, the target and the members named, so moving the same message to the
+ *   same thread for the same members again (a double click, a click after a lost answer) appends nothing new.
  * - Continue (design 6.3): releases a paused thread by opening the next round, naming the round this machine shows
  *   so a second machine (or a retry under a new id) cannot open two; a thread shown neither paused nor holding
- *   anything is left alone. The desktop never computes the turn budget: rounds, turns used, the pause and what is
+ *   anything is left alone. One Continue per thread is out at a time from this machine. The desktop never computes the turn budget: rounds, turns used, the pause and what is
  *   held are mirrored from cyboflow cloud.
  * - Rename, archive, turn limit: PATCH with a clientOpId reused by every retry of one action. The answer is stored
  *   only if the feed did not move while the call was out (another computer's newer change may have landed), else
@@ -35,7 +37,7 @@
  * change need the entitlement; deletes are admitted without it (the lifecycle gate). Every call is pinned to the
  * signed-in identity, and only that account's threads are touched.
  */
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import type { LoggerLike } from '../../../orchestrator/types';
 import type { PersistentAgentStore } from '../../../orchestrator/persistentAgents/persistentAgentStore';
 import { toDeleteLedgerState, type ThreadRow, type ThreadsIdentity } from '../../../orchestrator/persistentAgents/rows';
@@ -102,6 +104,17 @@ export function mintThreadId(bytes: Buffer = randomBytes(16)): string {
 /** The clientOpId of the create of `threadId` (stable, so every retry of the create is a repeat). */
 export function createThreadOpId(threadId: string): string {
   return `ct:${threadId}`;
+}
+
+/**
+ * The clientOpId of moving record `sourceRecordId` into `targetThreadId` addressing `mentions` (stable, so a second
+ * click on the same move, or a click again after an answer was lost, is a repeat: cyboflow cloud answers with the
+ * record the first one appended instead of appending, and waking every member, a second time). The mentions are in
+ * it as a short hash of the sorted ids: moving the same message to the same thread for other members is a new act.
+ */
+export function moveRecordOpId(sourceRecordId: string, targetThreadId: string, mentions: readonly string[]): string {
+  const addressed = createHash('sha256').update([...mentions].sort().join(',')).digest('hex').slice(0, 16);
+  return `mv:${sourceRecordId}:${targetThreadId}:${addressed}`;
 }
 
 /** What each join choice shares with the new member (SHARE_LAST_OPTIONS on the wire). */
@@ -186,6 +199,11 @@ function validTurnLimit(v: number | undefined): boolean {
 }
 
 export class ThreadManagement {
+  /** A Continue on its way per thread: a second click while it is out waits for the same answer (one request). */
+  private readonly continuing = new Map<string, Promise<AgentThreadContinueOutcome>>();
+  /** The last round this machine opened per thread, with its outcome (to recognise its own round in a refusal). */
+  private readonly continued = new Map<string, AgentThreadContinueOutcome>();
+
   constructor(private readonly deps: ThreadManagementDeps) {}
 
   private opId(prefix: string): string {
@@ -402,7 +420,7 @@ export class ThreadManagement {
     if (!mentions.every((m) => members.includes(m))) throw new InvalidAgentInputError('Mention only agents in that thread.');
     const recordId = source.record_id;
     const expect = this.expectation(identity);
-    const clientOpId = this.opId('mv');
+    const clientOpId = moveRecordOpId(recordId, target.id, mentions);
     let res;
     try {
       res = await this.send(expect, (e) => this.deps.transport.moveRecord(target.id, { clientOpId, sourceRecordId: recordId, mentions, ...e }, call));
@@ -422,10 +440,23 @@ export class ThreadManagement {
    * Continue a paused thread: the next round opens and what the last one held is released as a digest. Names the
    * round this machine shows; another machine that continued first makes it refuse (the feed then shows the new
    * round). A thread this machine shows neither paused nor holding anything is left alone (continued: false).
+   * A second click while a Continue for the thread is out gets the same answer; one that comes after this machine's
+   * own Continue answered, but before this machine stored the round it opened, gets that outcome again instead of
+   * the "continued on another computer" refusal.
    */
-  async continueRound(input: { threadId: string }): Promise<AgentThreadContinueOutcome> {
+  continueRound(input: { threadId: string }): Promise<AgentThreadContinueOutcome> {
+    const inFlight = this.continuing.get(input.threadId);
+    if (inFlight) return inFlight;
+    const p = this.continueOnce(input.threadId).finally(() => {
+      if (this.continuing.get(input.threadId) === p) this.continuing.delete(input.threadId);
+    });
+    this.continuing.set(input.threadId, p);
+    return p;
+  }
+
+  private async continueOnce(threadId: string): Promise<AgentThreadContinueOutcome> {
     const { identity, call } = this.pin(false);
-    const thread = this.ownThread(input.threadId, identity);
+    const thread = this.ownThread(threadId, identity);
     if (thread.deleting === 1) throw new ThreadNotWritableError('deleting');
     const shown = {
       round: thread.round, autoUsed: thread.auto_used, limit: thread.turn_limit ?? TURN_LIMIT_DEFAULT,
@@ -435,22 +466,40 @@ export class ThreadManagement {
     const expect = this.expectation(identity);
     const sentAt = { cursor: this.deps.store.getThreadsFeedState(identity)?.cursor ?? null };
     const clientOpId = this.opId('cont');
+    let currentRound: number | null = null;
     let res;
     try {
-      res = await this.send(expect, (e) => this.deps.transport.continueRound(thread.id, { clientOpId, expectRound: shown.round, ...e }, call));
+      res = await this.send(expect, async (e) => {
+        try {
+          return await this.deps.transport.continueRound(thread.id, { clientOpId, expectRound: shown.round, ...e }, call);
+        } catch (err) {
+          const d = isThreadsTransportError(err) ? err.detailsOf(CODE.stale_round) : null;
+          if (d && typeof d.round === 'number') currentRound = d.round;
+          throw err;
+        }
+      });
     } catch (err) {
-      // Another machine continued first: the feed brings the round it opened.
-      if (err instanceof ConnectorError && err.code === CODE.stale_round) this.deps.onChanged?.();
+      if (err instanceof ConnectorError && err.code === CODE.stale_round) {
+        // The feed brings the round that is current now.
+        this.deps.onChanged?.();
+        // The round cyboflow cloud has is the one this machine opened itself (its answer came back after the feed
+        // moved, so it was not stored): this click repeats that Continue.
+        const own = this.continued.get(thread.id);
+        if (own && currentRound !== null && own.round.round === currentRound) return own;
+        // Otherwise another machine continued first.
+      }
       throw err;
     }
     await this.deps.store.applyThreadRoundAnswer(identity, expect.expectEpoch, thread.id, res.round, sentAt);
     this.deps.onChanged?.();
     const released = res.digests.reduce((n, d) => n + (d.system?.code === 'digest' ? d.system.recordIds.length : 0), 0);
-    return {
+    const outcome: AgentThreadContinueOutcome = {
       continued: true,
       round: { round: res.round.round, autoUsed: res.round.autoUsed, limit: res.round.limit, paused: res.round.paused, heldCount: res.round.heldCount },
       released,
     };
+    this.continued.set(thread.id, outcome);
+    return outcome;
   }
 
   /**

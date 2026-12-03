@@ -806,7 +806,8 @@ restored, and every bound and marker compares in write order (`compareWriteOrder
   cannot open two rounds; a thread neither paused nor holding anything is left alone. **Move to
   thread** takes an agent's message from its home thread (where a reply that named no thread lands)
   into a group the agent is in, addressing only the members named; it is appended there as the
-  agent's message, marked moved by the user, and opens a round. Message views carry per-member
+  agent's message, marked moved by the user, and opens a round; the same move again (same message, thread and
+  members) is one write, so a double click appends nothing new. Message views carry per-member
   deliveries, `held`/`digested`, the receipt line of a user message (`pickedUp` of `of`, skipped
   members left out), digest records ("N held messages released") linked to the messages they fold,
   and the group threads an agent's home-thread message can be moved to.

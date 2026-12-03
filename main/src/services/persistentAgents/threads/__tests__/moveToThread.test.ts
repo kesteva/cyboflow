@@ -10,9 +10,10 @@ import { FakeThreadsRelay } from '../../connectors/bridge/__tests__/fakeThreadsR
 import { THREADS_ERROR_CODES as CODE, THREADS_ROUTE_NAMES as ROUTE } from '../../threadsContract';
 import { InvalidAgentInputError } from '../../errors';
 import { GROUP_THREAD_DISCLOSURE_VERSION, type ThreadMessageView } from '../../../../../../shared/types/persistentAgents';
-import { THREAD_RECORD_TTL_MS } from '../../../../../../shared/types/relayProtocol';
+import { THREAD_RECORD_TTL_MS, isClientOpId } from '../../../../../../shared/types/relayProtocol';
 import { buildThreadMessageViewFromRecord } from '../../../../orchestrator/persistentAgents/views';
 import { THREADS_ACTION_COPY } from '../threadsErrors';
+import { moveRecordOpId } from '../threadManagement';
 import {
   AGENT_A,
   AGENT_B,
@@ -167,5 +168,35 @@ describe('Move to thread', () => {
     relay.inject({ route: ROUTE.moveRecord }, { kind: 'lost_response' });
     const moved = await a.management.moveToThread({ messageId: msg.id, threadId: group, mentions: [] });
     expect(relay.records(group).filter((r) => r.moved !== null).map((r) => r.recordId)).toEqual([moved.recordId]);
+  });
+
+  it('the same move again (a double click, a click after a lost answer) appends one record and wakes each member once', async () => {
+    const reply = relay.vendorPost(AGENT_A, { body: 'once only' });
+    await sync(a);
+    const msg = localRows(a, AGENT_A).find((r) => r.record_id === reply.message_id)!;
+    const move = { messageId: msg.id, threadId: group, mentions: [AGENT_B] };
+    // Two clicks while the first is out, then a third after it answered: every one names the same write.
+    const [first, second] = await Promise.all([a.management.moveToThread(move), a.management.moveToThread(move)]);
+    const third = await a.management.moveToThread(move);
+    expect([second.recordId, third.recordId]).toEqual([first.recordId, first.recordId]);
+    expect(relay.records(group).filter((r) => r.moved !== null).map((r) => r.recordId)).toEqual([first.recordId]);
+    expect(relay.deliveries(first.recordId).map((d) => d.agentId)).toEqual([AGENT_B]);
+    expect(relay.requests.filter((r) => r.route === ROUTE.moveRecord).map((r) => r.outcome)).toEqual(['ok', 'ok', 'ok']);
+    expect(relay.records(group).find((r) => r.recordId === first.recordId)?.clientOpId).toBe(moveRecordOpId(reply.message_id, group, [AGENT_B]));
+    // The other machine moving the same message to the same members is the same write too.
+    await sync(b);
+    const onB = localRows(b, AGENT_A).find((r) => r.record_id === reply.message_id)!;
+    expect((await b.management.moveToThread({ ...move, messageId: onB.id })).recordId).toBe(first.recordId);
+    // Addressing other members is another act: a second record.
+    const other = await a.management.moveToThread({ ...move, mentions: [] });
+    expect(other.recordId).not.toBe(first.recordId);
+    expect(relay.records(group).filter((r) => r.moved !== null)).toHaveLength(2);
+  });
+
+  it('the move id fits the clientOpId pattern and ignores the order the members were named in', () => {
+    const id = moveRecordOpId(`rec_${'a'.repeat(26)}`, group, [AGENT_B, AGENT_A]);
+    expect(isClientOpId(id)).toBe(true);
+    expect(id).toBe(moveRecordOpId(`rec_${'a'.repeat(26)}`, group, [AGENT_A, AGENT_B]));
+    expect(id).not.toBe(moveRecordOpId(`rec_${'a'.repeat(26)}`, group, [AGENT_A]));
   });
 });

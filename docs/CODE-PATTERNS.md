@@ -627,8 +627,11 @@ thread API. Four rules, each pinned by tests:
   and the feed is kicked, so an older answer never undoes a newer change another machine made.
 - **One action, one id; never compute what the server decides.** Each user action mints one `clientOpId` and
   reuses it on every retry of that action (a lost answer is answered from the server's dedupe); a create is
-  idempotent on its client-minted thread id. Continue names the round this machine shows (`expectRound`), so a
-  second machine is refused instead of opening another round. The turn budget, rounds, held messages and
+  idempotent on its client-minted thread id, and a move's id is derived from the message, the target and the
+  members named, so clicking the same move twice appends one record. Continue names the round this machine shows
+  (`expectRound`), so a second machine is refused instead of opening another round; one Continue per thread is
+  out at a time from a machine, and a refusal naming the round that machine opened itself returns that outcome.
+  The turn budget, rounds, held messages and
   digests are mirrored from summaries and records, never computed locally. Group creation and adding a member
   require the renderer to pass `GROUP_THREAD_DISCLOSURE_VERSION`, as switching the history option on requires
   `HISTORY_DISCLOSURE_VERSION`: main refuses the action without it, so no path can skip the dialog.

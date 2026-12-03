@@ -11,6 +11,7 @@ import { THREADS_ERROR_CODES as CODE, THREADS_ROUTE_NAMES as ROUTE } from '../..
 import { ConnectorError } from '../../connectorErrors';
 import { InvalidAgentInputError } from '../../errors';
 import { GROUP_THREAD_DISCLOSURE_VERSION, type ThreadMessageView } from '../../../../../../shared/types/persistentAgents';
+import { decodeFeedCursor, encodeFeedCursor } from '../../../../../../shared/types/relayProtocol';
 import { buildThreadMessageViewFromRecord } from '../../../../orchestrator/persistentAgents/views';
 import { parseSystemView, type AgentRow } from '../../../../orchestrator/persistentAgents/rows';
 import { GROUP_DISCLOSURE_REQUIRED } from '../threadManagement';
@@ -19,6 +20,7 @@ import {
   AGENT_A,
   AGENT_B,
   SharedClock,
+  afterAnswer,
   bodies,
   localRows,
   makeMachine,
@@ -239,6 +241,44 @@ describe('Continue', () => {
     expect(b.store.getThreadRow(threadId)).toMatchObject({ round: a.store.getThreadRow(threadId)!.round, paused: 0 });
     // One digest only.
     expect(relay.records(threadId).filter((r) => r.system?.code === 'digest')).toHaveLength(1);
+  });
+
+  it('a double click sends one Continue: the second click gets the same answer', async () => {
+    const threadId = await openGroup([AGENT_A, AGENT_B], 0);
+    await paused(threadId);
+    const from = relay.requests.length;
+    const [first, second] = await Promise.all([a.management.continueRound({ threadId }), a.management.continueRound({ threadId })]);
+    expect(second).toEqual(first);
+    expect(first).toMatchObject({ continued: true, released: 2 });
+    expect(routesSince(relay, a.device.deviceId, from).filter((r) => r === ROUTE.continueRound)).toEqual([ROUTE.continueRound]);
+    expect(relay.records(threadId).filter((r) => r.system?.code === 'digest')).toHaveLength(1);
+    // Once it answered, the thread shows the new round: a further click is left alone.
+    await expect(a.management.continueRound({ threadId })).resolves.toMatchObject({ continued: false });
+  });
+
+  it('a click again before this machine stored the round it opened gets that outcome, not "continued on another computer"', async () => {
+    const threadId = await openGroup([AGENT_A, AGENT_B], 0);
+    await paused(threadId);
+    // The feed moves while the Continue is out, so its answer is not stored and A still shows the old round, paused.
+    const stop = afterAnswer(a, ROUTE.continueRound, async () => {
+      const held = a.store.getThreadsFeedState(a.identity)!.cursor!;
+      const at = decodeFeedCursor(held)!;
+      await a.store.applyThreadsFeedPage(a.identity, {
+        cursor: encodeFeedCursor({ epoch: at.epoch, changeSeq: at.changeSeq + 1 }), more: false, rows: [],
+      }, { cursor: held });
+    });
+    const first = await a.management.continueRound({ threadId });
+    stop();
+    expect(a.store.getThreadRow(threadId)).toMatchObject({ paused: 1 });
+    await expect(a.management.continueRound({ threadId })).resolves.toEqual(first);
+    expect(relay.records(threadId).filter((r) => r.system?.code === 'digest')).toHaveLength(1);
+    // Another machine's later Continue is still refused as one: the round there is not the one A opened.
+    await sync(b);
+    relay.vendorPost(AGENT_B, { body: 'held again', threadId });
+    await sync(b);
+    await b.management.continueRound({ threadId });
+    const err = await a.management.continueRound({ threadId }).catch((e: unknown) => e);
+    expect(err).toMatchObject({ code: CODE.stale_round, message: THREADS_ACTION_COPY.roundMoved });
   });
 
   it('a thread neither paused nor holding anything is left alone: no request', async () => {
