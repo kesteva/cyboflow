@@ -254,6 +254,35 @@ describe('composePersistentAgents', () => {
     await vi.waitFor(() => expect(relay.records(agentId).map((r) => r.body)).toContain('after the bind'), { timeout: 10_000 });
   });
 
+  it('signed out: no thread timer, socket or request; signing in starts the feed and the outbox', async () => {
+    vi.useFakeTimers();
+    // The timers the core holds with no thread transport at all (maintenance, retention).
+    const core = compose({ wireConnectors: (ctx) => { ctx.register(fake.registration); return { start() {}, stop() {} }; } });
+    core.start();
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    const coreTimers = vi.getTimerCount();
+    core.stop();
+    _resetPersistentAgentsFacadeForTesting();
+
+    device.signedIn = false;
+    const c = compose();
+    c.start();
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(vi.getTimerCount()).toBe(coreTimers);
+    expect(c.threads?.feed._state().timer).toEqual({ kind: 'none' });
+    expect(c.threads?.outbox._timer()).toEqual({ kind: 'none' });
+    expect(ctxSeen?.threadsDoorbell?.wanted()).toBe(false);
+    expect(relay.requests).toEqual([]);
+
+    device.signedIn = true;
+    ctxSeen?.notifyAvailabilityChanged('bridge');
+    await vi.advanceTimersByTimeAsync(10);
+    expect(relay.requests.some((r) => r.route === 'getSnapshot')).toBe(true);
+    expect(c.threads?.feed._state().timer).toEqual({ kind: 'periodic' });
+    expect(c.threads?.outbox._timer()).toEqual({ kind: 'periodic' });
+    expect(ctxSeen?.threadsDoorbell?.wanted()).toBe(true);
+  });
+
   it('the doorbell wants the account thread socket while running and signed in', () => {
     compose();
     expect(ctxSeen?.threadsDoorbell?.wanted()).toBe(true);

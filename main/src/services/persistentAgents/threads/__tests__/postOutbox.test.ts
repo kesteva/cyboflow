@@ -198,6 +198,44 @@ describe('PostOutbox: sweep', () => {
   });
 });
 
+describe('PostOutbox: timers', () => {
+  beforeEach(() => { vi.useFakeTimers({ now: relay.nowMs }); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  it('signed out: no sweep timer and no request; a kick after sign-in arms it; threads off on the server drop it again', async () => {
+    const m = makeMachine(relay, clock, {
+      name: 'timers', outbox: { setInterval: (fn, ms) => setInterval(fn, ms), clearInterval: (t) => clearInterval(t) },
+    });
+    try {
+      m.device.signedIn = false;
+      m.outbox.start();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(m.outbox._timer()).toEqual({ kind: 'none' });
+      expect(routesSince(relay, m.device.deviceId, 0)).toEqual([]);
+
+      // The sign-in reaches the outbox as a kick (the composition's availability hook).
+      m.device.signedIn = true;
+      await m.outbox.runNow();
+      expect(m.outbox._timer()).toEqual({ kind: 'periodic' });
+      expect(vi.getTimerCount()).toBe(1);
+
+      // Threads switched off on the server, as the feed records it: the next run drops the sweep.
+      m.feed.start();
+      await m.feed.runNow();
+      relay.threadsEnabled = false;
+      await m.feed.runNow();
+      expect(await m.outbox.runNow()).toMatchObject({ outcome: 'paused', reason: 'threads_disabled' });
+      expect(m.outbox._timer()).toEqual({ kind: 'none' });
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      m.feed.stop();
+      m.outbox.stop();
+      m.raw.close();
+    }
+  });
+});
+
 describe('PostOutbox: accounts', () => {
   it('never sends a post under another account; it waits and goes out once its account is back', async () => {
     const other = new FakeThreadsRelay({ accountId: 'acct_2', nowMs: relay.nowMs });

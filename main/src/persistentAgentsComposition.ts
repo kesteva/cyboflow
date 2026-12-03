@@ -171,7 +171,9 @@ export function composePersistentAgents(deps: PersistentAgentsCompositionDeps): 
         logger.warn('[persistent-agents] directory registration failed', { error: errorName(err) });
       })
       .then(() => runBind());
+    // The feed and the outbox hold no timer while signed out or with the transport closed: this re-arms them.
     t.feed.kick();
+    t.outbox.kick();
   };
 
   // The read-only pull of connections not bound yet (constructed before the connection service it reports to).

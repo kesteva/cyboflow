@@ -1,5 +1,5 @@
 /**
- * PostOutbox — sends this machine's thread posts. Not wired in yet.
+ * PostOutbox — sends this machine's thread posts.
  *
  * A post is a pending row first (store.enqueueThreadPost), then the idempotent POST /threads/:id/messages named
  * by its clientOpId. The answer's record promotes the pending row in place. Because the relay answers a repeat
@@ -31,6 +31,11 @@
  * Paused, with nothing claimed, while persistent agents are off, the threads kill switch is set, nobody is
  * signed in, the transport refuses calls, the feed has not established the account's epoch yet, or threads are
  * switched off on the server.
+ *
+ * Timers: the 5 s sweep runs only while posts can be sent. Signed out, the transport closed, or threads switched
+ * off on the server, no timer runs at all; a kick (a sign-in or availability change, the feed applying a snapshot
+ * that says threads are back, a new post) re-arms it. While the transport is blocked until a known time, one
+ * wake-up then.
  */
 import { isHomeThreadId, type ThreadRecordView } from '../../../../../shared/types/relayProtocol';
 import { isConnectorCallable } from '../../../../../shared/types/persistentAgents';
@@ -53,7 +58,10 @@ import {
   storeIdentity,
   threadsBackoffMs,
   threadsWorkGate,
+  threadsWorkWake,
+  ThreadsWorkTimer,
   type ThreadsWorkPauseReason,
+  type ThreadsWorkWake,
 } from './threadsWork';
 import { acceptedEarlier } from './threadsErrors';
 
@@ -118,7 +126,7 @@ class Dropped extends Error {
 
 export class PostOutbox {
   private started = false;
-  private interval: ReturnType<typeof setInterval> | null = null;
+  private readonly timer: ThreadsWorkTimer;
   private gen = 0;
   private inFlight: Promise<PostOutboxRunResult> | null = null;
   private rerun = false;
@@ -128,30 +136,34 @@ export class PostOutbox {
 
   constructor(private readonly deps: PostOutboxDeps) {
     this.jitter = deps.jitter ?? (() => 0.8 + Math.random() * 0.4);
+    this.timer = new ThreadsWorkTimer({
+      setInterval: deps.setInterval,
+      clearInterval: deps.clearInterval,
+      now: () => this.nowMs(),
+      periodMs: POST_SWEEP_MS,
+      minDelayMs: POST_SWEEP_MS,
+      onTick: () => this.sweep(),
+      onWake: () => this.kick(),
+    });
   }
 
   private nowMs(): number {
     return this.deps.now().getTime();
   }
 
-  /** Idempotent: arms the 5 s sweep. */
+  /** Idempotent: arms the 5 s sweep when posts can be sent now (otherwise the next kick does). */
   start(): void {
     if (this.started) return;
     this.started = true;
     this.gen += 1;
-    const t = this.deps.setInterval(() => this.sweep(), POST_SWEEP_MS);
-    (t as { unref?: () => void }).unref?.();
-    this.interval = t;
+    this.rearm();
   }
 
   /** Sync, idempotent: no new claims; a send in flight is not settled (its lease runs out, it is sent again). */
   stop(): void {
     this.gen += 1;
     this.started = false;
-    if (this.interval !== null) {
-      this.deps.clearInterval(this.interval);
-      this.interval = null;
-    }
+    this.timer.clear();
     this.inFlight = null;
     this.rerun = false;
   }
@@ -189,7 +201,35 @@ export class PostOutbox {
     this.kick();
   }
 
+  /** Test seam: the timer the outbox holds now. */
+  _timer(): ThreadsWorkWake {
+    return this.timer.state();
+  }
+
   // ---------------------------------------------------------------------------------------------
+
+  /** The sweep while posts can be sent; nothing signed out, with the transport closed or threads off on the server. */
+  private rearm(): void {
+    if (!this.started) {
+      this.timer.clear();
+      return;
+    }
+    const want = threadsWorkWake(this.deps.transport, {
+      started: true, running: this.deps.isRunning(), killed: this.deps.isThreadsKilled(),
+    });
+    if (want.kind === 'periodic') {
+      const id = this.deps.transport.identity();
+      try {
+        if (id !== null && this.deps.store.getThreadsFeedState(storeIdentity(id))?.threads_enabled === 0) {
+          this.timer.clear();
+          return;
+        }
+      } catch {
+        // an unreadable store keeps the sweep: the run reports it
+      }
+    }
+    this.timer.set(want);
+  }
 
   private kickAndWait(): Promise<PostOutboxRunResult> {
     if (!this.started) return Promise.resolve({ outcome: 'paused', reason: 'stopped', sent: 0 });
@@ -208,7 +248,10 @@ export class PostOutbox {
           sent += result.sent;
         } while (this.rerun && this.started && gen === this.gen);
       } finally {
-        if (gen === this.gen) this.inFlight = null;
+        if (gen === this.gen) {
+          this.inFlight = null;
+          this.rearm();
+        }
       }
       return { ...result, sent };
     })();

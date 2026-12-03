@@ -463,8 +463,10 @@ describe('ThreadFeed: doorbell rings', () => {
 
 describe('ThreadFeed: cadence', () => {
   let feed: ThreadFeed;
+  let cm: Machine;
   let env: { running: boolean; killed: boolean; doorbellOpen: boolean };
   let reads: () => number;
+  const asked = (): string[] => relay.requests.filter((r) => r.deviceId === cm.device.deviceId).map((r) => r.route);
 
   beforeEach(() => {
     vi.useFakeTimers({ now: relay.nowMs });
@@ -472,6 +474,7 @@ describe('ThreadFeed: cadence', () => {
       name: 'cadence',
       feed: { now: () => new Date(Date.now()), setInterval: (fn, ms) => setInterval(fn, ms), clearInterval: (t) => clearInterval(t) },
     });
+    cm = m;
     feed = m.feed;
     env = m.env;
     reads = () => relay.requests.filter((r) => r.deviceId === m.device.deviceId && (r.route === ROUTE.getEvents || r.route === ROUTE.getSnapshot)).length;
@@ -525,6 +528,75 @@ describe('ThreadFeed: cadence', () => {
     feed.kick();
     await p;
     expect(reads()).toBe(n + 2);
+  });
+
+  it('signed out: no timer is armed and nothing is asked; the kick a sign-in brings arms the tick, a sign-out drops it', async () => {
+    cm.device.signedIn = false;
+    feed.start();
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(feed._state().timer).toEqual({ kind: 'none' });
+    expect(asked()).toEqual([]);
+
+    // Signing in reaches the feed as a kick (the composition's availability hook).
+    cm.device.signedIn = true;
+    feed.kick();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(asked()).toEqual([ROUTE.getSnapshot, ROUTE.getEvents]);
+    expect(feed._state().timer).toEqual({ kind: 'periodic' });
+    expect(vi.getTimerCount()).toBe(1);
+
+    // Signed out again: the next due read finds nobody signed in and the tick is gone.
+    cm.device.signedIn = false;
+    await vi.advanceTimersByTimeAsync(FEED_ACTIVE_POLL_MS);
+    expect(vi.getTimerCount()).toBe(0);
+    const n = asked().length;
+    await vi.advanceTimersByTimeAsync(FEED_IDLE_POLL_MAX_MS * 2);
+    expect(asked()).toHaveLength(n);
+  });
+
+  it('the transport closed (locked): no timer until a kick finds it open again', async () => {
+    cm.device.availabilityOverride = { state: 'locked', message: null, retryAt: null };
+    feed.start();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(asked()).toEqual([]);
+    cm.device.availabilityOverride = null;
+    feed.kick();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(asked()).toEqual([ROUTE.getSnapshot, ROUTE.getEvents]);
+    expect(feed._state().timer).toEqual({ kind: 'periodic' });
+  });
+
+  it('the transport blocked until a known time: one wake-up then, not the tick', async () => {
+    const until = Date.now() + 30_000;
+    cm.device.availabilityOverride = { state: 'unavailable', message: null, retryAt: new Date(until).toISOString() };
+    feed.start();
+    expect(feed._state().timer).toEqual({ kind: 'at', atMs: until });
+    await vi.advanceTimersByTimeAsync(29_000);
+    expect(asked()).toEqual([]);
+    cm.device.availabilityOverride = null;
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(asked()).toEqual([ROUTE.getSnapshot, ROUTE.getEvents]);
+    expect(feed._state().timer).toEqual({ kind: 'periodic' });
+  });
+
+  it('threads switched off on the server: the tick gives way to one wake-up at the next state check', async () => {
+    feed.start();
+    await vi.advanceTimersByTimeAsync(1_000);
+    relay.threadsEnabled = false;
+    await vi.advanceTimersByTimeAsync(FEED_ACTIVE_POLL_MS);
+    expect(feed._state().lastResult).toEqual({ outcome: 'paused', reason: 'threads_disabled' });
+    expect(feed._state().timer).toEqual({ kind: 'at', atMs: Date.now() + FEED_DISABLED_RECHECK_MS });
+    expect(vi.getTimerCount()).toBe(1);
+    const n = asked().length;
+    await vi.advanceTimersByTimeAsync(FEED_DISABLED_RECHECK_MS - 1_000);
+    expect(asked()).toHaveLength(n);
+    relay.threadsEnabled = true;
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(asked().slice(n)[0]).toBe(ROUTE.getState);
+    expect(asked().slice(n)).toContain(ROUTE.getEvents);
+    expect(feed._state().timer).toEqual({ kind: 'periodic' });
   });
 
   it('stop() leaves no timers', async () => {

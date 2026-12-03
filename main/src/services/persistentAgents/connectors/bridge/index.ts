@@ -171,6 +171,9 @@ export function createBridge(deps: CreateBridgeDeps): BridgeInstance {
     startTimer = unrefTimer(setTimeout(() => {
       startTimer = null;
       delayElapsed = true;
+      // Thread calls are refused inside the start delay: say they are callable now (the thread workers hold no
+      // timer while the transport is closed and wait for this).
+      ctx.notifyAvailabilityChanged(BRIDGE_CONNECTOR_ID);
       doorbell.reconcile();
       firstRefreshTimer = unrefTimer(setTimeout(() => {
         firstRefreshTimer = null;

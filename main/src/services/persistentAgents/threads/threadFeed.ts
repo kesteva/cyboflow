@@ -1,5 +1,5 @@
 /**
- * ThreadFeed — keeps this machine's copy of the signed-in account's threads current. Not wired in yet.
+ * ThreadFeed — keeps this machine's copy of the signed-in account's threads current.
  *
  * Bootstrap is a snapshot (GET /snapshot), applied in one store transaction; after that the feed
  * (GET /events from the stored cursor), one page per transaction, until it reports no more. A `resync` answer
@@ -17,6 +17,11 @@
  * signed in, the transport refuses calls, or threads are switched off on the server (then only GET /state, which
  * answers while they are off, is asked every FEED_DISABLED_RECHECK_MS until they are back). Another account
  * signing in pauses the first one's work: its rows are left in place and the feed serves the new account.
+ *
+ * Timers: none at all while nobody is signed in or the transport is closed (locked, entitlement, update, the
+ * start-up delay): the next kick (a sign-in or availability change) re-arms them. While threads are switched off
+ * on the server, one wake-up at the next GET /state check instead of the tick; while the transport is blocked
+ * until a known time, one wake-up then.
  *
  * Cadence: one unref'd 1 s tick. While the account-wide doorbell socket is open the feed is read every
  * THREADS_DOORBELL_POLL_MS (rings bring it forward); otherwise at the existing polling rate: every 5 s while
@@ -51,7 +56,10 @@ import {
   storeIdentity,
   threadsBackoffMs,
   threadsWorkGate,
+  threadsWorkWake,
+  ThreadsWorkTimer,
   type ThreadsWorkPauseReason,
+  type ThreadsWorkWake,
 } from './threadsWork';
 
 export const FEED_TICK_MS = 1_000;
@@ -154,7 +162,7 @@ export function threadNeedsSync(t: Pick<ThreadRow, 'head_seq' | 'synced_seq' | '
 
 export class ThreadFeed {
   private started = false;
-  private interval: ReturnType<typeof setInterval> | null = null;
+  private readonly timer: ThreadsWorkTimer;
   /** Bumped on every start/stop: a run from an older generation applies nothing. */
   private gen = 0;
   private inFlight: Promise<ThreadFeedRunResult> | null = null;
@@ -168,7 +176,17 @@ export class ThreadFeed {
   private disabled: { key: string; recheckAt: number } | null = null;
   private lastResult: ThreadFeedRunResult | null = null;
 
-  constructor(private readonly deps: ThreadFeedDeps) {}
+  constructor(private readonly deps: ThreadFeedDeps) {
+    this.timer = new ThreadsWorkTimer({
+      setInterval: deps.setInterval,
+      clearInterval: deps.clearInterval,
+      now: () => this.nowMs(),
+      periodMs: FEED_TICK_MS,
+      minDelayMs: FEED_TICK_MS,
+      onTick: () => this.tick(),
+      onWake: () => this.kick(),
+    });
+  }
 
   private nowMs(): number {
     return this.deps.now().getTime();
@@ -184,7 +202,10 @@ export class ThreadFeed {
     }
   }
 
-  /** Idempotent. Arms one unref'd tick (after boot recovery); the first run is due at once. */
+  /**
+   * Idempotent. Arms one unref'd tick (after boot recovery) when work can run now; the first run is due at once.
+   * Signed out or with the transport closed, nothing is armed until a kick.
+   */
   start(): void {
     if (this.started) return;
     this.started = true;
@@ -192,9 +213,7 @@ export class ThreadFeed {
     this.nextDueAt = 0;
     const arm = (): void => {
       if (!this.started || gen !== this.gen) return;
-      const t = this.deps.setInterval(() => this.tick(), FEED_TICK_MS);
-      (t as { unref?: () => void }).unref?.();
-      this.interval = t;
+      this.rearm();
     };
     if (this.deps.bootRecovered) void this.deps.bootRecovered().then(arm, arm);
     else arm();
@@ -204,10 +223,7 @@ export class ThreadFeed {
   stop(): void {
     this.gen += 1;
     this.started = false;
-    if (this.interval !== null) {
-      this.deps.clearInterval(this.interval);
-      this.interval = null;
-    }
+    this.timer.clear();
     this.inFlight = null;
     this.rerun = false;
   }
@@ -264,8 +280,47 @@ export class ThreadFeed {
   }
 
   /** Test seam. */
-  _state(): { nextDueAt: number; idleIntervalMs: number; inFlight: boolean; lastResult: ThreadFeedRunResult | null } {
-    return { nextDueAt: this.nextDueAt, idleIntervalMs: this.idleIntervalMs, inFlight: this.inFlight !== null, lastResult: this.lastResult };
+  _state(): {
+    nextDueAt: number; idleIntervalMs: number; inFlight: boolean; lastResult: ThreadFeedRunResult | null; timer: ThreadsWorkWake;
+  } {
+    return {
+      nextDueAt: this.nextDueAt, idleIntervalMs: this.idleIntervalMs, inFlight: this.inFlight !== null, lastResult: this.lastResult,
+      timer: this.timer.state(),
+    };
+  }
+
+  /**
+   * The timer this state calls for: the tick while the feed can read, a single wake-up at the next GET /state
+   * check while threads are switched off on the server (or when a transport block ends), nothing otherwise.
+   */
+  private rearm(): void {
+    if (!this.started) {
+      this.timer.clear();
+      return;
+    }
+    const want = threadsWorkWake(this.deps.transport, {
+      started: true, running: this.deps.isRunning(), killed: this.deps.isThreadsKilled(),
+    });
+    if (want.kind !== 'periodic') {
+      this.timer.set(want);
+      return;
+    }
+    const id = this.deps.transport.identity();
+    if (id !== null) {
+      const key = identityKey(id);
+      let off = this.disabled !== null && this.disabled.key === key;
+      try {
+        off = off || this.disabledNow(storeIdentity(id));
+      } catch {
+        // an unreadable store keeps the tick: the run reports it
+      }
+      if (off) {
+        const at = this.disabled !== null && this.disabled.key === key ? this.disabled.recheckAt : this.nowMs();
+        this.timer.set({ kind: 'at', atMs: at });
+        return;
+      }
+    }
+    this.timer.set(want);
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -296,7 +351,10 @@ export class ThreadFeed {
           result = this.schedule(await this.runGuarded(gen), gen);
         } while (this.rerun && this.started && gen === this.gen);
       } finally {
-        if (gen === this.gen) this.inFlight = null;
+        if (gen === this.gen) {
+          this.inFlight = null;
+          this.rearm();
+        }
       }
       this.lastResult = result;
       return result;
@@ -377,8 +435,8 @@ export class ThreadFeed {
   }
 
   /**
-   * Record what the server said about the threads switch for the signed-in account, a snapshot or not (design 4.6:
-   * the desktop shows threads as paused and keeps pending posts). Best effort: the feed state is in memory anyway.
+   * Record what the server said about the threads switch for the signed-in account, a snapshot or not (the desktop
+   * then shows threads as paused and keeps pending posts). Best effort: the feed state is in memory anyway.
    */
   private async recordSwitch(enabled: boolean): Promise<void> {
     const id = this.deps.transport.identity();

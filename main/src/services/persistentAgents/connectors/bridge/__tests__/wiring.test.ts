@@ -106,6 +106,16 @@ describe('wireBridgeConnector', () => {
     expect(FakeWebSocket.instances).toHaveLength(1);
   });
 
+  it('notifyAvailabilityChanged once when the start delay ends (thread calls become callable)', async () => {
+    const { core, wiring: w } = setup();
+    w.start();
+    const before = core.availabilityNotices.length;
+    await vi.advanceTimersByTimeAsync(14_999);
+    expect(core.availabilityNotices).toHaveLength(before);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(core.availabilityNotices).toHaveLength(before + 1);
+  });
+
   it('notifyAvailabilityChanged on every runtime status change', async () => {
     const { cloud, core, wiring: w } = setup();
     w.start();

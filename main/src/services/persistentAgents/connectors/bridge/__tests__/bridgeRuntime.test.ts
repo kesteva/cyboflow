@@ -156,8 +156,10 @@ describe('BridgeRuntime', () => {
     h = setupBridge();
     h.relay.injectAlways({}, { kind: 'network' });
     await swallow(h.bridge.relay.listConnections());
+    // Past the start delay first: its end announces that thread calls are callable, once.
+    await vi.advanceTimersByTimeAsync(15_000);
     const notices = h.core.availabilityNotices.length;
-    await vi.advanceTimersByTimeAsync(119_000);
+    await vi.advanceTimersByTimeAsync(104_000);
     await swallow(h.bridge.relay.listConnections());
     expect(h.bridge.runtime.status().state).toBe('ready');
     expect(h.core.availabilityNotices.length).toBe(notices);
