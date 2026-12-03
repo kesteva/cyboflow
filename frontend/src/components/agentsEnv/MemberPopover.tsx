@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Button } from '../ui/Button';
 import { ConfirmDialog } from '../ConfirmDialog';
+import { useOcclusion } from '../../hooks/useOcclusion';
 import { usePersistentAgentsStore } from '../../stores/persistentAgentsStore';
 import { MemberControls } from './MemberControls';
 import { MEMBER_NOT_HERE_COPY, failureCopyAndUnlock, removeMemberCopy } from './agentsVocabulary';
@@ -34,6 +35,8 @@ export function MemberPopover({
   const [confirming, setConfirming] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const name = member.displayName ?? member.handle ?? 'This agent';
+  // Mounted only while open: hold the occlusion lease so a web tab's native view cannot paint over it.
+  useOcclusion(true, 'member-popover');
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {

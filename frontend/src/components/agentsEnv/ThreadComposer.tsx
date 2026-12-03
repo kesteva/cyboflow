@@ -2,6 +2,7 @@ import { useLayoutEffect, useRef, useState } from 'react';
 import { Send } from 'lucide-react';
 import { Button } from '../ui/Button';
 import { THREAD_MESSAGE_MAX_BYTES } from '../../../../shared/types/relayProtocol';
+import { useOcclusion } from '../../hooks/useOcclusion';
 import type { LocalFailure } from '../../stores/persistentAgentsStore';
 import { utf8ByteLength } from './agentsEnvFormat';
 import { failureCopyAndUnlock } from './agentsVocabulary';
@@ -79,6 +80,7 @@ export function ThreadComposer({
   const options = query !== null && dismissedAt !== query.start ? matchingMembers(members, query.query) : [];
   const listOpen = options.length > 0;
   const activeIndex = Math.min(active, Math.max(0, options.length - 1));
+  useOcclusion(listOpen, 'mention-list');
 
   const grow = (): void => {
     const el = ref.current;
