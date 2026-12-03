@@ -241,6 +241,28 @@ describe('PersistentAgentThreadView', () => {
     });
   });
 
+  it('a message from before the upgrade that could not be read shows the note the bind left in its place', async () => {
+    const note = 'A message from before the upgrade could not be read and was left out.';
+    getThreadQuery.mockResolvedValue(
+      page([
+        mk(1, {
+          id: 'legacy-note',
+          direction: 'in',
+          author: 'relay',
+          kind: 'system',
+          body: note,
+          sender: { kind: 'system', agentId: null, handle: null, displayName: null },
+          systemCode: 'legacy_note',
+          system: { code: 'legacy_note' },
+        }),
+        mk(2),
+      ]),
+    );
+    await mount();
+    expect(await screen.findByTestId('message-legacy-note')).toHaveTextContent(note);
+    expect(screen.getByText('body 2')).toBeInTheDocument();
+  });
+
   it('shows an alert with Retry when the first load fails', async () => {
     getThreadQuery.mockRejectedValue(new Error('boom'));
     await mount();
