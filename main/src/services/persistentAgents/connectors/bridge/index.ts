@@ -14,7 +14,7 @@ import { BridgeConnector } from './bridgeConnector';
 import { BridgeRuntime } from './bridgeRuntime';
 import { BRIDGE_START_DELAY_MS, CONNECTIONS_FIRST_REFRESH_MS, CONNECTIONS_REFRESH_MS } from './constants';
 import { BRIDGE_CONNECTOR_ID, BRIDGE_DEFINITION } from './descriptor';
-import { Doorbell } from './doorbell';
+import { Doorbell, probeThreadsSocket } from './doorbell';
 import { createNodeWebSocketFactory, type DoorbellSocketFactory } from './doorbellSocket';
 import { RelayClient } from './relayClient';
 import { ThreadsRelayClient } from './threadsClient';
@@ -145,6 +145,8 @@ export function createBridge(deps: CreateBridgeDeps): BridgeInstance {
     threads: {
       wanted: () => ctx.threadsDoorbell?.wanted() === true,
       onRing: (frame) => ctx.threadsDoorbell?.onRing(frame),
+      // A refused thread socket is classified over the thread API (GET /state answers while threads are off).
+      probe: () => probeThreadsSocket(threads),
     },
     appVersion: deps.appVersion,
     logger,
