@@ -38,6 +38,7 @@
  * signed-in identity, and only that account's threads are touched.
  */
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { encodeGroupThreadId } from '../../../../../shared/utils/threadIds';
 import type { LoggerLike } from '../../../orchestrator/types';
 import type { PersistentAgentStore } from '../../../orchestrator/persistentAgents/persistentAgentStore';
 import { toDeleteLedgerState, type ThreadRow, type ThreadsIdentity } from '../../../orchestrator/persistentAgents/rows';
@@ -81,24 +82,9 @@ import { pinnedTo, storeIdentity, threadsWorkGate } from './threadsWork';
 /** How many times one action is sent when its answer is lost or the service is briefly unavailable. */
 export const THREAD_ACTION_ATTEMPTS = 3;
 
-const B32 = 'abcdefghijklmnopqrstuvwxyz234567';
-
 /** A client-minted thread id: `th_` + 26 base32 characters of 128 random bits (THREAD_ID_PATTERN). */
 export function mintThreadId(bytes: Buffer = randomBytes(16)): string {
-  let bits = 0;
-  let value = 0;
-  let out = '';
-  for (const b of bytes) {
-    value = (value << 8) | b;
-    bits += 8;
-    while (bits >= 5) {
-      out += B32[(value >>> (bits - 5)) & 31];
-      bits -= 5;
-    }
-    value &= (1 << bits) - 1;
-  }
-  if (bits > 0) out += B32[(value << (5 - bits)) & 31];
-  return `th_${out.slice(0, 26).padEnd(26, 'a')}`;
+  return encodeGroupThreadId(bytes);
 }
 
 /** The clientOpId of the create of `threadId` (stable, so every retry of the create is a repeat). */

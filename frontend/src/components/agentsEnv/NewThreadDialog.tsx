@@ -7,6 +7,7 @@ import {
   PERSISTENT_AGENT_MAX_THREAD_MEMBERS,
 } from '../../../../shared/types/persistentAgents';
 import { THREAD_TITLE_MAX_CHARS } from '../../../../shared/types/relayProtocol';
+import { mintGroupThreadId } from '../../../../shared/utils/threadIds';
 import { useNavigationStore } from '../../stores/navigationStore';
 import { usePersistentAgentsStore } from '../../stores/persistentAgentsStore';
 import { defaultThreadTitle, validateThreadTitle } from './agentsEnvFormat';
@@ -32,6 +33,8 @@ function NewThreadForm({
   const [titleTouched, setTitleTouched] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // Minted once per dialog: a Create pressed again after a lost answer names the same thread, so it is made once.
+  const [threadId] = useState(() => mintGroupThreadId());
 
   const nameOf = (id: string): string => agents.find((a) => a.id === id)?.displayName ?? '';
   const shownTitle = titleTouched ? title : defaultThreadTitle(picked.map(nameOf));
@@ -48,6 +51,7 @@ function NewThreadForm({
     setBusy(true);
     setError(null);
     const res = await createThread({
+      threadId,
       title: shownTitle.trim(),
       memberAgentIds: picked,
       acknowledgedGroupDisclosureVersion: GROUP_THREAD_DISCLOSURE_VERSION,

@@ -89,6 +89,7 @@ describe('NewThreadDialog', () => {
     fireEvent.click(screen.getByTestId('new-thread-create'));
     await waitFor(() => expect(onClose).toHaveBeenCalled());
     expect(createMutate).toHaveBeenCalledWith({
+      threadId: expect.stringMatching(/^th_[a-z2-7]{26}$/),
       title: 'Thread with Bot 1, Bot 2',
       memberAgentIds: ['a1', 'a2'],
       acknowledgedGroupDisclosureVersion: GROUP_THREAD_DISCLOSURE_VERSION,
@@ -105,6 +106,23 @@ describe('NewThreadDialog', () => {
     expect(onClose).not.toHaveBeenCalled();
     expect(useNavigationStore.getState().agentsEnvThreadId).toBeNull();
     expect(screen.getByTestId('new-thread-create')).not.toBeDisabled();
+  });
+
+  it('Create pressed again after a failure names the same thread (creating it stays idempotent); a new dialog mints a new id', async () => {
+    createMutate.mockResolvedValueOnce({ ok: false, error: 'service_unavailable', message: 'x' });
+    const { rerender } = render(<NewThreadDialog isOpen preselectAgentId="a1" onClose={vi.fn()} />);
+    fireEvent.click(screen.getByTestId('new-thread-create'));
+    await screen.findByTestId('new-thread-error');
+    fireEvent.click(screen.getByTestId('new-thread-create'));
+    await waitFor(() => expect(createMutate).toHaveBeenCalledTimes(2));
+    const ids = createMutate.mock.calls.map((c) => (c[0] as { threadId: string }).threadId);
+    expect(ids[0]).toMatch(/^th_[a-z2-7]{26}$/);
+    expect(ids[1]).toBe(ids[0]);
+    rerender(<NewThreadDialog isOpen={false} onClose={vi.fn()} />);
+    rerender(<NewThreadDialog isOpen preselectAgentId="a1" onClose={vi.fn()} />);
+    fireEvent.click(screen.getByTestId('new-thread-create'));
+    await waitFor(() => expect(createMutate).toHaveBeenCalledTimes(3));
+    expect((createMutate.mock.calls[2][0] as { threadId: string }).threadId).not.toBe(ids[0]);
   });
 
   it('a thrown mutation shows the fallback and keeps the dialog open', async () => {
