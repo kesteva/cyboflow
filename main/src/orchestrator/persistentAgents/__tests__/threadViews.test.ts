@@ -382,3 +382,23 @@ describe('row mappers: safe defaults', () => {
     expect(parseEpochStarts('nope')).toEqual([]);
   });
 });
+
+describe('a pre-cut-over row the import matched', () => {
+  it('takes a pickup and an acknowledgement from its record\'s deliveries when it had none of its own', () => {
+    const row = record({
+      band: 0, order_key: 3, record_id: 'rec_imported', sender_kind: 'user', legacy_direction: 'out', legacy_author: 'user',
+      legacy_kind: 'text', legacy_send_state: 'on_bridge', legacy_picked_up_at: null, legacy_remote_ack: null,
+    });
+    const before = buildThreadMessageViewFromRecord(row, { deliveries: [], agents });
+    expect([before.sendState, before.pickedUpAt, before.remoteAck]).toEqual(['on_bridge', null, null]);
+    const after = buildThreadMessageViewFromRecord(row, {
+      deliveries: [delivery('accepted', { record_id: 'rec_imported', at: LATER })], agents,
+    });
+    expect([after.sendState, after.pickedUpAt, after.remoteAck]).toEqual(['on_bridge', LATER, 'acked']);
+    // Its own marks win.
+    const own = buildThreadMessageViewFromRecord({ ...row, legacy_picked_up_at: NOW, legacy_remote_ack: 'declined' }, {
+      deliveries: [delivery('accepted', { record_id: 'rec_imported', at: LATER })], agents,
+    });
+    expect([own.pickedUpAt, own.remoteAck]).toEqual([NOW, 'declined']);
+  });
+});

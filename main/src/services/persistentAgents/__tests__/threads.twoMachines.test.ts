@@ -1,0 +1,237 @@
+/**
+ * Two-machine parity on the in-memory thread store double (design 8, the D1 activation list): two full
+ * persistent-agents compositions, each with its own database and its own device of one account, share one double.
+ *
+ * Machine A starts from a pre-cut-over database (migrations up to the one before the cut-over, with pre-thread
+ * messages in every send state) and upgrades (migration 157). Its agent's connection still holds protocol-1
+ * content in its mailbox. A registers the agent, settles the ambiguous send with the protocol-1 reconcile, binds
+ * the connection (the double imports the mailbox), sends the queued post under its old id, and shows every
+ * message exactly once. Machine B adopts the agent from the directory and shows the same home thread. A receipt
+ * reaches both. Probe, repair and replace work from either machine, each seeing the other's change.
+ */
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { EventEmitter } from 'node:events';
+import Database from 'better-sqlite3';
+import type { ConfigManager } from '../../configManager';
+import { dbAdapter } from '../../../orchestrator/__test_fixtures__/dbAdapter';
+import { composePersistentAgents, type PersistentAgentsComposition, type PersistentAgentsCompositionDeps } from '../../../persistentAgentsComposition';
+import { _resetPersistentAgentsFacadeForTesting } from '../../../orchestrator/persistentAgentsBridge';
+import { BRIDGE_DESCRIPTOR } from '../../../../../shared/types/__tests__/persistentAgentsFixtures';
+import type { ThreadMessageView } from '../../../../../shared/types/persistentAgents';
+import { FakeThreadsRelay } from '../connectors/bridge/__tests__/fakeThreadsRelay';
+import { checked } from '../threads/__tests__/threadsHarness';
+import type { ReconcileItem, ReconcileResult } from '../connectorContract';
+import { THREADS_MIGRATIONS, readThreadsMigration } from './threadsFixtures';
+import { createFakeConnector, emptyBatch, makeLogger, type FakeConnector } from './fakeConnector';
+
+const AGENT = 'aaaaaaaa-1111-4222-8333-444444444444';
+const MIN = 60_000;
+
+class FakeConfig extends EventEmitter {
+  isAgentsAvailable(): boolean { return true; }
+  isAgentsEnabled(): boolean { return true; }
+  getConfig(): ReturnType<ConfigManager['getConfig']> {
+    return { agents: { enabled: true } } as ReturnType<ConfigManager['getConfig']>;
+  }
+}
+
+interface Machine {
+  name: string;
+  raw: Database.Database;
+  comp: PersistentAgentsComposition;
+  fake: FakeConnector;
+}
+
+const machines: Machine[] = [];
+afterEach(() => {
+  for (const m of machines.splice(0)) {
+    m.comp.stop();
+    m.raw.close();
+  }
+  _resetPersistentAgentsFacadeForTesting();
+});
+
+/** A machine: a database (seeded before the cut-over when `seed` is given), a composition, a device of the account. */
+function machine(relay: FakeThreadsRelay, name: string, seed?: (raw: Database.Database) => void): Machine {
+  const raw = new Database(':memory:');
+  raw.pragma('foreign_keys = ON');
+  const cutover = THREADS_MIGRATIONS[THREADS_MIGRATIONS.length - 1];
+  for (const f of THREADS_MIGRATIONS) {
+    if (f === cutover) seed?.(raw);
+    raw.exec(readThreadsMigration(f));
+  }
+  const fake = createFakeConnector({ now: () => new Date(relay.nowMs) });
+  const device = checked(relay.device({ deviceId: `dev_${name}` }));
+  const deps: PersistentAgentsCompositionDeps = {
+    db: dbAdapter(raw),
+    configManager: new FakeConfig() as unknown as PersistentAgentsCompositionDeps['configManager'],
+    logger: makeLogger(),
+    cloud: null,
+    captureSeamError: () => undefined,
+    encrypt: (p) => Buffer.from(p),
+    decrypt: (c) => c.toString(),
+    now: () => new Date(relay.nowMs),
+    wireConnectors: (ctx) => {
+      ctx.register(fake.registration);
+      return { start() {}, stop() {}, threads: device };
+    },
+  };
+  const comp = composePersistentAgents(deps);
+  const m = { name, raw, comp, fake };
+  machines.push(m);
+  return m;
+}
+
+/** The pre-cut-over state of machine A: one Bridge agent with messages in every send state. */
+function seedPreCutover(relay: FakeThreadsRelay, relayConnectionId: string): (raw: Database.Database) => void {
+  return (raw) => {
+    const at = (minAgo: number): string => new Date(relay.nowMs - minAgo * MIN).toISOString();
+    raw.prepare(
+      `INSERT INTO persistent_agents (id, handle, display_name, vendor, account_id, origin, created_at, updated_at)
+       VALUES (?, 'muse', 'Muse', 'meta-muse', ?, ?, ?, ?)`,
+    ).run(AGENT, relay.accountId, relay.origin, at(120), at(120));
+    const remote = {
+      v: 1, origin: relay.origin, accountId: relay.accountId, relayConnectionId, transport: 'relay-mcp', label: null,
+      mcpUrl: 'https://relay.example.test/mcp/x', httpBase: 'https://relay.example.test/http/x', pairingIssuedAt: null,
+      pairedClient: null, pairCalledAt: null, firstInboundAt: null, firstPickupAt: null, relayState: 'active',
+    };
+    raw.prepare(
+      `INSERT INTO persistent_agent_connections (id, agent_id, kind, connector_id, connector_version, transport, state,
+         capabilities_json, remote_id, remote_json, inbound_cursor, relay_epoch, is_current, verified_at, created_at, updated_at)
+       VALUES ('conn-a', ?, 'bridge', 'bridge', 1, 'relay-mcp', 'verified', ?, ?, ?, NULL, 1, 1, ?, ?, ?)`,
+    ).run(AGENT, JSON.stringify({ descriptor: BRIDGE_DESCRIPTOR, descriptorVersion: 1, observed: {} }), relayConnectionId,
+      JSON.stringify(remote), at(119), at(120), at(120));
+    const msg = raw.prepare(
+      `INSERT INTO persistent_agent_messages (id, agent_id, connection_id, direction, author, kind, body, links_json,
+         remote_event_id, send_state, created_at, updated_at)
+       VALUES (?, ?, 'conn-a', ?, ?, 'text', ?, '[]', ?, ?, ?, ?)`,
+    );
+    msg.run('in-1', AGENT, 'in', 'agent', 'hello from before', 'env-1', null, at(60), at(60));
+    msg.run('out-1', AGENT, 'out', 'user', 'question one', 'out-1', 'on_bridge', at(50), at(50));
+    msg.run('amb-1', AGENT, 'out', 'user', 'maybe sent', null, 'in_flight', at(40), at(40));
+    msg.run('q-1', AGENT, 'out', 'user', 'queued one', null, 'queued', at(30), at(30));
+  };
+}
+
+/** The message bodies of a thread (records and posts; system records left out), in display order. */
+function bodies(m: Machine): string[] {
+  return m.comp.service.getThread({ threadId: AGENT, limit: 200 }).messages
+    .filter((v: ThreadMessageView) => v.sender.kind !== 'system')
+    .map((v) => v.body);
+}
+
+async function settle(...ms: Machine[]): Promise<void> {
+  for (let i = 0; i < 3; i++) {
+    for (const m of ms) {
+      await m.comp.threads?.feed.runNow();
+      await m.comp.threads?.binder.run();
+      await m.comp.threads?.outbox.runNow();
+      await m.comp.threads?.feed.runNow();
+    }
+  }
+}
+
+describe('two machines, one account: the cut-over and parity of the home thread', () => {
+  it('A upgrades and binds (import, re-post, receipts); B adopts; both show the same thread; probe, repair and replace work from either', async () => {
+    const relay = new FakeThreadsRelay();
+    const relayConnectionId = relay.createConnection();
+    // What the connection's protocol-1 mailbox holds at the upgrade: a reply A already mirrored, one it never saw,
+    // and the send A had put on the bridge.
+    relay.v1Inbound(relayConnectionId, { id: 'env-1', body: 'hello from before', createdAt: relay.nowMs - 60 * MIN });
+    relay.v1Inbound(relayConnectionId, { id: 'env-2', body: 'reply after upgrade' });
+    relay.v1Outbound(relayConnectionId, { id: 'out-1', body: 'question one', createdAt: relay.nowMs - 50 * MIN });
+
+    const a = machine(relay, 'a', seedPreCutover(relay, relayConnectionId));
+    // The ambiguous send is found by the protocol-1 reconcile: it reached the mailbox before the upgrade.
+    a.fake.script.pushReconcile(async (): Promise<ReconcileResult[]> => {
+      relay.v1Outbound(relayConnectionId, { id: 'amb-1', body: 'maybe sent', createdAt: relay.nowMs - 40 * MIN });
+      return [{ messageId: 'amb-1', outcome: 'found', receipt: { state: 'on_bridge', acceptedAt: new Date(relay.nowMs).toISOString() } }];
+    });
+    a.comp.start();
+    // Before anything is bound the queued send waits (a pending post), and nothing was sent over protocol 1.
+    expect(a.comp.service.getThread({ threadId: AGENT, limit: 50 }).messages.find((v) => v.body === 'queued one')?.postState).toBe('pending');
+    await vi.waitFor(() => expect(a.raw.prepare('SELECT bind_state FROM persistent_agent_connections WHERE id = ?').get('conn-a'))
+      .toEqual({ bind_state: 'bound' }), { timeout: 5_000 });
+    await settle(a);
+    const reconciled = a.fake.calls.filter((c) => c.method === 'reconcile');
+    expect(reconciled.map((c) => (c.args[0] as ReconcileItem[]).map((i) => i.messageId))).toEqual([['amb-1']]);
+    expect(a.fake.calls.some((c) => c.method === 'acknowledge')).toBe(false);
+
+    // Every message exactly once on A: pre-cut-over rows matched to their imports, the rest as records.
+    expect(bodies(a)).toEqual(['hello from before', 'question one', 'maybe sent', 'reply after upgrade', 'queued one']);
+    const recs = relay.records(AGENT).filter((r) => r.sender.kind !== 'system');
+    expect(recs.map((r) => [r.body, r.clientOpId, r.importedFrom])).toEqual([
+      ['hello from before', null, 'env-1'],
+      ['reply after upgrade', null, 'env-2'],
+      ['question one', 'out-1', 'out-1'],
+      ['maybe sent', 'amb-1', 'amb-1'],
+      ['queued one', 'q-1', null],
+    ]);
+
+    // B adopts the agent and shows the same home thread.
+    const b = machine(relay, 'b');
+    b.comp.start();
+    await vi.waitFor(() => expect(b.comp.service.listAgents({ includeArchived: false }).map((v) => v.id)).toEqual([AGENT]), { timeout: 5_000 });
+    bodies(b);
+    await settle(b);
+    expect(new Set(bodies(b))).toEqual(new Set(bodies(a)));
+    expect(bodies(b)).toHaveLength(5);
+
+    // A pickup of the imported send reaches both machines.
+    const out1 = recs.find((r) => r.clientOpId === 'out-1');
+    if (!out1) throw new Error('out-1 was not imported');
+    expect(relay.setDeliveryState(out1.recordId, AGENT, 'picked_up')).toBe(true);
+    await settle(a, b);
+    const pickedOn = (m: Machine): string | null =>
+      m.comp.service.getThread({ threadId: AGENT, limit: 50 }).messages.find((v) => v.body === 'question one')?.pickedUpAt ?? null;
+    expect(pickedOn(a)).not.toBeNull();
+    expect(pickedOn(b)).not.toBeNull();
+
+    // A post from B lands on A once.
+    await b.comp.service.send({ threadId: AGENT, text: 'from the second computer' });
+    await settle(b, a);
+    expect(bodies(a).filter((t) => t === 'from the second computer')).toHaveLength(1);
+
+    // Probe from B (it holds no secret and no mailbox for the agent).
+    const bConn = b.comp.service.listAgents({ includeArchived: false })[0].connection;
+    if (!bConn) throw new Error('B has no connection for the adopted agent');
+    const probesBefore = relay.requests.filter((q) => q.route === 'probeAgent' && q.deviceId === 'dev_b').length;
+    expect((await b.comp.service.verify({ connectionId: bConn.id })).probeQueued).toBe(true);
+    expect(relay.requests.filter((q) => q.route === 'probeAgent' && q.deviceId === 'dev_b')).toHaveLength(probesBefore + 1);
+
+    // Repair from A: a new generation that B follows.
+    const pairing = await a.comp.service.repairPairing({ connectionId: 'conn-a' });
+    expect(pairing.pairingCode).toEqual(expect.any(String));
+    await settle(b);
+    const generation = (m: Machine): number | null =>
+      (m.raw.prepare('SELECT relay_generation AS g FROM persistent_agents WHERE id = ?').get(AGENT) as { g: number | null }).g;
+    expect(generation(a)).toBe(2);
+    expect(generation(b)).toBe(2);
+
+    // Replace from B: a new connection created on B, verified by its own mailbox, installed through the directory.
+    const replacement = relay.createConnection();
+    b.fake.script.pushConnect({
+      remoteId: replacement,
+      remote: { v: 1, origin: relay.origin, accountId: relay.accountId, relayConnectionId: replacement, transport: 'relay-mcp' },
+      transport: 'relay-mcp', inboundCursor: null, relayEpoch: 1, pairing: null, facts: [],
+    });
+    b.fake.script.pushPull(emptyBatch({ observed: ['round-trip'], nextCursor: 'bridge:v1:1:0' }));
+    const sw = await b.comp.service.switchConnection({ agentId: AGENT, connection: { kind: 'bridge', connectorId: 'bridge', transport: 'relay-mcp' } });
+    await vi.waitFor(() => expect(b.raw.prepare('SELECT is_current FROM persistent_agent_connections WHERE id = ?').get(sw.connectionId))
+      .toEqual({ is_current: 1 }), { timeout: 5_000 });
+    expect(relay.connectionInfo(replacement)).toMatchObject({ active: true, agentId: AGENT });
+    await settle(a);
+    // A follows: its own connection is retired, the agent is connected through B's connection (a mirror on A).
+    expect(a.raw.prepare('SELECT is_current, state FROM persistent_agent_connections WHERE id = ?').get('conn-a'))
+      .toEqual({ is_current: 0, state: 'revoked' });
+    const aConn = a.comp.service.listAgents({ includeArchived: false })[0].connection;
+    expect(aConn?.id).not.toBe('conn-a');
+    expect(generation(a)).toBe(3);
+    // And a probe works from A on the connection it only mirrors.
+    if (!aConn) throw new Error('A has no current connection');
+    expect((await a.comp.service.verify({ connectionId: aConn.id })).probeQueued).toBe(true);
+    // The thread is still the same on both.
+    await settle(a, b);
+    expect(new Set(bodies(a))).toEqual(new Set(bodies(b)));
+  });
+});

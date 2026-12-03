@@ -425,7 +425,8 @@ export interface ThreadMessageViewContext {
  * A row of persistent_agent_thread_messages → ThreadMessageView. Every pre-thread field is filled, so the
  * existing renderer keeps working: band-0 rows read their legacy columns (send state, sent / picked-up time
  * and the remote acknowledgement included, so a copied message keeps its label), other rows derive direction,
- * author, kind and the send fields (legacySendFields) from the record.
+ * author, kind and the send fields (legacySendFields) from the record. A band-0 row the cut-over import matched
+ * (it carries the record id) also takes a pickup or an acknowledgement from the record's deliveries.
  */
 export function buildThreadMessageViewFromRecord(row: ThreadMessageRow, ctx: ThreadMessageViewContext): ThreadMessageView {
   const band = toThreadBand(row.band);
@@ -441,11 +442,13 @@ export function buildThreadMessageViewFromRecord(row: ThreadMessageRow, ctx: Thr
   const legacy = band === THREAD_BAND_LEGACY;
   const direction = legacy && row.legacy_direction !== null ? toMessageDirection(row.legacy_direction) : recordDirection(senderKind);
   const outbound = direction === 'out';
+  // A pre-cut-over row the bind imported carries the record id: receipts after the import arrive as deliveries.
+  const imported = legacy && outbound && deliveries.length > 0 ? legacySendFields('user', 'posted', deliveries) : null;
   const send: LegacySendFields = legacy
     ? {
       sendState: outbound && row.legacy_send_state !== null ? toSendState(row.legacy_send_state) : null,
-      pickedUpAt: outbound ? row.legacy_picked_up_at : null,
-      remoteAck: outbound ? toRemoteAck(row.legacy_remote_ack) : null,
+      pickedUpAt: outbound ? row.legacy_picked_up_at ?? imported?.pickedUpAt ?? null : null,
+      remoteAck: outbound ? toRemoteAck(row.legacy_remote_ack) ?? imported?.remoteAck ?? null : null,
     }
     : legacySendFields(senderKind, postState, deliveries);
   const position = band === THREAD_BAND_LEGACY || band === THREAD_BAND_PENDING ? row.order_key : row.seq ?? row.order_key;

@@ -18,7 +18,11 @@
  * - delivery states a test drives (forward moves only), vendor posts with the thread-resolution rules and the
  *   turn budget, and fault injection (a lost response after commit among them);
  * - the mailbox's admission on hand-off and on every vendor read: an expired copy (7 days, or its record's
- *   expiry) or one a member removal fenced is never served, whether or not a sweep has run.
+ *   expiry) or one a member removal fenced is never served, whether or not a sweep has run;
+ * - a connection's protocol-1 mailbox (what it held before the cut-over) and the import at the bind (design 8):
+ *   inbound becomes agent records in the home thread naming the envelope in importedFrom, every outbound envelope
+ *   still held becomes a user record whose clientOpId is that envelope id, with its one delivery under that id (so
+ *   a re-post of the same id is answered with that record), each expiring 7 days after its envelope was created.
  *
  * Everything returned is a copy. Nothing here ships in the app.
  */
@@ -203,6 +207,17 @@ export interface FakeVendorPostInput {
   delivery?: RelayDelivery;
   /** The connection generation the vendor's credential belongs to (default: the agent's current one). */
   generation?: number;
+}
+
+/** A protocol-1 envelope a connection's mailbox holds (see v1Inbound / v1Outbound). */
+export interface FakeV1Envelope {
+  id: string;
+  body: string;
+  links?: string[];
+  /** When the envelope was created (epoch ms; default: now). */
+  createdAt?: number;
+  /** Outbound only: the vendor already picked it up. */
+  pickedUp?: boolean;
 }
 
 export interface FakeThreadsDoorbellFrame {
@@ -449,6 +464,8 @@ export class FakeThreadsRelay {
   private deviceCount = 0;
   /** Minted ids are unique for the life of the double: like the service's random ids, a restore never reuses one. */
   private idCounter = 0;
+  /** Protocol-1 mailboxes by relay connection id (they live in the connection's own store, not the account's). */
+  private readonly v1 = new Map<string, { inbound: FakeV1Envelope[]; outbound: FakeV1Envelope[] }>();
 
   constructor(opts: FakeThreadsRelayOptions = {}) {
     this.origin = opts.origin ?? 'https://cloud.test';
@@ -524,6 +541,68 @@ export class FakeThreadsRelay {
       owner.changeSeq = this.bump();
     }
     this.ring();
+  }
+
+  /** A vendor message waiting in a connection's protocol-1 mailbox (sent before the connection was bound). */
+  v1Inbound(connectionId: string, env: FakeV1Envelope): void {
+    this.v1Box(connectionId).inbound.push({ ...env, createdAt: env.createdAt ?? this.nowMs });
+  }
+
+  /** An outbound envelope a connection's protocol-1 mailbox still holds (sent by a desktop over protocol 1). */
+  v1Outbound(connectionId: string, env: FakeV1Envelope): void {
+    const box = this.v1Box(connectionId);
+    box.outbound = box.outbound.filter((e) => e.id !== env.id);
+    box.outbound.push({ ...env, createdAt: env.createdAt ?? this.nowMs });
+  }
+
+  /** What a connection's protocol-1 mailbox holds now (copies). */
+  v1Mailbox(connectionId: string): { inbound: FakeV1Envelope[]; outbound: FakeV1Envelope[] } {
+    const box = this.v1.get(connectionId);
+    return { inbound: clone(box?.inbound ?? []), outbound: clone(box?.outbound ?? []) };
+  }
+
+  private v1Box(connectionId: string): { inbound: FakeV1Envelope[]; outbound: FakeV1Envelope[] } {
+    let box = this.v1.get(connectionId);
+    if (!box) {
+      box = { inbound: [], outbound: [] };
+      this.v1.set(connectionId, box);
+    }
+    return box;
+  }
+
+  /**
+   * The bind's import (design 8): the connection's protocol-1 inbound becomes agent records in the home thread
+   * (importedFrom = the envelope), every outbound envelope still held becomes a user record whose clientOpId is the
+   * envelope id, with one delivery under that envelope id. Each expires 7 days after its envelope was created. The
+   * imported inbound leaves the mailbox. Idempotent by envelope id.
+   */
+  private importV1(a: AgentState, connectionId: string): void {
+    const box = this.v1.get(connectionId);
+    const t = this.s.threads.get(a.agentId);
+    if (!box || !t) return;
+    const imported = new Set<string>();
+    for (const r of t.records.values()) if (r.view.importedFrom !== null) imported.add(r.view.importedFrom);
+    for (const env of box.inbound) {
+      if (imported.has(env.id)) continue;
+      const rec = this.appendRecord(t, {
+        kind: 'message', sender: { kind: 'agent', agentId: a.agentId }, addressed: { all: false, agentIds: [] },
+        body: env.body, links: [...(env.links ?? [])], clientOpId: null, delivery: null,
+        expiresAtCap: (env.createdAt ?? this.nowMs) + THREAD_RECORD_TTL_MS,
+      });
+      rec.importedFrom = env.id;
+    }
+    box.inbound = [];
+    for (const env of box.outbound) {
+      if (imported.has(env.id)) continue;
+      const rec = this.appendRecord(t, {
+        kind: 'message', sender: { kind: 'user', agentId: null }, addressed: { all: true, agentIds: [] },
+        body: env.body, links: [...(env.links ?? [])], clientOpId: env.id, delivery: null,
+        expiresAtCap: (env.createdAt ?? this.nowMs) + THREAD_RECORD_TTL_MS,
+      });
+      rec.importedFrom = env.id;
+      this.createDelivery(rec, a.agentId, true, env.pickedUp ? 'picked_up' : 'on_bridge', env.id);
+      this.rememberOp(env.id, ROUTE.postMessage, rec.recordId, { record: clone(rec), duplicate: false });
+    }
   }
 
   /** What the account holds about a relay connection (null when unknown). */
@@ -1308,6 +1387,8 @@ export class FakeThreadsRelay {
     next.agentId = agentId;
     a.generation += 1;
     a.connection = { ...this.newConnState(next), bindState: 'bound' };
+    // Step 4 of a replace runs the full bind on the new connection: whatever it held is imported.
+    this.importV1(a, next.connectionId);
     for (const d of this.s.deliveries.values()) {
       if (d.agentId === agentId && d.state === 'on_bridge') this.moveDelivery(d, 'queued', null, true);
     }
@@ -1374,7 +1455,9 @@ export class FakeThreadsRelay {
     return this.agentOperation(agentId, body, ROUTE.bindAgent, 'bind', false, (a) => {
       if (!a.connection || a.connection.state === 'revoked') fail(CODE.connection_unavailable, { connectionId: a.connection?.connectionId ?? '' });
       return () => {
-        if (a.connection) a.connection.bindState = 'bound';
+        if (!a.connection) return;
+        if (a.connection.bindState !== 'bound') this.importV1(a, a.connection.connectionId);
+        a.connection.bindState = 'bound';
       };
     });
   }

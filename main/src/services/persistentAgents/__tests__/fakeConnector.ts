@@ -232,6 +232,14 @@ export function createFakeConnector(opts: FakeConnectorOptions = {}): FakeConnec
         }));
       },
     } : {}),
+    pairingFor(h: ConnectionHandle, p: { pairingCode: string; token: string | null; issuedAtMs: number }) {
+      calls.push({ method: 'pairingFor', handle: h, args: [p] });
+      return {
+        kind: 'bridge' as const, connectionId: h.connectionId, transport: 'relay-mcp' as const,
+        mcpUrl: 'https://relay.example.test/mcp/x', httpBase: 'https://relay.example.test/http/x', pairingCode: p.pairingCode,
+        pairingExpiresAt: new Date(p.issuedAtMs + 595_000).toISOString(), oneTimeToken: null, instructionBrief: null,
+      };
+    },
     dispose() { fake.disposed += 1; },
   };
   fake.connector = connector;

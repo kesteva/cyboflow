@@ -991,3 +991,34 @@ describe('fake thread store: group threads', () => {
     expect((await acc.d2.createThread({ threadId: G, clientOpId: op('ct'), title: 'y', memberAgentIds: [A], ...acc.w() })).title).toBe('x');
   });
 });
+
+describe('FakeThreadsRelay — the bind\'s import of a protocol-1 mailbox', () => {
+  it('imports inbound as agent records and held outbound as user records named by their envelope id, once', async () => {
+    const relay = new FakeThreadsRelay();
+    const d = checked(relay.device());
+    const conn = relay.createConnection();
+    await d.registerAgent({ agentId: A, clientOpId: 'reg-1', handle: 'duet', name: 'Duet', vendor: 'v', connectionId: conn });
+    const created = relay.nowMs - 3 * 24 * 3_600_000;
+    relay.v1Inbound(conn, { id: 'env-in-1', body: 'reply before the bind', createdAt: created });
+    relay.v1Outbound(conn, { id: 'out-1', body: 'sent before the bind', createdAt: created, pickedUp: true });
+    await d.bindAgent(A, { clientOpId: 'bind-1', expectGeneration: 1 });
+    const recs = relay.records(A).filter((r) => r.importedFrom !== null);
+    expect(recs.map((r) => [r.sender.kind, r.importedFrom, r.clientOpId, r.body])).toEqual([
+      ['agent', 'env-in-1', null, 'reply before the bind'],
+      ['user', 'out-1', 'out-1', 'sent before the bind'],
+    ]);
+    for (const r of recs) expect(r.expiresAt).toBe(created + 7 * 24 * 3_600_000);
+    expect(relay.deliveries(recs[1].recordId).map((x) => [x.agentId, x.state])).toEqual([[A, 'picked_up']]);
+    expect(relay.v1Mailbox(conn).inbound).toEqual([]);
+    // A re-post under the old envelope id is answered with the imported record.
+    const state = relay.accountState();
+    const again = await d.postMessage(A, {
+      clientOpId: 'out-1', body: 'sent before the bind', mentions: [], expectEpoch: state.epoch,
+      expectHistoryGeneration: state.historyGeneration,
+    });
+    expect(again).toMatchObject({ duplicate: true, record: { recordId: recs[1].recordId } });
+    // A repeat bind imports nothing more.
+    await d.bindAgent(A, { clientOpId: 'bind-2', expectGeneration: 1 });
+    expect(relay.records(A).filter((r) => r.importedFrom !== null)).toHaveLength(2);
+  });
+});
