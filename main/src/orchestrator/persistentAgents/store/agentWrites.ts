@@ -49,6 +49,9 @@ export async function createAgent(
     ).run(agentId, handle, input.agent.displayName.trim(), input.agent.vendor, input.agent.githubLogin ?? null, now, now);
     insertConnectionRow(core, connectionId, agentId, input.connection, now, { isCurrent: 1, swapState: null, swapFrom: null });
     ensureHomeThreadInTxn(core, agentId, input.identity ?? null, now);
+    // Created here, so its thread syncs here from the start, as every reply was stored under protocol 1. Only
+    // here: an adopted agent's thread (directoryWrites) syncs once it is opened on this machine.
+    core.stmt('UPDATE persistent_agent_threads SET opened_at = ? WHERE id = ? AND opened_at IS NULL').run(now, agentId);
     return { result: { agentId, connectionId, handle }, emits: [a('agents', agentId), a('threads', agentId)] };
   });
 }

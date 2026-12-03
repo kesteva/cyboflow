@@ -101,6 +101,12 @@ const agentMsg = (rid: string, over: Partial<InboundBatch['messages'][number]> =
 });
 
 describe('createAgent', () => {
+  it('the home thread of an agent created here counts as opened, so its records sync without it being viewed', async () => {
+    const { agentId } = await seedAgent();
+    expect(raw.prepare('SELECT is_home, opened_at FROM persistent_agent_threads WHERE id = ?').get(agentId))
+      .toEqual({ is_home: 1, opened_at: clock.now().toISOString() });
+  });
+
   it('createAgent derives a unique handle', async () => {
     const a = await store.createAgent({ agent: { displayName: 'Dot Bot', vendor: 'openai-dots' }, connection: BRIDGE_CONN });
     const b = await store.createAgent({ agent: { displayName: 'Dot Bot', vendor: 'openai-dots' }, connection: BRIDGE_CONN });

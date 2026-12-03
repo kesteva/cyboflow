@@ -749,7 +749,7 @@ never deleted); any other thread has a client-minted `th_` id and 1–8 agent me
 position is `(epoch, seq)`: `seq` counts per thread, `epoch` changes only when cyboflow cloud is
 restored, and every bound and marker compares in write order (`compareWriteOrder`).
 
-- **Tables** (migrations 154–158): `persistent_agent_threads` (summary, round state, clear bound,
+- **Tables** (migrations 154–159): `persistent_agent_threads` (summary, round state, clear bound,
   epoch starts, read marker, sync positions, the per-machine "opened here" mark),
   `persistent_agent_thread_members` (current members), `persistent_agent_thread_messages` (records,
   pending posts and the pre-cut-over rows, unique on `(thread_id, epoch, seq)`, `record_id` and
@@ -757,7 +757,10 @@ restored, and every bound and marker compares in write order (`compareWriteOrder
   foreign key to messages), `persistent_agent_feed_state` (cursor, epoch, history option per
   account and origin), `persistent_agent_thread_ranges` (seq ranges held and closed gaps) and
   `persistent_agent_delete_ledger`. Migration 157 copied the pre-thread `persistent_agent_messages`
-  into home threads with their order frozen and dropped that table in the same file.
+  into home threads with their order frozen and dropped that table in the same file. The home thread
+  of an agent created on this machine (159 stamps those from before it) counts as opened here, so its
+  records sync without the thread being viewed, as every reply was stored under protocol 1; an
+  adopted agent's thread syncs once it is opened on this machine.
 - **Display order** is decided in main, never by a clock: pre-cut-over rows (band 0) in their old
   order, then records by seq (band 1), then pending posts (band 2) in insert order; a post that
   stopped (failed, or outcome unknown after a restore) is frozen where it was. The renderer sorts by

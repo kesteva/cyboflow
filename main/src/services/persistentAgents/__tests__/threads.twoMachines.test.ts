@@ -156,6 +156,36 @@ async function settle(...ms: Machine[]): Promise<void> {
 }
 
 describe('two machines, one account: the cut-over and parity of the home thread', () => {
+  it('a reply to an agent created here is stored without its thread being opened; an adopted agent\'s thread syncs once opened', async () => {
+    const relay = new FakeThreadsRelay();
+    const relayConnectionId = relay.createConnection();
+    const a = machine(relay, 'a', seedPreCutover(relay, relayConnectionId));
+    a.fake.script.pushReconcile(async (): Promise<ReconcileResult[]> => {
+      relay.v1Outbound(relayConnectionId, { id: 'amb-1', body: 'maybe sent', createdAt: relay.nowMs - 40 * MIN });
+      return [{ messageId: 'amb-1', outcome: 'found', receipt: { state: 'on_bridge', acceptedAt: new Date(relay.nowMs).toISOString() } }];
+    });
+    a.comp.start();
+    await vi.waitFor(() => expect(a.raw.prepare('SELECT bind_state FROM persistent_agent_connections WHERE id = ?').get('conn-a'))
+      .toEqual({ bind_state: 'bound' }), { timeout: 5_000 });
+    await settle(a);
+    const b = machine(relay, 'b');
+    b.comp.start();
+    await vi.waitFor(() => expect(b.comp.service.listAgents({ includeArchived: false }).map((v) => v.id)).toEqual([AGENT]), { timeout: 5_000 });
+    await settle(b);
+
+    relay.vendorPost(AGENT, { body: 'reply after the bind', threadId: AGENT });
+    await settle(a, b);
+    const stored = (m: Machine): unknown =>
+      m.raw.prepare('SELECT band FROM persistent_agent_thread_messages WHERE thread_id = ? AND body = ?').get(AGENT, 'reply after the bind');
+    // A created the agent: its thread syncs as protocol 1 pulled every reply, never viewed.
+    expect(stored(a)).toEqual({ band: 1 });
+    // B adopted it: nothing is fetched until the thread is opened there.
+    expect(stored(b)).toBeUndefined();
+    b.comp.service.getThread({ threadId: AGENT, limit: 50 });
+    await settle(b);
+    expect(stored(b)).toEqual({ band: 1 });
+  });
+
   it('A upgrades and binds (import, re-post, receipts); B adopts; both show the same thread; probe, repair and replace work from either', async () => {
     const relay = new FakeThreadsRelay();
     const relayConnectionId = relay.createConnection();
@@ -172,8 +202,10 @@ describe('two machines, one account: the cut-over and parity of the home thread'
       return [{ messageId: 'amb-1', outcome: 'found', receipt: { state: 'on_bridge', acceptedAt: new Date(relay.nowMs).toISOString() } }];
     });
     a.comp.start();
-    // Before anything is bound the queued send waits (a pending post), and nothing was sent over protocol 1.
-    expect(a.comp.service.getThread({ threadId: AGENT, limit: 50 }).messages.find((v) => v.body === 'queued one')?.postState).toBe('pending');
+    // Before anything is bound the queued send waits (a pending post), and nothing was sent over protocol 1. Read from
+    // the database: reading the thread through the service would mark it opened here.
+    expect(a.raw.prepare('SELECT post_state FROM persistent_agent_thread_messages WHERE body = ?').get('queued one'))
+      .toEqual({ post_state: 'pending' });
     await vi.waitFor(() => expect(a.raw.prepare('SELECT bind_state FROM persistent_agent_connections WHERE id = ?').get('conn-a'))
       .toEqual({ bind_state: 'bound' }), { timeout: 5_000 });
     await settle(a);
