@@ -565,6 +565,12 @@ export function parseRemote(json: string | null): Record<string, unknown> {
  */
 export const SWAP_BASE_GENERATION_KEY = 'swapBaseGeneration';
 
+/**
+ * The remote_json key holding when this machine last sent a connection-verification probe over protocol 1 to a
+ * connection not bound to agent threads yet (applyVerifyOutcome): at most one probe per connection per window.
+ */
+export const PROBE_SENT_AT_KEY = 'probeSentAt';
+
 /** The directory generation a swap target was started under (null when none was recorded). */
 export function swapBaseGenerationOf(row: Pick<ConnectionRow, 'remote_json'>): number | null {
   const v = parseRemote(row.remote_json)[SWAP_BASE_GENERATION_KEY];

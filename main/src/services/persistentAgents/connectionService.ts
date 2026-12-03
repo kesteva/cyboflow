@@ -14,7 +14,7 @@
  * Pairing payloads are cached in memory only, always without the one-time token / brief.
  */
 import type { LoggerLike } from '../../orchestrator/types';
-import type { PersistentAgentStore } from '../../orchestrator/persistentAgents/persistentAgentStore';
+import type { PersistentAgentStore, ProtocolOneProbe } from '../../orchestrator/persistentAgents/persistentAgentStore';
 import { parseCapabilities, parseVerifyFacts, type ConnectionRow, type NewConnectionRow } from '../../orchestrator/persistentAgents/rows';
 import {
   PERSISTENT_AGENT_MAX_DISPLAY_NAME,
@@ -31,7 +31,7 @@ import {
   type VerifyView,
 } from '../../../../shared/types/persistentAgents';
 import type { DisconnectOutcome } from '../../orchestrator/persistentAgentsBridge';
-import type { AgentConnector, ConnectRequest, ConnectRequestInput, ConnectionHandle } from './connectorContract';
+import type { AgentConnector, ConnectRequest, ConnectRequestInput, ConnectionHandle, ReconcileItem } from './connectorContract';
 import { ConnectorError, asConnectorError, isNamedCoreError } from './connectorErrors';
 import type { ConnectorRegistry } from './connectorRegistry';
 import type { CredentialService } from './credentialService';
@@ -48,6 +48,7 @@ import {
   PairingNotSupportedError,
   SwapInProgressError,
 } from './errors';
+import { isConnectionBound } from './legacyInboundMirror';
 import { budgetKeyFor, type TokenBuckets } from './tokenBucket';
 
 export const REVOKE_BACKOFF_MS = [30_000, 120_000, 600_000, 3_600_000, 21_600_000] as const;
@@ -288,7 +289,8 @@ export class ConnectionService {
     } catch (err) {
       throw await this.connectorFailure('connector-verify', err, { id: h.connectorId, version: h.connectorVersion }, connectionId);
     }
-    const { probeQueued } = await this.deps.store.applyVerifyOutcome(connectionId, outcome);
+    const { probe } = await this.deps.store.applyVerifyOutcome(connectionId, outcome);
+    const probeQueued = probe !== null && (await this.sendProtocolOneProbe(connector, h, probe));
     this.deps.pump.kick(connectionId);
     const after = this.deps.store.getConnectionRow(connectionId) ?? row;
     const h2 = this.deps.buildHandle(connectionId);
@@ -306,6 +308,32 @@ export class ConnectionService {
       facts,
       probeQueued,
     };
+  }
+
+  /**
+   * Send a verification probe to a connection that is not bound to agent threads yet, through the connector's
+   * idempotent protocol-1 outbound path (the reconcile re-post: the probe's id is its envelope id). It is not a
+   * user post (design 8 holds those until the bind): it is the envelope whose pickup, followed by a reply, is the
+   * connection's round-trip evidence. Returns whether the relay took it; a failure releases the probe window so
+   * the next verify tries again, and a 426 connection_bound records the connection as bound elsewhere.
+   */
+  private async sendProtocolOneProbe(connector: AgentConnector, h: ConnectionHandle, probe: ProtocolOneProbe): Promise<boolean> {
+    const item: ReconcileItem = {
+      messageId: probe.messageId, contentHash: '', createdAt: this.deps.now().toISOString(), body: probe.body, links: [],
+      kind: 'text',
+    };
+    try {
+      const [res] = await connector.reconcile(h, [item], item.createdAt, { signal: AbortSignal.timeout(CALL_TIMEOUT_MS) });
+      if (res?.outcome === 'found') return true;
+      this.deps.logger.warn('[persistent-agents] verification probe refused', { connectionId: h.connectionId });
+    } catch (err) {
+      if (isConnectionBound(err)) await this.deps.store.recordConnectionBindState(h.connectionId, 'importing').catch(() => false);
+      this.deps.logger.info('[persistent-agents] verification probe not sent', {
+        connectionId: h.connectionId, error: err instanceof ConnectorError ? err.kind : 'unexpected',
+      });
+    }
+    await this.deps.store.clearProbeWindow(h.connectionId).catch(() => undefined);
+    return false;
   }
 
   // -------------------------------------------------------------------------

@@ -7,7 +7,8 @@ import {
   CredentialUndecryptableError,
   NoSwapInProgressError,
 } from '../errors';
-import type { ConnectRequest, InboundBatch } from '../connectorContract';
+import type { ConnectRequest, InboundBatch, ReconcileItem } from '../connectorContract';
+import { THREADS_ERROR_CODES } from '../threadsContract';
 import { buildConnectionView } from '../../../orchestrator/persistentAgents/views';
 import type { SwapState } from '../../../../../shared/types/persistentAgents';
 import { createFakeConnector, emptyBatch, makeHarness, type Harness } from './fakeConnector';
@@ -373,5 +374,75 @@ describe('disconnect / control / repair', () => {
     expect(JSON.parse(String(conn(connectionId)?.remote_json)).pairedClient).toBeNull();
     expect(h.connections.getPairing(connectionId)?.pairingCode).toBe('NEW-CODE-9999');
     expect(kick).toHaveBeenCalledWith(connectionId);
+  });
+});
+
+describe('verify: the protocol-1 probe of a connection not bound yet', () => {
+  const probes = (fake: ReturnType<typeof createFakeConnector>): ReconcileItem[] => fake.calls
+    .filter((c) => c.method === 'reconcile')
+    .flatMap((c) => c.args[0] as ReconcileItem[])
+    .filter((i) => i.messageId.startsWith('probe:'));
+
+  it('sends the probe over the idempotent protocol-1 path, at most once per 10 minutes', async () => {
+    const fake = createFakeConnector({ now: () => h.clock.now() });
+    h = makeHarness({ connectors: [fake] });
+    fake.script.setDefaultReconcile('found');
+    const { connectionId } = await connectBridge();
+    fake.script.pushVerify({ facts: [], probe: { body: 'Reply with lantern.' } });
+    expect((await h.connections.verify(connectionId)).probeQueued).toBe(true);
+    expect(probes(fake)).toEqual([expect.objectContaining({ body: 'Reply with lantern.', kind: 'text', links: [] })]);
+    // Not a thread post and not a row: nothing is added to the home thread.
+    expect((h.raw.prepare('SELECT COUNT(*) AS n FROM persistent_agent_thread_messages').get() as { n: number }).n).toBe(0);
+
+    h.clock.advance(5 * 60_000);
+    fake.script.pushVerify({ facts: [], probe: { body: 'Reply with lantern.' } });
+    expect((await h.connections.verify(connectionId)).probeQueued).toBe(false);
+    expect(probes(fake)).toHaveLength(1);
+
+    h.clock.advance(5 * 60_000);
+    fake.script.pushVerify({ facts: [], probe: { body: 'Reply with lantern.' } });
+    expect((await h.connections.verify(connectionId)).probeQueued).toBe(true);
+    const sent = probes(fake);
+    expect(sent).toHaveLength(2);
+    expect(sent[0].messageId).not.toBe(sent[1].messageId);
+  });
+
+  it('a probe the relay did not take releases the window: the next verify sends one at once', async () => {
+    const fake = createFakeConnector({ now: () => h.clock.now() });
+    h = makeHarness({ connectors: [fake] });
+    const { connectionId } = await connectBridge();
+    fake.script.pushReconcile(new ConnectorError('retryable', 'relay down'));
+    fake.script.pushVerify({ facts: [], probe: { body: 'ping' } });
+    expect((await h.connections.verify(connectionId)).probeQueued).toBe(false);
+    fake.script.pushReconcile(async () => {
+      const items = fake.calls.filter((c) => c.method === 'reconcile').at(-1)?.args[0] as ReconcileItem[];
+      return items.map((i) => ({ messageId: i.messageId, outcome: 'found' as const, receipt: { state: 'on_bridge' as const, acceptedAt: h.clock.now().toISOString() } }));
+    });
+    fake.script.pushVerify({ facts: [], probe: { body: 'ping' } });
+    expect((await h.connections.verify(connectionId)).probeQueued).toBe(true);
+    expect(probes(fake)).toHaveLength(2);
+  });
+
+  it('a 426 connection_bound on the probe records the connection as bound elsewhere', async () => {
+    const fake = createFakeConnector({ now: () => h.clock.now() });
+    h = makeHarness({ connectors: [fake] });
+    const { connectionId } = await connectBridge();
+    fake.script.pushReconcile(new ConnectorError('upgrade_required', 'bound', { code: THREADS_ERROR_CODES.connection_bound }));
+    fake.script.pushVerify({ facts: [], probe: { body: 'ping' } });
+    expect((await h.connections.verify(connectionId)).probeQueued).toBe(false);
+    expect(conn(connectionId)?.bind_state).toBe('importing');
+  });
+
+  it('a connection that is bound (or binding) gets no protocol-1 probe: the directory probes it', async () => {
+    const fake = createFakeConnector({ now: () => h.clock.now() });
+    h = makeHarness({ connectors: [fake] });
+    fake.script.setDefaultReconcile('found');
+    const { connectionId } = await connectBridge();
+    for (const state of ['importing', 'bound']) {
+      setConn(connectionId, { bind_state: state });
+      fake.script.pushVerify({ facts: [], probe: { body: 'ping' } });
+      expect((await h.connections.verify(connectionId)).probeQueued).toBe(false);
+    }
+    expect(probes(fake)).toHaveLength(0);
   });
 });

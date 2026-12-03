@@ -80,7 +80,10 @@ export interface VerifyOutcome {
   /** Shallow-merged into remote_json (null stores null). Non-secret. */
   remotePatch?: Record<string, unknown>;
   observed?: VerifiedFlag[];
-  /** When set and no probe was queued on this connection in the last 10 min, the core enqueues it (is_probe=1, author 'local'). */
+  /**
+   * When set, the connection is not bound to agent threads yet and no probe went to it in the last 10 min, the
+   * core sends this text over protocol 1 (through reconcile, under a probe envelope id; it is not a thread post).
+   */
   probe?: { body: string };
 }
 

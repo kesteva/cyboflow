@@ -19,7 +19,8 @@ import type {
 } from '../../../services/persistentAgents/connectorContract';
 import { AgentNotFoundError, AgentNotSendableError, ConnectionNotFoundError, SwapInProgressError } from '../errors';
 import {
-  SWAP_BASE_GENERATION_KEY, parseCapabilities, swapBaseGenerationOf, type ConnectionPatch, type NewConnectionRow,
+  PROBE_SENT_AT_KEY, SWAP_BASE_GENERATION_KEY, parseCapabilities, parseRemote, swapBaseGenerationOf, type ConnectionPatch,
+  type NewConnectionRow,
 } from '../rows';
 import {
   GLOBAL_QUEUE,
@@ -41,6 +42,9 @@ import {
   requireConnection,
   queueKeyForConnection,
 } from './reads';
+
+/** At most one protocol-1 verification probe per connection in this window. */
+export const PROBE_WINDOW_MS = 10 * 60_000;
 
 export interface DisconnectAgentResult { connectionId: string; credentialId: string | null; lastReference: boolean }
 
@@ -219,11 +223,23 @@ export async function markStale(core: StoreCore, nowDate: Date): Promise<string[
   });
 }
 
+/** A connection-verification probe the caller is to send over protocol 1 (its envelope id and text). */
+export interface ProtocolOneProbe { messageId: string; body: string }
+
+/**
+ * Store a verify outcome (facts, remote patch, observed flags). When the connector asks for a probe and the
+ * connection is this machine's own Bridge connection that is not bound to agent threads yet, and no probe went to
+ * it in the last PROBE_WINDOW_MS, the probe is returned for the caller to send over protocol 1 (its envelope
+ * becomes the pickup that, with a reply, is the round-trip evidence: a replace target, a local swap target, or the
+ * first connection of an agent the directory does not know yet). A bound connection is probed through the
+ * account directory instead (POST /agents/:id/probe), so none is returned for it. The window is recorded on the
+ * connection in the same transaction (PROBE_SENT_AT_KEY); clearProbeWindow releases it when the send failed.
+ */
 export async function applyVerifyOutcome(
   core: StoreCore,
   connectionId: string,
   v: VerifyOutcome,
-): Promise<{ probeQueued: boolean }> {
+): Promise<{ probe: ProtocolOneProbe | null }> {
   return core.write(queueKeyForConnection(core, connectionId), () => {
     const now = core.iso();
     const conn = requireConnection(core, connectionId);
@@ -231,15 +247,37 @@ export async function applyVerifyOutcome(
     for (const f of v.observed ?? []) {
       if (isOneOf(VERIFIED_FLAGS, f) && caps.observed[f] === undefined) caps.observed[f] = now;
     }
+    let probe: ProtocolOneProbe | null = null;
+    const remote = parseRemote(conn.remote_json);
+    if (v.probe && typeof v.probe.body === 'string' && v.probe.body !== '' && conn.kind === 'bridge'
+      && conn.state !== 'revoked' && conn.connect_state === null && conn.remote_id !== null
+      && remote.directoryMirror !== true && (conn.bind_state ?? 'unbound') === 'unbound') {
+      const sentAt = remote[PROBE_SENT_AT_KEY];
+      const last = typeof sentAt === 'string' ? Date.parse(sentAt) : Number.NaN;
+      if (!Number.isFinite(last) || core.now().getTime() - last >= PROBE_WINDOW_MS) {
+        probe = { messageId: `probe:${core.newId()}`, body: v.probe.body };
+      }
+    }
+    const remoteJson = mergeRemoteJson(
+      mergeRemoteJson(conn.remote_json, v.remotePatch),
+      probe ? { [PROBE_SENT_AT_KEY]: now } : undefined,
+    );
     core.stmt(
       `UPDATE persistent_agent_connections SET remote_json = ?, verify_json = ?, capabilities_json = ?, updated_at = ?
         WHERE id = ?`,
-    ).run(mergeRemoteJson(conn.remote_json, v.remotePatch), JSON.stringify(v.facts ?? []), JSON.stringify(caps), now, connectionId);
-    const emits: Emit[] = [a('connection', conn.agent_id)];
-    // A probe is no longer queued here: the account directory sends one (POST /agents/:id/probe), and a
-    // connection not in the directory yet gets its evidence from what its own mailbox reports.
-    const probeQueued = false;
-    return { result: { probeQueued }, emits };
+    ).run(remoteJson, JSON.stringify(v.facts ?? []), JSON.stringify(caps), now, connectionId);
+    return { result: { probe }, emits: [a('connection', conn.agent_id)] };
+  });
+}
+
+/** The protocol-1 probe could not be sent: the next verify may send one at once. */
+export async function clearProbeWindow(core: StoreCore, connectionId: string): Promise<void> {
+  return core.write(queueKeyForConnection(core, connectionId), () => {
+    const conn = getConnectionRow(core, connectionId);
+    if (!conn || typeof parseRemote(conn.remote_json)[PROBE_SENT_AT_KEY] !== 'string') return { result: undefined, emits: [] };
+    core.stmt('UPDATE persistent_agent_connections SET remote_json = ?, updated_at = ? WHERE id = ?')
+      .run(mergeRemoteJson(conn.remote_json, { [PROBE_SENT_AT_KEY]: null }), core.iso(), connectionId);
+    return { result: undefined, emits: [] };
   });
 }
 

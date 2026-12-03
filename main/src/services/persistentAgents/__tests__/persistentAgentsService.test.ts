@@ -126,6 +126,29 @@ describe('PersistentAgentsService', () => {
     expect(page.messages.map((m) => [m.id, m.postState, m.sendState])).toEqual([[messageId, 'pending', 'queued']]);
   });
 
+  it('verify probes a directory agent through the directory only once its connection is bound; before that over protocol 1', async () => {
+    const fake = createFakeConnector({ now: () => h.clock.now() });
+    h = makeHarness({ connectors: [fake], cutover: true });
+    fake.script.setDefaultReconcile('found');
+    const threads = stubThreads();
+    const svc = makeService(ON, threads);
+    const { agentId, connectionId } = await svc.connect({ agent: { displayName: 'Dot', vendor: 'openai-dots' }, connection: BRIDGE });
+    h.raw.prepare(`UPDATE persistent_agents SET relay_generation = 1, directory_state = 'registered' WHERE id = ?`).run(agentId);
+    const v1Probes = (): number => fake.calls.filter((c) => c.method === 'reconcile').length;
+
+    fake.script.pushVerify({ facts: [], probe: { body: 'ping' } });
+    expect((await svc.verify({ connectionId })).probeQueued).toBe(true);
+    expect(threads.lifecycle.probe).not.toHaveBeenCalled();
+    expect(v1Probes()).toBe(1);
+
+    h.raw.prepare(`UPDATE persistent_agent_connections SET bind_state = 'bound' WHERE id = ?`).run(connectionId);
+    h.clock.advance(11 * 60_000);
+    fake.script.pushVerify({ facts: [], probe: { body: 'ping' } });
+    expect((await svc.verify({ connectionId })).probeQueued).toBe(true);
+    expect(threads.lifecycle.probe).toHaveBeenCalledWith(agentId);
+    expect(v1Probes()).toBe(1);
+  });
+
   it('send with nobody signed in and an unstamped agent asks to sign in; nothing is stored', async () => {
     h = makeHarness({ connectors: [createFakeConnector()], cutover: true });
     const svc = makeService(ON, stubThreads(null));

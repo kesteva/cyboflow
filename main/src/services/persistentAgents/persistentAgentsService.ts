@@ -24,7 +24,7 @@ import type {
 } from '../../orchestrator/persistentAgentsBridge';
 import type { PersistentAgentStore } from '../../orchestrator/persistentAgents/persistentAgentStore';
 import { isValidLink } from '../../orchestrator/persistentAgents/persistentAgentStore';
-import { isDirectoryAgent, toConnectionHandle, type AgentRow, type ThreadsIdentity } from '../../orchestrator/persistentAgents/rows';
+import { isDirectoryAgent, parseRemote, toConnectionHandle, type AgentRow, type ThreadsIdentity } from '../../orchestrator/persistentAgents/rows';
 import {
   DISABLED_AVAILABILITY,
   buildActivityView,
@@ -433,8 +433,11 @@ export class PersistentAgentsService implements PersistentAgentsFacade {
     const row = this.deps.store.getConnectionRow(input.connectionId);
     if (!row) throw new ConnectionNotFoundError(input.connectionId);
     const agent = row.is_current === 1 ? this.directoryAgent(row.agent_id) : null;
+    // A connection of this machine's that is not bound yet is probed over protocol 1 (ConnectionService.verify):
+    // its mailbox still serves protocol-1 envelopes. A bound one, or a directory mirror, through the directory.
+    const ownUnbound = parseRemote(row.remote_json).directoryMirror !== true && (row.bind_state ?? 'unbound') === 'unbound';
     let probeQueued = false;
-    if (agent && row.state !== 'revoked') {
+    if (agent && row.state !== 'revoked' && !ownUnbound) {
       // Round-trip evidence through the directory: the probe's pickup verifies the connection (the feed reports it).
       await this.deps.threads?.lifecycle.probe(agent.id);
       probeQueued = true;

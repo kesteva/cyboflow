@@ -85,7 +85,7 @@ import * as directoryWrites from './store/directoryWrites';
 import * as lifecycleWrites from './store/lifecycleWrites';
 import * as cutoverWrites from './store/cutoverWrites';
 import type { AgentListData, CredentialReferenceRow } from './store/reads';
-import type { DisconnectAgentResult, RemoteRevokeRecord } from './store/connectionWrites';
+import type { DisconnectAgentResult, ProtocolOneProbe, RemoteRevokeRecord } from './store/connectionWrites';
 
 export {
   contentHashOf,
@@ -97,7 +97,7 @@ export {
 } from './store/sanitize';
 export { UNDELIVERABLE_COPY } from './store/storeCore';
 export type { AgentConnectionsData, AgentListData, CredentialReferenceRow } from './store/reads';
-export type { DisconnectAgentResult, RemoteRevokeRecord } from './store/connectionWrites';
+export type { DisconnectAgentResult, ProtocolOneProbe, RemoteRevokeRecord } from './store/connectionWrites';
 export type { FeedPageApplyResult, SnapshotApplyResult } from './store/feedWrites';
 export type { DeleteAcceptResult, DeleteReplayEntry, DeleteReplayRequest } from './store/deleteLedgerWrites';
 export { DELETE_LEDGER_REPLAY_WINDOW_MS, deleteReplayRequest } from './store/deleteLedgerWrites';
@@ -157,8 +157,17 @@ export class PersistentAgentStore {
     return connectionWrites.markStale(this.core, nowDate);
   }
 
-  applyVerifyOutcome(connectionId: string, v: VerifyOutcome): Promise<{ probeQueued: boolean }> {
+  /**
+   * Store a verify outcome; returns the protocol-1 verification probe to send when the connection is this
+   * machine's own Bridge connection, not bound to agent threads yet, and was not probed in the last 10 minutes.
+   */
+  applyVerifyOutcome(connectionId: string, v: VerifyOutcome): Promise<{ probe: ProtocolOneProbe | null }> {
     return connectionWrites.applyVerifyOutcome(this.core, connectionId, v);
+  }
+
+  /** The protocol-1 probe could not be sent: the next verify may send one at once. */
+  clearProbeWindow(connectionId: string): Promise<void> {
+    return connectionWrites.clearProbeWindow(this.core, connectionId);
   }
 
   /** New pairing: back to 'pending'; verified_at and observed flags are kept. */
