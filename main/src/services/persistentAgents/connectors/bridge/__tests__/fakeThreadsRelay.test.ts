@@ -487,6 +487,29 @@ describe('fake thread store: history option and expiry', () => {
     // a late pickup report still wins over the expiry
     expect(acc.relay.setDeliveryState(rec.recordId, A, 'picked_up')).toBe(true);
   });
+
+  it('with history on, a mailbox copy is not served 7 days after hand-off, with no sweep run', async () => {
+    const acc = await account();
+    await acc.d1.putSettings({ clientOpId: op('on'), history: 'on' });
+    const rec = await post(acc, A, 'kept, but the copy is not');
+    expect(rec.expiresAt).toBeNull();
+    acc.relay.handOff();
+    expect(acc.relay.deliveries(rec.recordId).map((d) => d.state)).toEqual(['on_bridge']);
+    acc.relay.advance(THREAD_RECORD_TTL_MS);
+    expect(acc.relay.vendorRead(A)).toEqual([]);
+    expect(acc.relay.deliveries(rec.recordId).map((d) => d.state)).toEqual(['expired']);
+    // the record itself is kept
+    expect((await acc.d1.getMessages(A, {})).records.map((r) => r.recordId)).toEqual([rec.recordId]);
+  });
+
+  it('a delivery still queued 7 days after creation expires at hand-off instead of leaving', async () => {
+    const acc = await account();
+    await acc.d1.putSettings({ clientOpId: op('on'), history: 'on' });
+    const rec = await post(acc, A, 'waited too long');
+    acc.relay.advance(THREAD_RECORD_TTL_MS);
+    expect(acc.relay.vendorRead(A)).toEqual([]);
+    expect(acc.relay.deliveries(rec.recordId).map((d) => d.state)).toEqual(['expired']);
+  });
 });
 
 describe('fake thread store: restore', () => {
@@ -751,6 +774,35 @@ describe('fake thread store: group threads', () => {
     await acc.d1.removeMember(G, { agentId: A, clientOpId: op('rm') });
     await acc.d1.removeMember(G, { agentId: B, clientOpId: op('rm') });
     expect((await failure(acc.d1.removeMember(G, { agentId: C, clientOpId: op('rm') }))).hasCode(CODE.last_member)).toBe(true);
+  });
+
+  it('removing a member fences its copies through the remove record; a re-add receives only later records', async () => {
+    const acc = await group();
+    const first = await post(acc, G, 'before the removal');
+    acc.relay.handOff();
+    expect(acc.relay.deliveries(first.recordId).map((d) => [d.agentId, d.state])).toEqual([[A, 'on_bridge'], [B, 'on_bridge']]);
+    await acc.d1.removeMember(G, { agentId: B, clientOpId: op('rm') });
+    expect(acc.relay.vendorRead(B)).toEqual([]);
+    expect(acc.relay.deliveries(first.recordId).find((d) => d.agentId === B)).toMatchObject({ state: 'skipped', reason: 'removed' });
+    // the remaining member still reads its copy
+    expect(acc.relay.vendorRead(A).map((i) => i.recordId)).toEqual([first.recordId]);
+    const second = await post(acc, G, 'only for A');
+    expect(acc.relay.deliveries(second.recordId).map((d) => d.agentId)).toEqual([A]);
+    await acc.d1.addMember(G, { clientOpId: op('am'), agentId: B, shareLast: 0, ...acc.w() });
+    const later = await post(acc, G, 'after the re-add');
+    expect(acc.relay.vendorRead(B).map((i) => i.recordId)).toEqual([later.recordId]);
+  });
+
+  it('a removal fence refuses at hand-off a fenced copy that a replace put back to queued', async () => {
+    const acc = await group();
+    const rec = await post(acc, G, 'handed off before the removal');
+    acc.relay.handOff(B);
+    await acc.d1.removeMember(G, { agentId: B, clientOpId: op('rm') });
+    // the replace sets every non-terminal delivery of B back to queued for its new connection
+    await acc.d1.replaceAgent(B, { clientOpId: op('re'), expectGeneration: 1, newConnectionId: acc.relay.createConnection() });
+    expect(acc.relay.deliveries(rec.recordId).find((d) => d.agentId === B)?.state).toBe('queued');
+    acc.relay.handOff(B);
+    expect(acc.relay.deliveries(rec.recordId).find((d) => d.agentId === B)).toMatchObject({ state: 'skipped', reason: 'removed' });
   });
 
   it('moves an agent\'s private record into a group it is a member of', async () => {

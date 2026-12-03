@@ -16,7 +16,9 @@
  *   epoch boundary, the restore fences (kept outside the restorable state, as the service keeps them) are
  *   re-applied, and non-terminal deliveries go back to queued;
  * - delivery states a test drives (forward moves only), vendor posts with the thread-resolution rules and the
- *   turn budget, and fault injection (a lost response after commit among them).
+ *   turn budget, and fault injection (a lost response after commit among them);
+ * - the mailbox's admission on hand-off and on every vendor read: an expired copy (7 days, or its record's
+ *   expiry) or one a member removal fenced is never served, whether or not a sweep has run.
  *
  * Everything returned is a copy. Nothing here ships in the app.
  */
@@ -330,6 +332,11 @@ interface StoreState {
   tombstones: Set<string>;
   feedFloor: number;
   connections: Map<string, ConnectionRow>;
+  /**
+   * The mailbox's removal fences, keyed by memberKey(thread, agent): the position of the member_left record of
+   * the agent's latest removal from that thread. No copy at or below it is handed off or served.
+   */
+  removalFences: Map<string, ThreadPosition>;
 }
 
 /** What survives a restore (the service keeps these outside the restorable store, written before answering). */
@@ -393,7 +400,7 @@ function emptyState(quotaBytes: number): StoreState {
     epoch: 1, changeSeq: 0, history: HISTORY_OPTIONS[0], historyGeneration: 1, userDisplayName: null, quotaBytes,
     keptBytes: 0, accountChangeSeq: 0, agents: new Map(), threads: new Map(), deliveries: new Map(), ops: new Map(),
     vendorDedupe: new Map(), deletes: new Map(), deletedRows: new Map(), tombstones: new Set(), feedFloor: 0,
-    connections: new Map(),
+    connections: new Map(), removalFences: new Map(),
   };
 }
 
@@ -504,17 +511,7 @@ export class FakeThreadsRelay {
         if (r.view.expiresAt !== null && r.view.expiresAt <= now) this.eraseRecord(t, seq);
       }
     }
-    for (const d of this.s.deliveries.values()) {
-      const rec = this.findRecord(d.recordId)?.rec.view ?? null;
-      const contentExpiry = rec?.expiresAt ?? null;
-      if (d.state === 'queued') {
-        const deadline = Math.min(contentExpiry ?? Number.POSITIVE_INFINITY, d.createdAt + THREAD_RECORD_TTL_MS);
-        if (deadline <= now) this.moveDelivery(d, 'expired', null);
-      } else if (d.state === 'on_bridge' && d.handedOffAt !== null) {
-        const deadline = Math.min(contentExpiry ?? Number.POSITIVE_INFINITY, d.handedOffAt + THREAD_RECORD_TTL_MS);
-        if (deadline <= now) this.moveDelivery(d, 'expired', null);
-      }
-    }
+    for (const d of this.s.deliveries.values()) this.expireIfDue(d);
     for (const [id, op] of this.s.ops) {
       const alive = op.recordId !== null && this.findRecord(op.recordId) !== null;
       if (!alive && op.at + THREAD_DEDUPE_TTL_MS <= now) this.s.ops.delete(id);
@@ -589,32 +586,47 @@ export class FakeThreadsRelay {
   /**
    * Hand-off: every queued delivery goes to its member's current connection once that connection is bound
    * (on_bridge); a member with no connection is skipped (disconnected), an archived one is skipped (archived).
-   * Nothing moves while threads are switched off.
+   * A delivery past its deadline expires instead, and the mailbox refuses one a removal fence covers (skipped,
+   * removed). Nothing moves while threads are switched off.
    */
   handOff(agentId?: string): void {
     if (!this.threadsEnabled) return;
     for (const d of this.sortedDeliveries()) {
       if (d.state !== 'queued' || (agentId !== undefined && d.agentId !== agentId)) continue;
+      if (this.expireIfDue(d)) continue;
       const a = this.s.agents.get(d.agentId);
       if (!a || a.archived) {
         this.moveDelivery(d, 'skipped', 'archived');
       } else if (a.connection === null || a.connection.state === 'revoked') {
         this.moveDelivery(d, 'skipped', 'disconnected');
       } else if (a.connection.bindState === 'bound') {
-        d.handedOffAt = this.nowMs;
-        this.moveDelivery(d, 'on_bridge', null);
+        if (this.fencedByRemoval(d)) {
+          this.moveDelivery(d, 'skipped', 'removed');
+        } else {
+          d.handedOffAt = this.nowMs;
+          this.moveDelivery(d, 'on_bridge', null);
+        }
       }
     }
     this.ring();
   }
 
-  /** The vendor reads its mailbox: hand-off, then every copy on its connection is picked up (and probes verify). */
+  /**
+   * The vendor reads its mailbox: hand-off, then every copy on its connection is picked up (and probes verify).
+   * Admission is checked on every read, whatever the sweep has done: a copy past its deadline expires, and one a
+   * removal fence covers is skipped (removed); neither is served.
+   */
   vendorRead(agentId: string): FakeVendorItem[] {
     this.handOff(agentId);
     const a = this.agent(agentId);
     const items: FakeVendorItem[] = [];
     for (const d of this.sortedDeliveries()) {
       if (d.agentId !== agentId || d.state !== 'on_bridge') continue;
+      if (this.expireIfDue(d)) continue;
+      if (this.fencedByRemoval(d)) {
+        this.moveDelivery(d, 'skipped', 'removed');
+        continue;
+      }
       const found = this.findRecord(d.recordId);
       if (!found || !this.isReadable(found.thread, found.rec)) continue;
       this.moveDelivery(d, 'picked_up', null);
@@ -980,6 +992,9 @@ export class FakeThreadsRelay {
     const rec = this.appendSystem(t, { code: 'member_left', agentId: q.agentId });
     const m = t.members.find((x) => x.agentId === q.agentId && x.leftSeq === null);
     if (m) m.leftSeq = rec.seq;
+    // Withdraw from the member's mailbox through the remove record: copies already handed off are never served.
+    const key = memberKey(threadId, q.agentId);
+    this.s.removalFences.set(key, maxWriteOrder(this.s.removalFences.get(key) ?? null, { epoch: rec.epoch, seq: rec.seq })!);
     for (const d of this.sortedDeliveries()) {
       if (d.threadId === threadId && d.agentId === q.agentId && (d.state === 'queued' || d.state === 'held')) {
         this.moveDelivery(d, 'skipped', 'removed');
@@ -1519,6 +1534,34 @@ export class FakeThreadsRelay {
     }
   }
 
+  /**
+   * When an undelivered copy expires: while queued, the earlier of its record's expiry and 7 days after it was
+   * created; on the mailbox, the earlier of its record's expiry and 7 days after hand-off. Null for a delivery
+   * with no running deadline.
+   */
+  private deliveryDeadline(d: DeliveryState): number | null {
+    let start: number | null = null;
+    if (d.state === 'queued') start = d.createdAt;
+    else if (d.state === 'on_bridge') start = d.handedOffAt;
+    if (start === null) return null;
+    const contentExpiry = this.findRecord(d.recordId)?.rec.view.expiresAt ?? null;
+    return Math.min(contentExpiry ?? Number.POSITIVE_INFINITY, start + THREAD_RECORD_TTL_MS);
+  }
+
+  /** Expires a delivery whose deadline has passed (the sweep, and the admission check of a hand-off or read). */
+  private expireIfDue(d: DeliveryState): boolean {
+    const deadline = this.deliveryDeadline(d);
+    return deadline !== null && deadline <= this.nowMs && this.moveDelivery(d, 'expired', null);
+  }
+
+  /** True when a removal fence covers this delivery's record (the member left at or after it). */
+  private fencedByRemoval(d: DeliveryState): boolean {
+    const fence = this.s.removalFences.get(memberKey(d.threadId, d.agentId));
+    if (!fence) return false;
+    const r = this.findRecord(d.recordId)?.rec.view;
+    return r !== undefined && isAtOrBelow({ epoch: r.epoch, seq: r.seq }, fence);
+  }
+
   private coversHead(t: ThreadState, bound: ThreadPosition): boolean {
     const head = this.headOf(t);
     return head === null || isAtOrBelow(head, bound);
@@ -1817,6 +1860,10 @@ export class FakeThreadsRelay {
 
 function deliveryKey(recordId: string, agentId: string): string {
   return `${recordId}|${agentId}`;
+}
+
+function memberKey(threadId: string, agentId: string): string {
+  return `${threadId}|${agentId}`;
 }
 
 /** Missing seqs (any order) as closed ranges of one reason, ascending. */
