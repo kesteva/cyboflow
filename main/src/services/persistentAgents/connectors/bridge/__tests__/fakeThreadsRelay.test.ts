@@ -763,6 +763,31 @@ describe('fake thread store: directory and connections', () => {
     await acc.d2.disconnectAgent(A, { clientOpId: op('dc'), expectGeneration: 2 });
   });
 
+  it('applied on completion: while running the agent keeps its old connection and generation', async () => {
+    const acc = await account([A]);
+    acc.relay.completeAgentOperationsImmediately = false;
+    acc.relay.applyAgentOperationsOnComplete = true;
+    const next = acc.relay.createConnection();
+    // a connection that cannot be used is refused at acceptance, not at completion
+    const spare = acc.relay.createConnection();
+    acc.relay.v1Revoke(spare);
+    expect((await failure(acc.d1.replaceAgent(A, { clientOpId: op('re'), expectGeneration: 1, newConnectionId: spare })))
+      .hasCode(CODE.connection_unavailable)).toBe(true);
+    const replaced = await acc.d1.replaceAgent(A, { clientOpId: 'op-defer', expectGeneration: 1, newConnectionId: next });
+    expect(replaced).toMatchObject({ state: 'running', generation: 2 });
+    expect((await acc.d1.getSnapshot()).agents[0]).toMatchObject({
+      operation: 'replace', generation: 1, connection: { connectionId: acc.conns[A] },
+    });
+    expect(acc.relay.records(A).filter((r) => r.kind === 'system')).toEqual([]);
+    expect(acc.relay.connectionInfo(next)).toEqual({ active: true, agentId: null });
+    acc.relay.completeAgentOperations();
+    expect((await acc.d1.getSnapshot()).agents[0]).toMatchObject({ operation: null, generation: 2, connection: { connectionId: next } });
+    expect(acc.relay.connectionInfo(acc.conns[A])?.active).toBe(false);
+    expect(acc.relay.records(A).filter((r) => r.kind === 'system').map((r) => r.system?.code)).toEqual(['connection_replaced']);
+    expect((await acc.d1.replaceAgent(A, { clientOpId: 'op-defer', expectGeneration: 1, newConnectionId: next })))
+      .toMatchObject({ state: 'done', generation: 2, duplicate: true });
+  });
+
   it('a protocol-1 revoke works on an unbound connection and is refused once the bind began', async () => {
     const acc = await account([A]);
     expect((() => { try { acc.relay.v1Revoke(acc.conns[A]); return null; } catch (e) { return e as ThreadsTransportError; } })()

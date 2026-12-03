@@ -156,9 +156,17 @@ export interface FakeThreadsRelayOptions {
    * Replace, disconnect and bind answer 'done' (default). With false they answer 'running' and the agent keeps
    * the operation until completeAgentOperations(): any other operation on that agent meanwhile is refused with
    * operation_in_progress (one operation per agent). The effect itself (the generation, the connection) is
-   * applied when the operation is accepted. Repair answers synchronously either way.
+   * applied when the operation is accepted, unless applyAgentOperationsOnComplete. Repair answers synchronously
+   * either way.
    */
   completeAgentOperationsImmediately?: boolean;
+  /**
+   * With completeAgentOperationsImmediately false: a running operation's effect (the generation, the connection,
+   * the system record) is applied only by completeAgentOperations(), as the service applies it once the
+   * operation's steps are done. Meanwhile the agent shows the operation with its old connection and generation;
+   * the 202 answer already names the generation the operation completes with. Default false.
+   */
+  applyAgentOperationsOnComplete?: boolean;
 }
 
 export type FakeThreadsFault =
@@ -428,7 +436,10 @@ export class FakeThreadsRelay {
   recovering = false;
   completeOperationsImmediately: boolean;
   completeAgentOperationsImmediately: boolean;
+  applyAgentOperationsOnComplete: boolean;
   readonly requests: FakeThreadsRequest[] = [];
+  /** The deferred effect of each agent's running operation (applyAgentOperationsOnComplete). */
+  private readonly pendingAgentEffects = new Map<string, () => void>();
 
   private s: StoreState;
   private fences: RestoreFences;
@@ -445,6 +456,7 @@ export class FakeThreadsRelay {
     this.nowMs = opts.nowMs ?? Date.parse('2026-12-02T12:00:00.000Z');
     this.completeOperationsImmediately = opts.completeOperationsImmediately ?? false;
     this.completeAgentOperationsImmediately = opts.completeAgentOperationsImmediately ?? true;
+    this.applyAgentOperationsOnComplete = opts.applyAgentOperationsOnComplete ?? false;
     this.s = emptyState(opts.quotaBytes ?? 1_000_000_000);
     this.fences = {
       recoveryGeneration: 1, historyGeneration: 1, history: this.s.history, tombstones: new Set(), clears: new Map(),
@@ -520,12 +532,16 @@ export class FakeThreadsRelay {
     return row ? { active: row.active, agentId: row.agentId } : null;
   }
 
-  /** Finishes every running agent operation (see completeAgentOperationsImmediately). */
+  /** Finishes every running agent operation (see completeAgentOperationsImmediately), applying a deferred effect. */
   completeAgentOperations(): void {
     for (const a of this.s.agents.values()) {
       if (a.operation === null) continue;
+      const effect = this.pendingAgentEffects.get(a.agentId);
+      this.pendingAgentEffects.delete(a.agentId);
+      effect?.();
       a.operation = null;
       a.changeSeq = this.bump();
+      this.fences.agentGenerations.set(a.agentId, Math.max(this.fences.agentGenerations.get(a.agentId) ?? 0, a.generation));
       for (const op of this.s.ops.values()) {
         const r = op.response as AgentOperationAccepted | null;
         if (r && typeof r === 'object' && 'operation' in r && r.agentId === a.agentId) r.state = 'done';
@@ -1269,44 +1285,57 @@ export class FakeThreadsRelay {
   }
 
   /** @internal */ replaceAgent(agentId: string, body: ReplaceAgentRequest): AgentOperationAccepted {
-    return this.agentOperation(agentId, body, ROUTE.replaceAgent, 'replace', (a) => {
+    return this.agentOperation(agentId, body, ROUTE.replaceAgent, 'replace', true, (a) => {
       const next = this.s.connections.get(body.newConnectionId);
       if (!next || !next.active || next.agentId !== null || next.connectionId === a.connection?.connectionId) {
         fail(CODE.connection_unavailable, { connectionId: body.newConnectionId });
       }
-      const from = a.connection?.connectionId ?? null;
-      if (from) {
-        const old = this.s.connections.get(from);
-        if (old) old.active = false;
-      }
-      next.agentId = agentId;
-      a.generation += 1;
-      a.connection = { ...this.newConnState(next), bindState: 'bound' };
-      for (const d of this.s.deliveries.values()) {
-        if (d.agentId === agentId && d.state === 'on_bridge') this.moveDelivery(d, 'queued', null, true);
-      }
-      this.appendSystem(this.s.threads.get(agentId)!, {
-        code: 'connection_replaced', fromConnectionId: from ?? '', toConnectionId: next.connectionId, generation: a.generation,
-      });
+      return () => this.applyReplace(agentId, a, next);
+    });
+  }
+
+  private applyReplace(agentId: string, a: AgentState, next: ConnectionRow): void {
+    const from = a.connection?.connectionId ?? null;
+    if (from) {
+      const old = this.s.connections.get(from);
+      if (old) old.active = false;
+    }
+    next.agentId = agentId;
+    a.generation += 1;
+    a.connection = { ...this.newConnState(next), bindState: 'bound' };
+    for (const d of this.s.deliveries.values()) {
+      if (d.agentId === agentId && d.state === 'on_bridge') this.moveDelivery(d, 'queued', null, true);
+    }
+    this.appendSystem(this.s.threads.get(agentId)!, {
+      code: 'connection_replaced', fromConnectionId: from ?? '', toConnectionId: next.connectionId, generation: a.generation,
     });
   }
 
   /** @internal */ repairAgent(agentId: string, body: RepairAgentRequest): RepairAgentResponse {
     let token: string | undefined;
-    const accepted = this.agentOperation(agentId, body, ROUTE.repairAgent, 'repair', (a) => {
+    const accepted = this.agentOperation(agentId, body, ROUTE.repairAgent, 'repair', true, (a) => {
       if (!a.connection || a.connection.state === 'revoked') fail(CODE.connection_unavailable, { connectionId: a.connection?.connectionId ?? '' });
-      a.generation += 1;
-      Object.assign(a.connection, { state: 'pending', pairedClient: null, pairedAt: null, pairCalledAt: null, verifiedAt: null });
-      if (a.connection.transport === 'relay-http') token = `cbh_${b32(++this.idCounter, 43)}`;
-      this.appendSystem(this.s.threads.get(agentId)!, {
-        code: 'connection_repaired', connectionId: a.connection.connectionId, generation: a.generation,
-      });
+      return () => {
+        token = this.applyRepair(agentId, a);
+      };
     });
     return { ...accepted, pairingCode: `AMBER-RIVER-${1000 + (this.idCounter % 9000)}`, ...(token ? { token } : {}) };
   }
 
+  /** Re-pairs the agent's connection under a new generation; returns the relay-http token (shown once). */
+  private applyRepair(agentId: string, a: AgentState): string | undefined {
+    if (!a.connection) return undefined;
+    a.generation += 1;
+    Object.assign(a.connection, { state: 'pending', pairedClient: null, pairedAt: null, pairCalledAt: null, verifiedAt: null });
+    const token = a.connection.transport === 'relay-http' ? `cbh_${b32(++this.idCounter, 43)}` : undefined;
+    this.appendSystem(this.s.threads.get(agentId)!, {
+      code: 'connection_repaired', connectionId: a.connection.connectionId, generation: a.generation,
+    });
+    return token;
+  }
+
   /** @internal */ disconnectAgent(agentId: string, body: DisconnectAgentRequest): AgentOperationAccepted {
-    return this.agentOperation(agentId, body, ROUTE.disconnectAgent, 'disconnect', (a) => {
+    return this.agentOperation(agentId, body, ROUTE.disconnectAgent, 'disconnect', false, (a) => () => {
       const id = a.connection?.connectionId ?? null;
       if (id) {
         const row = this.s.connections.get(id);
@@ -1336,9 +1365,11 @@ export class FakeThreadsRelay {
   }
 
   /** @internal */ bindAgent(agentId: string, body: BindAgentRequest): AgentOperationAccepted {
-    return this.agentOperation(agentId, body, ROUTE.bindAgent, 'bind', (a) => {
+    return this.agentOperation(agentId, body, ROUTE.bindAgent, 'bind', false, (a) => {
       if (!a.connection || a.connection.state === 'revoked') fail(CODE.connection_unavailable, { connectionId: a.connection?.connectionId ?? '' });
-      a.connection.bindState = 'bound';
+      return () => {
+        if (a.connection) a.connection.bindState = 'bound';
+      };
     });
   }
 
@@ -1840,7 +1871,10 @@ export class FakeThreadsRelay {
     body: { clientOpId: string; expectGeneration: number },
     route: ThreadsHttpRouteName,
     operation: ThreadsAgentOperation,
-    apply: (a: AgentState) => void,
+    /** Whether the operation moves the agent to a new generation. */
+    bumpsGeneration: boolean,
+    /** Checks the operation against the agent now (throwing a protocol error) and returns its effect. */
+    validate: (a: AgentState) => () => void,
   ): AgentOperationAccepted {
     const a = this.s.agents.get(agentId);
     if (!a) fail(CODE.not_found);
@@ -1852,13 +1886,19 @@ export class FakeThreadsRelay {
     if (body.expectGeneration !== a.generation) {
       fail(CODE.generation_conflict, { generation: a.generation, connectionId: a.connection?.connectionId ?? null });
     }
-    apply(a);
+    const effect = validate(a);
     const running = !this.completeAgentOperationsImmediately && operation !== 'repair';
+    const completesAt = a.generation + (bumpsGeneration ? 1 : 0);
+    if (running && this.applyAgentOperationsOnComplete) {
+      this.pendingAgentEffects.set(agentId, effect);
+    } else {
+      effect();
+      this.fences.agentGenerations.set(agentId, Math.max(this.fences.agentGenerations.get(agentId) ?? 0, a.generation));
+    }
     if (running) a.operation = operation;
     a.changeSeq = this.bump();
-    this.fences.agentGenerations.set(agentId, Math.max(this.fences.agentGenerations.get(agentId) ?? 0, a.generation));
     const response: AgentOperationAccepted = {
-      agentId, operation, state: running ? 'running' : 'done', generation: a.generation, duplicate: false,
+      agentId, operation, state: running ? 'running' : 'done', generation: completesAt, duplicate: false,
     };
     this.rememberOp(body.clientOpId, route, null, response);
     return response;

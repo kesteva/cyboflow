@@ -223,6 +223,52 @@ describe('AgentLifecycle: replace', () => {
     expect((await relayAgent(other, agent.agentId)).connection?.connectionId).toBe(relayConnectionId);
   });
 
+  it('a replace still running in the directory: a feed page from that window moves nothing back, nor does completion', async () => {
+    const { relay, clock, m, lifecycle, agent, other } = await setup();
+    m.feed.start();
+    await m.feed.runNow();
+    relay.completeAgentOperationsImmediately = false;
+    relay.applyAgentOperationsOnComplete = true;
+    const { n, relayConnectionId } = await startSwap(m, relay, agent.agentId);
+    expect(await lifecycle.onConnectionVerified(n)).toEqual({ outcome: 'replaced', generation: 2 });
+    // The directory still shows the operation with the old connection and generation.
+    expect(await relayAgent(other, agent.agentId)).toMatchObject({
+      operation: 'replace', generation: 1, connection: { connectionId: agent.relayConnectionId },
+    });
+    const rows = () => m.raw.prepare(
+      `SELECT id, is_current, swap_state, remote_revoke_state, replaced_at, CASE WHEN state = 'revoked' THEN 1 ELSE 0 END AS revoked
+         FROM persistent_agent_connections WHERE agent_id = ? ORDER BY id`,
+    ).all(agent.agentId);
+    const agentRow = () => {
+      const r = m.store.getAgentRow(agent.agentId)!;
+      return [r.handle, r.relay_generation, r.relay_handle, r.directory_state, r.directory_error];
+    };
+    const promoted = { rows: rows(), agent: agentRow() };
+    expect(currentRows(m, agent.agentId)).toEqual([{ id: n }]);
+    expect(m.store.getConnectionRow(n)).toMatchObject({ state: 'verified', remote_revoke_state: null });
+
+    // The page from the running window is older than what this machine holds: no row is even touched.
+    const touched = () => m.raw.prepare(
+      `SELECT id, updated_at, remote_json, verified_at, last_seen_at FROM persistent_agent_connections WHERE agent_id = ? ORDER BY id`,
+    ).all(agent.agentId);
+    const untouched = { conns: touched(), agent: m.store.getAgentRow(agent.agentId)?.updated_at };
+    clock.advance(5_000);
+    await m.feed.runNow();
+    expect({ rows: rows(), agent: agentRow() }).toEqual(promoted);
+    expect({ conns: touched(), agent: m.store.getAgentRow(agent.agentId)?.updated_at }).toEqual(untouched);
+    expect(m.store.getConnectionRow(n)?.state).toBe('verified');
+
+    relay.completeAgentOperations();
+    expect(await relayAgent(other, agent.agentId)).toMatchObject({
+      operation: null, generation: 2, connection: { connectionId: relayConnectionId },
+    });
+    await m.feed.runNow();
+    expect({ rows: rows(), agent: agentRow() }).toEqual(promoted);
+    expect(relay.connectionInfo(relayConnectionId)?.active).toBe(true);
+    expect(relay.records(agent.agentId).map((r) => r.system?.code)).toEqual(['connection_replaced']);
+    m.feed.stop();
+  });
+
   it('a swap a previous process left in an old local step is resumed as a replace through the directory', async () => {
     const { relay, m, lifecycle, agent } = await setup();
     const { n } = await startSwap(m, relay, agent.agentId);

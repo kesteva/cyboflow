@@ -59,6 +59,7 @@ import { getThreadRow, listThreadRangeRows } from './threadReads';
 import {
   adoptAgentInTxn,
   applyDirectoryChangesInTxn,
+  isStaleDirectoryReport,
   mirrorConnectionSummaryInTxn,
   writeDirectoryEntryInTxn,
 } from './directoryWrites';
@@ -426,7 +427,7 @@ export function applyReadMarkerInTxn(
  * one it has is stamped with the account when unstamped, takes the directory's generation, handle and
  * registration, follows what other computers changed (applyDirectoryChangesInTxn), and mirrors the summary of
  * its connection (state, verification, pairing facts, bind state). An agent stamped for another account is left
- * alone. A connection that became verified by this report is added to `verified` (the swap and verification cue).
+ * alone, and so is a report whose generation is below the one held (isStaleDirectoryReport). A connection that became verified by this report is added to `verified` (the swap and verification cue).
  * Returns whether anything was applied.
  */
 export function applyDirectoryAgentInTxn(
@@ -439,6 +440,9 @@ export function applyDirectoryAgentInTxn(
     applied = core.nested(() => {
       const row = core.stmt('SELECT * FROM persistent_agents WHERE id = ?').get(agent.agentId) as AgentRow | undefined;
       if (!row) return adoptAgentInTxn(core, identity, agent, now);
+      // Older than what is held (written before an operation this machine already applied completed): its handle,
+      // registration state and connection summary would move the row back.
+      if (isStaleDirectoryReport(row, agent)) return false;
       if (!writeDirectoryEntryInTxn(core, identity, row, agent, msToIso(agent.createdAt) ?? now)) return false;
       core.stmt('UPDATE persistent_agents SET updated_at = ? WHERE id = ?').run(now, agent.agentId);
       applyDirectoryChangesInTxn(core, row, agent, now, identity);

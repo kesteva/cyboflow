@@ -84,6 +84,16 @@ export function isHandleTakenLocally(core: StoreCore, handle: string, exceptAgen
 const isGeneration = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
 
 /**
+ * True when a directory report is older than what this machine holds for the agent: its generation is below the
+ * held one. This machine learns a generation first from an operation's answer (a replace accepted while it is
+ * still running in the directory), and a feed page written before that operation completed still carries the
+ * old connection and generation. Such a report changes nothing here.
+ */
+export function isStaleDirectoryReport(row: Pick<AgentRow, 'relay_generation'>, view: Pick<DirectoryAgentView, 'generation'>): boolean {
+  return typeof row.relay_generation === 'number' && isGeneration(view.generation) && view.generation < row.relay_generation;
+}
+
+/**
  * Write what the directory holds for an agent onto its row, INSIDE the caller's transaction: the account stamp
  * (when unstamped), the generation (never lowered), the directory's handle, and the registration state. An
  * adopted agent stays adopted. Returns false (nothing written) for an unknown agent or another account's.
@@ -358,8 +368,7 @@ export function adoptAgentInTxn(core: StoreCore, identity: ThreadsIdentity, agen
 export function applyDirectoryChangesInTxn(
   core: StoreCore, before: AgentRow, agent: DirectoryAgentView, now: string, identity: ThreadsIdentity,
 ): void {
-  const held = typeof before.relay_generation === 'number' ? before.relay_generation : null;
-  if (held !== null && isGeneration(agent.generation) && agent.generation < held) return;
+  if (isStaleDirectoryReport(before, agent)) return;
   const adopted = before.directory_state === 'adopted';
   const prevRelayHandle = before.relay_handle ?? null;
   if (isAgentHandle(agent.handle) && (agent.handleConflict === null || agent.handleConflict === undefined)
