@@ -100,7 +100,7 @@ export type { AgentConnectionsData, AgentListData, CredentialReferenceRow } from
 export type { DisconnectAgentResult, ProtocolOneProbe, RemoteRevokeRecord } from './store/connectionWrites';
 export type { FeedPageApplyResult, SnapshotApplyResult } from './store/feedWrites';
 export type { DeleteAcceptResult, DeleteReplayEntry, DeleteReplayRequest } from './store/deleteLedgerWrites';
-export { DELETE_LEDGER_REPLAY_WINDOW_MS, deleteReplayRequest } from './store/deleteLedgerWrites';
+export { DELETE_LEDGER_REPLAY_WINDOW_MS, deleteReplayRequest, ledgerBound } from './store/deleteLedgerWrites';
 export type { ThreadPageApplyResult } from './store/threadSyncWrites';
 export type { OrderedThreadMessage, ThreadHistoryState, ThreadMessagePage } from './store/threadReads';
 export type { ClaimedPost, NewPostInput, SettlePostOutcome, SettlePostResult } from './store/postWrites';
@@ -540,9 +540,16 @@ export class PersistentAgentStore {
     return deleteLedgerWrites.recordDeleteIssued(this.core, identity, input);
   }
 
-  /** The 202: its bound is recorded (the first one sticks) with its state. */
-  recordThreadDeleteAccepted(identity: ThreadsIdentity, accepted: ThreadsDeleteAccepted): Promise<deleteLedgerWrites.DeleteAcceptResult> {
-    return deleteLedgerWrites.recordDeleteAccepted(this.core, identity, accepted);
+  /** The 202: its bound is recorded (the first one sticks) with its state and the epoch it was sent under. */
+  recordThreadDeleteAccepted(
+    identity: ThreadsIdentity, accepted: ThreadsDeleteAccepted, sentEpoch: number | null = null,
+  ): Promise<deleteLedgerWrites.DeleteAcceptResult> {
+    return deleteLedgerWrites.recordDeleteAccepted(this.core, identity, accepted, sentEpoch);
+  }
+
+  /** Nothing left to do on the relay (the thread is gone there, or the request was refused as malformed): done. */
+  recordThreadDeleteMoot(identity: ThreadsIdentity, opId: string, reason: string, epoch: number | null = null): Promise<boolean> {
+    return deleteLedgerWrites.recordDeleteMoot(this.core, identity, opId, reason, epoch);
   }
 
   recordThreadDeleteFailed(identity: ThreadsIdentity, opId: string, error: string): Promise<boolean> {

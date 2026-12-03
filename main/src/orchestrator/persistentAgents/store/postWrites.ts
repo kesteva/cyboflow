@@ -119,6 +119,28 @@ function freezePostInTxn(
   ).run(state, cut(error, MAX_ERROR_CHARS), at.epoch, at.seq, now, row.id).changes === 1;
 }
 
+/**
+ * Posts of this account first attempted under another account epoch than `epoch` (a server restore happened
+ * since): outcome_unknown, frozen where they were, never re-sent on their own. Runs INSIDE a transaction;
+ * returns the stopped rows (their threads are touched).
+ */
+export function stopAttemptedPostsInTxn(
+  core: StoreCore, identity: ThreadsIdentity, epoch: number, now: string, touches: ThreadTouches,
+): string[] {
+  const stale = core.stmt(
+    `SELECT * FROM persistent_agent_thread_messages
+      WHERE account_id = ? AND origin = ? AND band = ${THREAD_BAND_PENDING} AND post_state = 'pending'
+        AND attempted_epoch IS NOT NULL AND attempted_epoch != ?`,
+  ).all(identity.accountId, identity.origin, epoch) as ThreadMessageRow[];
+  const ids: string[] = [];
+  for (const r of stale) {
+    if (!freezePostInTxn(core, r, 'outcome_unknown', OUTCOME_UNKNOWN_POST_ERROR, now)) continue;
+    ids.push(r.id);
+    touches.touch({ id: r.thread_id, home_agent_id: getThreadRow(core, r.thread_id)?.home_agent_id ?? null }, [r.id]);
+  }
+  return ids;
+}
+
 function validatePost(input: NewPostInput): { links: string[]; mentions: string[] } {
   if (typeof input.body !== 'string' || input.body.trim() === '') {
     throw new InvalidAgentInputError('Type a message first.', { field: 'text' });
@@ -191,17 +213,10 @@ export function claimPost(
     const now = core.iso();
     const nowIso = opts.now.toISOString();
     const touches = new ThreadTouches();
-    const stale = core.stmt(
-      `SELECT * FROM persistent_agent_thread_messages
-        WHERE account_id = ? AND origin = ? AND band = ${THREAD_BAND_PENDING} AND post_state = 'pending'
-          AND attempted_epoch IS NOT NULL AND attempted_epoch != ?`,
-    ).all(identity.accountId, identity.origin, opts.epoch) as ThreadMessageRow[];
+    stopAttemptedPostsInTxn(core, identity, opts.epoch, now, touches);
     const stopped = (r: ThreadMessageRow): void => {
       touches.touch({ id: r.thread_id, home_agent_id: getThreadRow(core, r.thread_id)?.home_agent_id ?? null }, [r.id]);
     };
-    for (const r of stale) {
-      if (freezePostInTxn(core, r, 'outcome_unknown', OUTCOME_UNKNOWN_POST_ERROR, now)) stopped(r);
-    }
     const orphaned = core.stmt(
       `SELECT m.* FROM persistent_agent_thread_messages m JOIN persistent_agent_threads t ON t.id = m.thread_id
         WHERE m.account_id = ? AND m.origin = ? AND m.band = ${THREAD_BAND_PENDING} AND m.post_state = 'pending'

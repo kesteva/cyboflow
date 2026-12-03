@@ -378,6 +378,8 @@ export interface DeleteLedgerRow {
   attempts: number;
   last_error: string | null;
   accepted_at: string | null;
+  /** The account epoch this machine last saw the delete accepted under (migration 158); null until accepted. */
+  sent_epoch: number | null;
   created_at: string;
   updated_at: string;
 }

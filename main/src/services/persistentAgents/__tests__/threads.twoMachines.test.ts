@@ -21,7 +21,7 @@ import type { ThreadMessageView } from '../../../../../shared/types/persistentAg
 import { FakeThreadsRelay } from '../connectors/bridge/__tests__/fakeThreadsRelay';
 import { checked } from '../threads/__tests__/threadsHarness';
 import type { ReconcileItem, ReconcileResult } from '../connectorContract';
-import { THREADS_MIGRATIONS, readThreadsMigration } from './threadsFixtures';
+import { THREADS_CUTOVER_MIGRATION, THREADS_MIGRATIONS, readThreadsMigration } from './threadsFixtures';
 import { createFakeConnector, emptyBatch, makeLogger, type FakeConnector } from './fakeConnector';
 import { mapInboundPage } from '../connectors/bridge/inboundMapper';
 import type { InboundPage, RelayEnvelope } from '../../../../../shared/types/relayProtocol';
@@ -57,9 +57,8 @@ afterEach(() => {
 function machine(relay: FakeThreadsRelay, name: string, seed?: (raw: Database.Database) => void): Machine {
   const raw = new Database(':memory:');
   raw.pragma('foreign_keys = ON');
-  const cutover = THREADS_MIGRATIONS[THREADS_MIGRATIONS.length - 1];
   for (const f of THREADS_MIGRATIONS) {
-    if (f === cutover) seed?.(raw);
+    if (f === THREADS_CUTOVER_MIGRATION) seed?.(raw);
     raw.exec(readThreadsMigration(f));
   }
   const fake = createFakeConnector({ now: () => new Date(relay.nowMs) });

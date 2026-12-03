@@ -124,13 +124,17 @@ describe('claimThreadPost / settleThreadPost', () => {
     expect((await store.claimThreadPost(IDENTITY, { epoch: 1, now: later, leaseMs: LEASE }))?.row.id).toBe(b.messageId);
   });
 
-  it('a posted answer under an epoch the account has left is fenced', async () => {
+  it('a posted answer under an epoch the account has left writes nothing', async () => {
     const a = await store.enqueueThreadPost(IDENTITY, G1, { body: 'a' });
     const c = await store.claimThreadPost(IDENTITY, { epoch: 1, now: now(), leaseMs: LEASE });
     const rec = recordView(G1, 1, { clientOpId: a.clientOpId, sender: { kind: 'user', agentId: null } });
-    await store.applyThreadsSnapshot(IDENTITY, snapshot(2, 1, { threads: [summary(G1), summary(G2)] }), { cursor: cursor(1, 1) });
-    expect(await store.settleThreadPost(IDENTITY, a.messageId, { attempt: c?.attempt ?? 0 }, { kind: 'posted', record: rec, epoch: 1 })).toBe('fenced');
+    // An answer naming an epoch that is not the stored one is fenced.
+    expect(await store.settleThreadPost(IDENTITY, a.messageId, { attempt: c?.attempt ?? 0 }, { kind: 'posted', record: rec, epoch: 9 })).toBe('fenced');
     expect(row(a.messageId)).toMatchObject({ band: 2, post_state: 'pending' });
+    // The new epoch's snapshot already stopped the attempted post (outcome unknown): the old answer is stale.
+    await store.applyThreadsSnapshot(IDENTITY, snapshot(2, 1, { threads: [summary(G1), summary(G2)] }), { cursor: cursor(1, 1) });
+    expect(await store.settleThreadPost(IDENTITY, a.messageId, { attempt: c?.attempt ?? 0 }, { kind: 'posted', record: rec, epoch: 1 })).toBe('stale');
+    expect(row(a.messageId)).toMatchObject({ band: 2, post_state: 'outcome_unknown', record_id: null });
   });
 
   it('after an epoch change an attempted post becomes outcome_unknown (never re-sent); an untried one is sent', async () => {

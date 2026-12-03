@@ -123,7 +123,7 @@ describe('applyThreadsSnapshot', () => {
         members: [{ agentId: AGENT_A, joinedSeq: 0 }, { agentId: AGENT_B, joinedSeq: 2 }],
       })],
     }), { cursor: null });
-    expect(r).toEqual({ applied: true, epochChanged: false, deletedThreadIds: [], notInAccountThreadIds: [], becameVerified: [] });
+    expect(r).toEqual({ applied: true, epochChanged: false, deletedThreadIds: [], notInAccountThreadIds: [], outcomeUnknownPostIds: [], becameVerified: [] });
     expect(store.getThreadsFeedState(IDENTITY)).toMatchObject({
       epoch: 1, cursor: cursor(1, 10), history: 'on', history_generation: 4, kept_bytes: 12, threads_enabled: 1,
     });
@@ -183,7 +183,7 @@ describe('applyThreadsSnapshot', () => {
     expect(ids('SELECT id FROM persistent_agent_thread_messages WHERE thread_id = ?', G1)).toEqual([]);
     // Epoch 2: G2 is in the deleted ids → deleted; G3 just missing → kept, marked, records marked too.
     r = await store.applyThreadsSnapshot(IDENTITY, snapshot(2, 1, { threads: [], deletedThreadIds: [G2] }), { cursor: cursor(1, 2) });
-    expect(r).toEqual({ applied: true, epochChanged: true, deletedThreadIds: [G2], notInAccountThreadIds: [G3], becameVerified: [] });
+    expect(r).toEqual({ applied: true, epochChanged: true, deletedThreadIds: [G2], notInAccountThreadIds: [G3], outcomeUnknownPostIds: [], becameVerified: [] });
     expect(thread(G2).deleted_at).toBe(NOW);
     expect(ids('SELECT id FROM persistent_agent_thread_messages WHERE thread_id = ?', G2)).toEqual(['p2']);
     expect(thread(G3)).toMatchObject({ deleted_at: null, not_in_account: 1 });
@@ -212,6 +212,37 @@ describe('applyThreadsSnapshot', () => {
     }), { cursor: cursor(1, 1) });
     expect(ids('SELECT id FROM persistent_agent_thread_messages WHERE not_in_account = 1 ORDER BY seq')).toEqual(['r-1-6', 'r-1-8']);
     expect(thread(G1)).toMatchObject({ synced_seq: 5, synced_deliveries_head: 0, not_in_account: 0 });
+  });
+
+  it('a new epoch stops attempted posts in the same transaction (outcome unknown, frozen in place) and drops older held ranges', async () => {
+    await store.applyThreadsSnapshot(IDENTITY, snapshot(1, 1, { threads: [summary(G1, { head: { epoch: 1, seq: 3 } })] }), { cursor: null });
+    insertRecord(G1, 1, 3);
+    insertPending('attempted', G1, 1);
+    insertPending('untried', G1, 2);
+    raw.prepare("UPDATE persistent_agent_thread_messages SET attempted_epoch = 1, post_attempts = 1 WHERE id = 'attempted'").run();
+    raw.prepare(
+      `INSERT INTO persistent_agent_thread_ranges (thread_id, epoch, from_seq, to_seq, kind, reason, created_at, updated_at)
+       VALUES (?, 1, 1, 3, 'held', NULL, ?, ?)`,
+    ).run(G1, NOW, NOW);
+    // The same epoch again changes nothing.
+    const same = await store.applyThreadsSnapshot(IDENTITY, snapshot(1, 2, { threads: [summary(G1, { head: { epoch: 1, seq: 3 } })] }), { cursor: cursor(1, 1) });
+    expect(same).toMatchObject({ applied: true, epochChanged: false, outcomeUnknownPostIds: [] });
+    expect(raw.prepare('SELECT COUNT(*) AS n FROM persistent_agent_thread_ranges').get()).toEqual({ n: 1 });
+    const events = captureEvents([G1]);
+    const res = await store.applyThreadsSnapshot(IDENTITY, snapshot(2, 1, {
+      threads: [summary(G1, { head: { epoch: 1, seq: 3 }, epochStarts: [{ epoch: 2, firstSeq: 4 }] })],
+    }), { cursor: cursor(1, 2) });
+    events.stop();
+    expect(res).toMatchObject({ applied: true, epochChanged: true, outcomeUnknownPostIds: ['attempted'] });
+    expect(raw.prepare('SELECT id, post_state, frozen_after_epoch, frozen_after_seq FROM persistent_agent_thread_messages WHERE band = 2 ORDER BY order_key').all())
+      .toEqual([
+        { id: 'attempted', post_state: 'outcome_unknown', frozen_after_epoch: 1, frozen_after_seq: 3 },
+        { id: 'untried', post_state: 'pending', frozen_after_epoch: null, frozen_after_seq: null },
+      ]);
+    expect(raw.prepare('SELECT COUNT(*) AS n FROM persistent_agent_thread_ranges').get()).toEqual({ n: 0 });
+    expect(events.t.some((e) => e.messageIds.includes('attempted'))).toBe(true);
+    // Nothing of what this machine holds is deleted by the restore: the record stays (seq 3 is below the boundary).
+    expect(ids('SELECT id FROM persistent_agent_thread_messages WHERE band = 1')).toEqual(['r-1-3']);
   });
 
   it('directory entries update agents this machine has, for this account only', async () => {

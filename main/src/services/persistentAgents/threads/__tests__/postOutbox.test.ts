@@ -285,7 +285,8 @@ describe('PostOutbox: server restore', () => {
         return v;
       },
     }));
-    // What each claim found: the fenced answer left the row pending under the epoch of its first attempt.
+    // What each claim found. The new epoch's snapshot stops the post (outcome unknown) before its answer is settled,
+    // so the late answer writes nothing (stale) and there is nothing left to claim.
     const atClaim: Array<{ state: string | null; attemptedEpoch: number | null; storedEpoch: number | null }> = [];
     const claim = m1.store.claimThreadPost.bind(m1.store);
     vi.spyOn(m1.store, 'claimThreadPost').mockImplementation((identity, opts) => {
@@ -299,11 +300,8 @@ describe('PostOutbox: server restore', () => {
     const settles = vi.spyOn(m1.store, 'settleThreadPost');
 
     expect(await m1.outbox.runNow()).toEqual({ outcome: 'idle', sent: 0 });
-    expect(await settles.mock.results[0].value).toBe('fenced');
-    expect(atClaim).toEqual([
-      { state: 'pending', attemptedEpoch: null, storedEpoch: 1 },
-      { state: 'pending', attemptedEpoch: 1, storedEpoch: relay.epoch },
-    ]);
+    expect(await settles.mock.results[0].value).toBe('stale');
+    expect(atClaim).toEqual([{ state: 'pending', attemptedEpoch: null, storedEpoch: 1 }]);
     expect(relay.epoch).toBe(2);
     expect(localRows(m1, AGENT_A).find((r) => r.id === id)).toMatchObject({
       band: THREAD_BAND_PENDING, post_state: 'outcome_unknown', last_error: OUTCOME_UNKNOWN_POST_ERROR,

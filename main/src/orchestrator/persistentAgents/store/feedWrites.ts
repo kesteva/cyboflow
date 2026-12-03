@@ -7,7 +7,11 @@
  * are deleted (write order). A thread of this account missing from the snapshot is deleted locally when the
  * epoch is unchanged or its id is among the deleted ids; after an epoch change any other missing thread is
  * kept and marked "not in your account". Local records a restore left behind are marked from each thread's
- * epoch boundaries.
+ * epoch boundaries. Under a new epoch, in the same transaction, posts this machine had attempted before it become
+ * outcome unknown (never re-sent on their own: Resend), and the held ranges recorded under older epochs are
+ * dropped (the history pager starts again from the head). Nothing is re-uploaded: the deletes in the delete ledger
+ * are re-sent with their original bounds by the delete runner, and local records the restore left behind stay
+ * where they are, marked "not in your account".
  *
  * Feed page: the current state of the entities that changed (agents, thread summaries with members, read
  * markers, deletions, delete operations (into the delete ledger), the account state). No bodies, no deliveries: those come through thread sync.
@@ -36,6 +40,7 @@ import {
 } from './threadApply';
 import { getFeedStateRow, getThreadRow } from './threadReads';
 import { applyDeleteOperationInTxn } from './deleteLedgerWrites';
+import { stopAttemptedPostsInTxn } from './postWrites';
 
 export type FeedApplyRefusal = { applied: false; reason: 'fenced' | 'invalid' };
 
@@ -49,6 +54,8 @@ export type SnapshotApplyResult =
     deletedThreadIds: string[];
     /** Threads kept but marked "not in your account". */
     notInAccountThreadIds: string[];
+    /** Posts attempted before the epoch change, now outcome unknown (a new epoch only). */
+    outcomeUnknownPostIds: string[];
     /** Local connections the directory reported verified for the first time (round-trip evidence). */
     becameVerified: string[];
   };
@@ -167,9 +174,20 @@ export function applySnapshot(
         notInAccountThreadIds.push(t.id);
       }
     }
+    let outcomeUnknownPostIds: string[] = [];
+    if (newEpoch !== null) {
+      outcomeUnknownPostIds = stopAttemptedPostsInTxn(core, identity, newEpoch, now, touches);
+      // Held ranges are positions under one epoch: the old ones say nothing about the new line of seqs.
+      core.stmt(
+        `DELETE FROM persistent_agent_thread_ranges
+          WHERE epoch != ? AND thread_id IN (SELECT id FROM persistent_agent_threads WHERE origin = ? AND account_id = ?)`,
+      ).run(newEpoch, identity.origin, identity.accountId);
+    }
     touches.threadsChanged = true;
     return {
-      result: { applied: true, epochChanged: newEpoch !== null, deletedThreadIds, notInAccountThreadIds, becameVerified } as const,
+      result: {
+        applied: true, epochChanged: newEpoch !== null, deletedThreadIds, notInAccountThreadIds, outcomeUnknownPostIds, becameVerified,
+      } as const,
       emits: touches.emits(),
     };
   });
@@ -218,7 +236,7 @@ export function applyFeedPage(
         }
         case 'operation':
           // The state of a delete: fills this machine's delete ledger (bound, done).
-          applyDeleteOperationInTxn(core, identity, row, now);
+          applyDeleteOperationInTxn(core, identity, row, now, epoch);
           break;
         case 'account':
           if (isAccountState(row.account)) {

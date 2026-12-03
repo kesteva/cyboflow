@@ -2,12 +2,13 @@
  * persistentAgentsComposition — the composition root of the persistent-agents core (Agents & Environments): store,
  * connector registry, token buckets, credentials, the connection service, the agent-thread workers (feed
  * consumer and thread syncer, post outbox, history pager, directory registration, connection lifecycle through
- * the account directory) and the facade the tRPC router calls. A SIBLING of index.ts (like
+ * the account directory, the delete runner) and the facade the tRPC router calls. A SIBLING of index.ts (like
  * webViewerComposition.ts), so it may import services and electron-backed seams that orchestrator/** may not.
  *
  * The thread workers exist only when the connector wiring provides a thread transport (the Bridge, when a cloud
  * account handle exists): a release build and a build with no account handle construct none and make no thread
- * request. Hooks between them: an applied feed run kicks the post outbox; a registration kicks the feed; a
+ * request. Hooks between them: an applied feed run kicks the post outbox and the delete runner (after a server
+ * restore that re-sends the delete ledger with its original bounds); a registration kicks the feed; a
  * sign-in change (the Bridge's availability) runs registration again and re-reads the feed; the doorbell opens
  * the account-wide thread socket while the feed can use it.
  *
@@ -46,6 +47,7 @@ import { ConnectionBinder } from './services/persistentAgents/threads/connection
 import { DirectorySync } from './services/persistentAgents/threads/directorySync';
 import { HistoryPager } from './services/persistentAgents/threads/historyPager';
 import { PostOutbox } from './services/persistentAgents/threads/postOutbox';
+import { ThreadDeletes } from './services/persistentAgents/threads/threadDeletes';
 import { ThreadFeed } from './services/persistentAgents/threads/threadFeed';
 import { errorName } from './services/persistentAgents/threads/threadsWork';
 
@@ -80,6 +82,7 @@ export interface PersistentAgentsThreadWorkers extends PersistentAgentsThreadsDe
   directory: DirectorySync;
   lifecycle: AgentLifecycle;
   binder: ConnectionBinder;
+  deletes: ThreadDeletes;
 }
 
 export interface PersistentAgentsComposition {
@@ -226,6 +229,7 @@ export function composePersistentAgents(deps: PersistentAgentsCompositionDeps): 
     };
     const pager = new HistoryPager(common);
     let feedRef: ThreadFeed | null = null;
+    const deletes = new ThreadDeletes({ ...common, now, onAccepted: () => feedRef?.kick() });
     const outbox = new PostOutbox({
       ...common, now,
       setInterval: (fn, ms) => setInterval(fn, ms),
@@ -241,6 +245,8 @@ export function composePersistentAgents(deps: PersistentAgentsCompositionDeps): 
       hasPendingPosts: (identity) => store.hasPendingThreadPosts(identity),
       onApplied: () => {
         outbox.kick();
+        // After a server restore (a new epoch) this re-sends the delete ledger with its original bounds.
+        deletes.kick();
         // Threads may just have become enabled for this account: bind what is not bound yet.
         runBind();
       },
@@ -268,7 +274,7 @@ export function composePersistentAgents(deps: PersistentAgentsCompositionDeps): 
       // The losing candidate's revoke is queued on its row (failSwap with revokeNew); run the protocol-1 retries.
       revokeUnregistered: () => conn().runRevokeRetries(),
     });
-    threads = { transport, feed, outbox, pager, directory, lifecycle, binder };
+    threads = { transport, feed, outbox, pager, directory, lifecycle, binder, deletes };
   }
 
   connections = new ConnectionService({
@@ -313,6 +319,8 @@ export function composePersistentAgents(deps: PersistentAgentsCompositionDeps): 
     if (threads) {
       void threads.lifecycle.runRevokeRetries().catch(() => undefined);
       void threads.lifecycle.resumePending().catch(() => undefined);
+      // Deletes run while threads are switched off on the server too (the feed does not apply anything then).
+      threads.deletes.kick();
     }
     const t = now().getTime();
     if (t - lastStaleSweep >= STALE_SWEEP_INTERVAL_MS) {
@@ -337,6 +345,7 @@ export function composePersistentAgents(deps: PersistentAgentsCompositionDeps): 
     mirror.start();
     threads?.feed.start();
     threads?.outbox.start();
+    threads?.deletes.start();
     wiring?.start();
     maintenance = setInterval(maintain, MAINTENANCE_INTERVAL_MS);
     (maintenance as { unref?: () => void }).unref?.();
@@ -348,6 +357,7 @@ export function composePersistentAgents(deps: PersistentAgentsCompositionDeps): 
     mirror.stop();
     threads?.feed.stop();
     threads?.outbox.stop();
+    threads?.deletes.stop();
     if (maintenance !== null) clearInterval(maintenance);
     maintenance = null;
   };

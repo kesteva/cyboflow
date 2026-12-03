@@ -6,10 +6,14 @@
  *   the original (a repeat can never erase anything written after the original acceptance).
  * - A row is done when the feed reports the operation finished (its `operation` row with state done). States
  *   only move forward: unsent → pending → done.
- * - After an epoch change (a server restore) the unfinished rows and the ones accepted recently enough that a
- *   restore could have rolled them back are listed for replay with their original bounds; the replay itself
- *   is a service's job. A restore rolls the account back by at most DELETE_LEDGER_REPLAY_WINDOW_MS, so a done
- *   row older than that is pruned.
+ * - Each acceptance (a 202, or the feed reporting the operation) records the account epoch it was seen under
+ *   (sent_epoch, never lowered). After an epoch change (a server restore) the unfinished rows and the ones
+ *   accepted recently enough that a restore could have rolled them back, whose sent_epoch is below the new
+ *   epoch, are re-sent once with their original bounds (the delete runner, services/persistentAgents/threads/
+ *   threadDeletes.ts); the next acceptance carries the new epoch. A restore rolls the account back by at most
+ *   DELETE_LEDGER_REPLAY_WINDOW_MS, so a done row older than that is pruned.
+ * - A delete with nothing left to do on the relay (the thread is already gone, or the relay refused it as
+ *   malformed) is settled done without a bound (recordDeleteMoot): it is never re-sent.
  *
  * Part of the persistent-agents store (storeCore.ts has the write discipline).
  */
@@ -92,6 +96,10 @@ function sameBound(a: ThreadsDeleteBound, b: ThreadsDeleteBound): boolean {
   return a.kind === b.kind && a.threadId === b.threadId && a.through.epoch === b.through.epoch && a.through.seq === b.through.seq;
 }
 
+function validEpoch(epoch: number | null): number | null {
+  return epoch !== null && Number.isSafeInteger(epoch) && epoch >= 1 ? epoch : null;
+}
+
 function laterState(a: DeleteLedgerState, b: DeleteLedgerState): DeleteLedgerState {
   return STATE_RANK[b] > STATE_RANK[a] ? b : a;
 }
@@ -102,6 +110,7 @@ function laterState(a: DeleteLedgerState, b: DeleteLedgerState): DeleteLedgerSta
  */
 function recordBoundInTxn(
   core: StoreCore, row: DeleteLedgerRow, bound: ThreadsDeleteBound, state: DeleteLedgerState, now: string, countAttempt: boolean,
+  epoch: number | null,
 ): DeleteAcceptResult {
   if (!boundFits(row, bound)) return 'mismatch';
   const stored = ledgerBound(row);
@@ -113,12 +122,13 @@ function recordBoundInTxn(
     `UPDATE persistent_agent_delete_ledger
         SET through_epoch = ?, through_seq = ?, history_generation = ?, state = ?,
             accepted_at = COALESCE(accepted_at, ?), attempts = attempts + ?, last_error = CASE WHEN ? = 1 THEN NULL ELSE last_error END,
+            sent_epoch = CASE WHEN ? IS NULL THEN sent_epoch ELSE MAX(COALESCE(sent_epoch, 0), ?) END,
             updated_at = ?
       WHERE op_id = ?`,
   ).run(
     b.kind === 'delete_history' ? null : b.through.epoch, b.kind === 'delete_history' ? null : b.through.seq,
     b.kind === 'delete_history' ? b.historyGeneration : null, next, now, countAttempt ? 1 : 0, countAttempt ? 1 : 0,
-    now, row.op_id,
+    validEpoch(epoch), validEpoch(epoch), now, row.op_id,
   );
   return keep ? 'kept_original' : 'applied';
 }
@@ -157,15 +167,39 @@ export async function recordDeleteIssued(
   });
 }
 
-/** The relay answered 202: record its bound (the first one sticks) and its state. */
+/**
+ * The relay answered 202: record its bound (the first one sticks) and its state. `sentEpoch` is the account epoch
+ * this machine held when it sent the request (recorded as sent_epoch, never lowered; null = unknown).
+ */
 export function recordDeleteAccepted(
-  core: StoreCore, identity: ThreadsIdentity, accepted: ThreadsDeleteAccepted,
+  core: StoreCore, identity: ThreadsIdentity, accepted: ThreadsDeleteAccepted, sentEpoch: number | null = null,
 ): Promise<DeleteAcceptResult> {
   return core.write<DeleteAcceptResult>(THREADS_QUEUE, () => {
     const row = getRow(core, identity, accepted.opId);
     if (!row) return { result: 'unknown', emits: [] };
     const state: DeleteLedgerState = accepted.state === 'done' ? 'done' : 'pending';
-    return { result: recordBoundInTxn(core, row, accepted.bound, state, core.iso(), true), emits: [] };
+    return { result: recordBoundInTxn(core, row, accepted.bound, state, core.iso(), true, sentEpoch), emits: [] };
+  });
+}
+
+/**
+ * A delete with nothing left to do on the relay (the thread is already gone there, or the relay refused the
+ * request as malformed): done, the reason kept, and `epoch` (the account epoch it was sent under) recorded as
+ * sent_epoch, so it is not sent again in that epoch.
+ */
+export function recordDeleteMoot(
+  core: StoreCore, identity: ThreadsIdentity, opId: string, reason: string, epoch: number | null = null,
+): Promise<boolean> {
+  return core.write(THREADS_QUEUE, () => {
+    const now = core.iso();
+    const e = validEpoch(epoch);
+    const r = core.stmt(
+      `UPDATE persistent_agent_delete_ledger
+          SET state = 'done', attempts = attempts + 1, last_error = ?,
+              sent_epoch = CASE WHEN ? IS NULL THEN sent_epoch ELSE MAX(COALESCE(sent_epoch, 0), ?) END, updated_at = ?
+        WHERE op_id = ? AND origin = ? AND account_id = ?`,
+    ).run(cut(reason, MAX_ERROR_CHARS), e, e, now, opId, identity.origin, identity.accountId);
+    return { result: r.changes === 1, emits: [] };
   });
 }
 
@@ -183,15 +217,15 @@ export function recordDeleteFailed(core: StoreCore, identity: ThreadsIdentity, o
 
 /**
  * A feed `operation` row (INSIDE the feed page's transaction): fills a bound the 202 never brought, and moves
- * the state forward (done when the relay finished every step). Rows for opIds this machine did not issue are
- * ignored.
+ * the state forward (done when the relay finished every step). The relay holds the operation under the feed
+ * page's epoch, which is recorded as sent_epoch. Rows for opIds this machine did not issue are ignored.
  */
 export function applyDeleteOperationInTxn(
-  core: StoreCore, identity: ThreadsIdentity, op: Extract<ThreadsFeedRow, { type: 'operation' }>, now: string,
+  core: StoreCore, identity: ThreadsIdentity, op: Extract<ThreadsFeedRow, { type: 'operation' }>, now: string, epoch: number,
 ): void {
   const row = getRow(core, identity, op.opId);
   if (!row) return;
-  const result = recordBoundInTxn(core, row, op.bound, op.state === 'done' ? 'done' : 'pending', now, false);
+  const result = recordBoundInTxn(core, row, op.bound, op.state === 'done' ? 'done' : 'pending', now, false, epoch);
   if (result === 'mismatch') core.logger?.warn('[persistent-agents] a feed operation row does not fit its ledger entry');
 }
 

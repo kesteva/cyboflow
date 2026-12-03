@@ -27,6 +27,7 @@ import { makeThreadsTestDb } from '../services/persistentAgents/__tests__/thread
 import { FakeThreadsRelay, type FakeThreadsDevice } from '../services/persistentAgents/connectors/bridge/__tests__/fakeThreadsRelay';
 import { AGENT_A, registerAgents } from '../services/persistentAgents/threads/__tests__/threadsHarness';
 import { THREADS_ERROR_CODES } from '../services/persistentAgents/threadsContract';
+import { PersistentAgentStore } from '../orchestrator/persistentAgents/persistentAgentStore';
 
 const NOW = '2026-10-07T12:00:00.000Z';
 
@@ -136,6 +137,17 @@ describe('composePersistentAgents', () => {
     await vi.waitFor(() => expect(relay.requests.some((r) => r.route === 'getSnapshot')).toBe(true));
     expect(fake.calls.filter((x) => x.method === 'pull')).toEqual([]);
     expect(decrypt).not.toHaveBeenCalled();
+  });
+
+  it('an applied feed run kicks the delete runner: a delete in the ledger is sent', async () => {
+    const c = compose();
+    expect(c.threads?.deletes).toBeDefined();
+    const identity = { origin: relay.origin, accountId: relay.accountId };
+    const store = new PersistentAgentStore(deps.db);
+    await store.recordThreadDeleteIssued(identity, { opId: 'del-boot', kind: 'delete_history', threadId: null });
+    c.start();
+    await vi.waitFor(() => expect(relay.requests.some((r) => r.route === 'deleteHistory')).toBe(true));
+    await vi.waitFor(() => expect(store.listThreadDeleteLedgerRows(identity)[0]).toMatchObject({ state: 'pending', sent_epoch: 1 }));
   });
 
   it('kill switch → status().killed and no boot', () => {

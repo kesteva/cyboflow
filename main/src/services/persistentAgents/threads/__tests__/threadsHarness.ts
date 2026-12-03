@@ -15,6 +15,7 @@ import { makeThreadsTestDb } from '../../__tests__/threadsFixtures';
 import { ThreadFeed, type ThreadFeedDeps } from '../threadFeed';
 import { PostOutbox, type PostOutboxDeps } from '../postOutbox';
 import { HistoryPager } from '../historyPager';
+import { ThreadDeletes, type ThreadDeletesDeps } from '../threadDeletes';
 import { BRIDGE_FIXTURE_DEFINITION } from '../../../../../../shared/types/__tests__/persistentAgentsFixtures';
 
 export const AGENT_A = '11111111-2222-4333-8444-555555555555';
@@ -97,6 +98,8 @@ export interface Machine {
   feed: ThreadFeed;
   outbox: PostOutbox;
   pager: HistoryPager;
+  /** The delete runner (started; tests drive it with runNow()). */
+  deletes: ThreadDeletes;
 }
 
 let machineNo = 0;
@@ -111,7 +114,8 @@ export function inertTimer(): ReturnType<typeof setInterval> {
 export function makeMachine(
   relay: FakeThreadsRelay, clock: SharedClock,
   opts: {
-    name?: string; feed?: Partial<ThreadFeedDeps>; outbox?: Partial<PostOutboxDeps>; pagerSeedsSync?: boolean;
+    name?: string; feed?: Partial<ThreadFeedDeps>; outbox?: Partial<PostOutboxDeps>; deletes?: Partial<ThreadDeletesDeps>;
+    pagerSeedsSync?: boolean;
     /** Ids the store mints (default: `<name>-NNNNN`; uuidIds() when agents are registered with the relay). */
     newId?: () => string;
   } = {},
@@ -165,9 +169,20 @@ export function makeMachine(
     onRefreshNeeded: () => feed.kick(),
     ...opts.outbox,
   });
+  const deletes = new ThreadDeletes({
+    store,
+    transport: switcher.transport,
+    isRunning: () => env.running,
+    isThreadsKilled: () => env.killed,
+    now: clock.now,
+    logger,
+    captureSeamError: (seam, err) => { seamErrors.push({ seam, err }); },
+    ...opts.deletes,
+  });
+  deletes.start();
   return {
     name: tag, raw, store, device, switcher, transport: switcher.transport,
-    identity: { origin: relay.origin, accountId: relay.accountId }, logger, seamErrors, env, feed, outbox, pager,
+    identity: { origin: relay.origin, accountId: relay.accountId }, logger, seamErrors, env, feed, outbox, pager, deletes,
   };
 }
 

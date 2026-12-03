@@ -110,6 +110,31 @@ describe('delete ledger', () => {
     expect(ledger('del-6')).toMatchObject({ attempts: 2, last_error: null, history_generation: 5 });
   });
 
+  it('records the epoch each acceptance was seen under (never lowered); a moot delete is done with its reason', async () => {
+    await store.recordThreadDeleteIssued(IDENTITY, { opId: 'e-1', kind: 'clear_thread', threadId: AGENT_A });
+    expect(ledger('e-1').sent_epoch).toBeNull();
+    await store.recordThreadDeleteAccepted(IDENTITY, { opId: 'e-1', bound: clearBound(4), state: 'pending', repeat: false }, 1);
+    expect(ledger('e-1')).toMatchObject({ sent_epoch: 1, state: 'pending' });
+    // A replay after a restore, answered under epoch 3 with the original bound.
+    await store.recordThreadDeleteAccepted(IDENTITY, { opId: 'e-1', bound: clearBound(4), state: 'pending', repeat: true }, 3);
+    expect(ledger('e-1')).toMatchObject({ sent_epoch: 3, through_epoch: 1, through_seq: 4 });
+    // An older answer arriving late, or one with no known epoch, never lowers it.
+    await store.recordThreadDeleteAccepted(IDENTITY, { opId: 'e-1', bound: clearBound(4), state: 'pending', repeat: true }, 2);
+    await store.recordThreadDeleteAccepted(IDENTITY, { opId: 'e-1', bound: clearBound(4), state: 'pending', repeat: true });
+    expect(ledger('e-1').sent_epoch).toBe(3);
+    // The feed reporting the operation records the page's epoch.
+    await store.recordThreadDeleteIssued(IDENTITY, { opId: 'e-2', kind: 'delete_thread', threadId: G1 });
+    await store.applyThreadsFeedPage(IDENTITY, {
+      cursor: cursor(1, 2), more: false,
+      rows: [{ type: 'operation', changeSeq: 2, opId: 'e-2', bound: { kind: 'delete_thread', threadId: G1, through: { epoch: 1, seq: 2 } }, state: 'done' }],
+    }, { cursor: cursor(1, 1) });
+    expect(ledger('e-2')).toMatchObject({ sent_epoch: 1, state: 'done' });
+    await store.recordThreadDeleteIssued(IDENTITY, { opId: 'e-3', kind: 'delete_thread', threadId: G1 });
+    expect(await store.recordThreadDeleteMoot(IDENTITY, 'e-3', 'Already deleted', 1)).toBe(true);
+    expect(ledger('e-3')).toMatchObject({ state: 'done', last_error: 'Already deleted', sent_epoch: 1, attempts: 1, through_seq: null });
+    expect(await store.recordThreadDeleteMoot(OTHER_IDENTITY, 'e-3', 'x', 1)).toBe(false);
+  });
+
   it('after an epoch change: unfinished and recently accepted deletes are listed with their original bounds; old done ones are pruned', async () => {
     await store.recordThreadDeleteIssued(IDENTITY, { opId: 'old', kind: 'clear_thread', threadId: AGENT_A });
     await store.recordThreadDeleteAccepted(IDENTITY, { opId: 'old', bound: clearBound(2), state: 'done', repeat: false });
