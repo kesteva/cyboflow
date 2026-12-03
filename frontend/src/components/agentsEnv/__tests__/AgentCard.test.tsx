@@ -285,11 +285,42 @@ describe('AgentCard', () => {
 
     it('an adopted agent needs no pairing: its card shows the mirrored connection and no pairing or reconnect action', () => {
       const lastSeenAt = new Date(Date.now() - 60_000).toISOString();
-      render(<AgentCard agent={makeAgent({ adopted: true, connection: makeConnection({ lastSeenAt }) })} {...handlers()} />);
+      render(<AgentCard agent={makeAgent({ adopted: true, connection: makeConnection({ lastSeenAt, mirrored: true }) })} {...handlers()} />);
       expect(screen.getByText('Connected via cyboflow Bridge · last seen 1m ago')).toBeInTheDocument();
       expect(screen.queryByTestId('agent-pairing-details')).toBeNull();
       expect(screen.queryByTestId('agent-reconnect')).toBeNull();
       expect(screen.queryByTestId('agent-handle-conflict')).toBeNull();
+    });
+
+    it('an adopted agent disconnected elsewhere: Reconnect is offered here (and Disconnect is not)', () => {
+      const h = handlers();
+      render(<AgentCard agent={makeAgent({ adopted: true, connection: makeConnection({ state: 'revoked', mirrored: true }) })} {...h} />);
+      expect(screen.queryByTestId('agent-disconnect')).toBeNull();
+      expect(screen.queryByTestId('agent-pairing-details')).toBeNull();
+      fireEvent.click(screen.getByTestId('agent-reconnect'));
+      expect(h.onReconnect).toHaveBeenCalledWith('a1');
+    });
+
+    it('an adopted agent waiting to pair: Pairing details is offered here', () => {
+      const h = handlers();
+      render(<AgentCard agent={makeAgent({ adopted: true, connection: makeConnection({ state: 'pending', mirrored: true }) })} {...h} />);
+      expect(screen.queryByTestId('agent-reconnect')).toBeNull();
+      fireEvent.click(screen.getByTestId('agent-pairing-details'));
+      expect(h.onOpenPairing).toHaveBeenCalledWith('a1');
+    });
+
+    it('an adopted agent not heard from in days reads as stale, with Disconnect and no Reconnect or Pairing', () => {
+      const lastSeenAt = new Date(Date.now() - 3 * 24 * 3_600_000).toISOString();
+      render(
+        <AgentCard
+          agent={makeAgent({ adopted: true, connection: makeConnection({ lastSeenAt, verifiedAt: lastSeenAt, mirrored: true }) })}
+          {...handlers()}
+        />,
+      );
+      expect(screen.getByText(/^Quiet since /)).toBeInTheDocument();
+      expect(screen.getByTestId('agent-disconnect')).toBeInTheDocument();
+      expect(screen.queryByTestId('agent-reconnect')).toBeNull();
+      expect(screen.queryByTestId('agent-pairing-details')).toBeNull();
     });
   });
 

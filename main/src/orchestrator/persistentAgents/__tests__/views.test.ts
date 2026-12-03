@@ -56,6 +56,14 @@ describe('buildConnectionView', () => {
     expect(v.availability).toEqual(OK);
   });
 
+  it('a connection mirrored from the account is marked, and shows the URLs the account reported', () => {
+    const remote = { mcpUrl: 'https://relay.test/mcp/r9', httpBase: 'https://relay.test/h/r9', directoryMirror: true };
+    const v = buildConnectionView(connRow({ remote_json: JSON.stringify(remote) }), ctx(lookupWith()));
+    expect(v.mirrored).toBe(true);
+    expect(v.endpoints).toEqual({ mcpUrl: 'https://relay.test/mcp/r9', httpBase: 'https://relay.test/h/r9' });
+    expect(buildConnectionView(connRow(), ctx(lookupWith())).mirrored).toBe(false);
+  });
+
   it('endpoints and pairedClient are null when remote_json lacks them', () => {
     const v = buildConnectionView(connRow({ remote_json: JSON.stringify({ pairedClient: null }) }), ctx(lookupWith()));
     expect(v.endpoints).toBeNull();

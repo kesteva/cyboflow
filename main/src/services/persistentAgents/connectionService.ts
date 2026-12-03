@@ -15,7 +15,7 @@
  */
 import type { LoggerLike } from '../../orchestrator/types';
 import type { PersistentAgentStore, ProtocolOneProbe } from '../../orchestrator/persistentAgents/persistentAgentStore';
-import { parseCapabilities, parseVerifyFacts, type ConnectionRow, type NewConnectionRow } from '../../orchestrator/persistentAgents/rows';
+import { parseCapabilities, parseRemote, parseVerifyFacts, type ConnectionRow, type NewConnectionRow } from '../../orchestrator/persistentAgents/rows';
 import {
   PERSISTENT_AGENT_MAX_DISPLAY_NAME,
   PERSISTENT_AGENT_PAIRING_TTL_MS,
@@ -547,12 +547,17 @@ export class ConnectionService {
     await this.deps.store.archiveAgent(agentId);
   }
 
-  /** Allowed iff the current connection's DESCRIPTOR declares the verb (not gated on observation). */
+  /**
+   * Allowed iff the current connection's DESCRIPTOR declares the verb (not gated on observation), and this machine
+   * made the connection: a connection mirrored from the account directory holds no secret and the account carries
+   * no vendor control, so nothing is sent for it.
+   */
   async control(agentId: string, verb: ControlVerb): Promise<void> {
     if (!this.deps.store.getAgentRow(agentId)) throw new AgentNotFoundError(agentId);
     const cur = this.deps.store.getCurrentConnection(agentId);
     if (!cur) throw new AgentNotSendableError('no_connection');
     if (cur.state === 'revoked') throw new AgentNotSendableError('revoked');
+    if (parseRemote(cur.remote_json).directoryMirror === true) throw new ControlNotSupportedError(verb);
     const connector = this.connectorFor(cur.connector_id);
     const declared = parseCapabilities(cur.capabilities_json, connector.definition.capabilities).descriptor.control;
     if (!declared.includes(verb) || !connector.control) throw new ControlNotSupportedError(verb);

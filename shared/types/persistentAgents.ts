@@ -419,6 +419,12 @@ export interface ConnectionView {
   credential: { id: string; label: string; fingerprint: string; state: VendorCredentialState } | null;
   /** Non-secret Bridge endpoints for display/copy (never the token). */
   endpoints: { mcpUrl: string | null; httpBase: string | null } | null;
+  /**
+   * Another computer of the account made this connection; this one only mirrors what the account reports. Pairing
+   * details, Reconnect, Disconnect and verify still work from here (they are account operations); Stop does not
+   * (no vendor control goes through the account), so it is not offered.
+   */
+  mirrored: boolean;
   pairedClient: PairedClientView | null;
   /** Live: `connector.describeFacts(handle)` when the connector implements it (the Bridge does), else the
    *  facts stored by the last connect/verify (`verify_json`), else []. Ordered; render top to bottom. */

@@ -105,6 +105,52 @@ describe('MemberPopover', () => {
     expect(screen.queryByTestId('member-remove')).toBeNull();
   });
 
+  describe('an agent adopted from another computer (its connection mirrored here)', () => {
+    const adopted = (over: Partial<ReturnType<typeof makeConnection>>) =>
+      makeAgent({
+        ...agent,
+        adopted: true,
+        connection: makeConnection({
+          mirrored: true,
+          capabilities: { descriptor: cmaDescriptor, descriptorVersion: 1, observed: { control: '2026-10-07T10:00:00.000Z' } },
+          ...over,
+        }),
+      });
+
+    it('revoked: Reconnect is offered (a new connection made here); Stop is not', () => {
+      const onReconnect = vi.fn();
+      mount({ agent: adopted({ state: 'revoked' }), onReconnect });
+      expect(screen.queryByTestId('thread-stop')).toBeNull();
+      expect(screen.queryByTestId('thread-pairing-details')).toBeNull();
+      fireEvent.click(screen.getByTestId('thread-reconnect'));
+      expect(onReconnect).toHaveBeenCalledWith('a2');
+    });
+
+    it('waiting to pair: Pairing details is offered (a new code through the account); Stop is not', () => {
+      const onOpenPairing = vi.fn();
+      mount({ agent: adopted({ state: 'pending' }), onOpenPairing });
+      expect(screen.queryByTestId('thread-stop')).toBeNull();
+      expect(screen.queryByTestId('thread-reconnect')).toBeNull();
+      fireEvent.click(screen.getByTestId('thread-pairing-details'));
+      expect(onOpenPairing).toHaveBeenCalledWith('a2');
+    });
+
+    it('stale (not heard from in a long time): says so, offers neither Stop nor actions that need a revoked or pending connection', () => {
+      const lastSeenAt = new Date(Date.now() - 3 * 24 * 3_600_000).toISOString();
+      mount({ agent: adopted({ state: 'verified', lastSeenAt, verifiedAt: lastSeenAt }) });
+      expect(screen.queryByTestId('thread-stop')).toBeNull();
+      expect(screen.queryByTestId('thread-reconnect')).toBeNull();
+      expect(screen.queryByTestId('thread-pairing-details')).toBeNull();
+      expect(screen.getByTestId('thread-connection-line')).toHaveTextContent(/^Quiet since /);
+      expect(screen.getByTestId('thread-chips')).toBeInTheDocument();
+    });
+
+    it('once this computer made its own connection for it (Reconnect done here), Stop is offered again', () => {
+      mount({ agent: adopted({ mirrored: false }) });
+      expect(screen.getByTestId('thread-stop')).toBeInTheDocument();
+    });
+  });
+
   it('a member without a local agent row shows why there are no controls, and can still be removed', () => {
     mount({ agent: null });
     expect(screen.getByTestId('member-not-here')).toBeInTheDocument();

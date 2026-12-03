@@ -78,6 +78,7 @@ export function makeConnection(over: Partial<ConnectionViewT> = {}): ConnectionV
     availability: { state: 'ok', message: null, retryAt: null },
     credential: null,
     endpoints: { mcpUrl: 'https://relay.example/mcp/c1', httpBase: 'https://relay.example/c/c1' },
+    mirrored: false,
     pairedClient: null,
     verifyFacts: [],
     remoteRevoke: null,

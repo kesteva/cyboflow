@@ -163,7 +163,7 @@ export function buildConnectionView(conn: ConnectionRow, ctx: ConnectionViewCont
       availability = DISABLED_AVAILABILITY;
     }
   }
-  // A connection mirrored from the account directory has no endpoints here (the directory does not carry them).
+  // A connection mirrored from the account directory carries the URLs the directory reported (none once revoked).
   const mcpUrl = typeof remote.mcpUrl === 'string' && remote.mcpUrl !== '' ? remote.mcpUrl : null;
   const httpBase = typeof remote.httpBase === 'string' && remote.httpBase !== '' ? remote.httpBase : null;
   const revokeState = toRemoteRevokeState(conn.remote_revoke_state);
@@ -187,6 +187,7 @@ export function buildConnectionView(conn: ConnectionRow, ctx: ConnectionViewCont
       ? { id: cred.id, label: cred.label, fingerprint: cred.fingerprint, state: toCredentialState(cred.state) }
       : null,
     endpoints: mcpUrl !== null || httpBase !== null ? { mcpUrl, httpBase } : null,
+    mirrored: remote.directoryMirror === true,
     pairedClient: toPairedClientView(remote),
     verifyFacts: factsFor(conn, ctx),
     remoteRevoke: revokeState === null

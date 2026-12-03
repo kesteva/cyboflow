@@ -6,6 +6,7 @@ import type { ThreadsTransport, ThreadsTransportIdentity } from '../threadsContr
 import { THREAD_MESSAGE_MAX_BYTES } from '../../../../../shared/types/relayProtocol';
 import { createFakeConnector, makeHarness, type Harness } from './fakeConnector';
 import { UNKNOWN_HISTORY_VIEW } from '../threads/historySettings';
+import { BRIDGE_FIXTURE_DEFINITION } from '../../../../../shared/types/__tests__/persistentAgentsFixtures';
 
 let h: Harness;
 afterEach(() => { h?.raw.close(); });
@@ -247,6 +248,60 @@ describe('PersistentAgentsService', () => {
     const out = await svc.disconnect({ agentId: other.agentId });
     expect(threads.lifecycle.disconnect).toHaveBeenCalledTimes(1);
     expect(out.connectionId).toBe(other.connectionId);
+  });
+
+  it('an adopted agent on a mirrored connection: Stop is refused here; Pairing, verify, Reconnect and Disconnect go through the account', async () => {
+    // A connector that would accept Stop, to show the refusal comes from the mirror and not from the descriptor.
+    const fake = createFakeConnector({ withControl: true, descriptor: { ...BRIDGE_FIXTURE_DEFINITION.capabilities, control: ['interrupt'] } });
+    h = makeHarness({ connectors: [fake], cutover: true });
+    const threads = stubThreads();
+    (threads.lifecycle.repair as ReturnType<typeof vi.fn>).mockImplementation(async (id: string) => ({
+      connectionId: h.store.getCurrentConnection(id)?.id ?? '', generation: 2, pairingCode: 'AMBER-RIVER-1001', token: null,
+    }));
+    const svc = makeService(ON, threads);
+    const { agentId, connectionId } = await svc.connect({ agent: { displayName: 'Muse', vendor: 'other' }, connection: BRIDGE });
+    // As adoption leaves it: directory state 'adopted', and a current connection this computer only mirrors.
+    h.raw.prepare(`UPDATE persistent_agents SET relay_generation = 1, directory_state = 'adopted', relay_handle = handle WHERE id = ?`).run(agentId);
+    const row = h.store.getConnectionRow(connectionId)!;
+    h.raw.prepare(`UPDATE persistent_agent_connections SET state = 'verified', remote_json = ?, credential_id = NULL WHERE id = ?`)
+      .run(JSON.stringify({ ...JSON.parse(row.remote_json ?? '{}'), directoryMirror: true }), connectionId);
+    const view = svc.listAgents({ includeArchived: false })[0];
+    expect(view).toMatchObject({ adopted: true, connection: { mirrored: true } });
+
+    // Stop: nothing is sent for a connection this computer did not make.
+    await expect(svc.control({ agentId, verb: 'interrupt' })).rejects.toMatchObject({ name: 'ControlNotSupportedError' });
+    expect(fake.calls.filter((c) => c.method === 'control')).toEqual([]);
+
+    // Pairing details (a new code): the account's repair, never the local connector's.
+    const pairing = await svc.repairPairing({ connectionId });
+    expect(pairing.pairingCode).toBe('AMBER-RIVER-1001');
+    expect(threads.lifecycle.repair).toHaveBeenCalledWith(agentId);
+    expect(fake.calls.filter((c) => c.method === 'repairPairing')).toEqual([]);
+
+    // Verify: a probe through the account.
+    expect((await svc.verify({ connectionId })).probeQueued).toBe(true);
+    expect(threads.lifecycle.probe).toHaveBeenCalledWith(agentId);
+
+    // Reconnect once revoked: a new connection made here (protocol 1), waiting to be installed through the account.
+    h.raw.prepare(`UPDATE persistent_agent_connections SET state = 'revoked' WHERE id = ?`).run(connectionId);
+    const sw = await svc.switchConnection({ agentId, connection: BRIDGE });
+    expect(sw.pairing).toMatchObject({ kind: 'bridge', pairingCode: expect.any(String) });
+    expect(h.store.getConnectionRow(sw.connectionId)).toMatchObject({ is_current: 0, swap_state: 'awaiting_verify' });
+    await svc.cancelSwitch({ agentId });
+
+    // Disconnect: the account's operation.
+    await svc.disconnect({ agentId });
+    expect(threads.lifecycle.disconnect).toHaveBeenCalledWith(agentId);
+  });
+
+  it('Stop still goes to the connector for a connection this computer made', async () => {
+    const fake = createFakeConnector({ withControl: true, descriptor: { ...BRIDGE_FIXTURE_DEFINITION.capabilities, control: ['interrupt'] } });
+    h = makeHarness({ connectors: [fake], cutover: true });
+    const svc = makeService(ON, stubThreads());
+    const { agentId } = await svc.connect({ agent: { displayName: 'Muse', vendor: 'other' }, connection: BRIDGE });
+    expect(svc.listAgents({ includeArchived: false })[0].connection?.mirrored).toBe(false);
+    await svc.control({ agentId, verb: 'interrupt' });
+    expect(fake.calls.filter((c) => c.method === 'control').map((c) => c.args[0])).toEqual(['interrupt']);
   });
 
   it('listAgents orders by the newest message of the home thread, else creation', async () => {

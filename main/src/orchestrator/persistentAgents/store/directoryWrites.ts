@@ -208,6 +208,15 @@ function isoOf(ms: number | null | undefined): string | null {
   return Number.isNaN(d.getTime()) ? null : d.toISOString();
 }
 
+/** The vendor-facing URLs a directory summary names, or null for each it does not (revoked, or not reported). */
+function endpointsOf(summary: ThreadsConnectionSummaryView): { mcpUrl: string | null; httpBase: string | null } {
+  const ep: unknown = summary.endpoints;
+  if (ep === null || typeof ep !== 'object') return { mcpUrl: null, httpBase: null };
+  const o = ep as { mcpUrl?: unknown; httpBase?: unknown };
+  const url = (v: unknown): string | null => (typeof v === 'string' && /^https?:\/\/\S{1,2000}$/.test(v) ? v : null);
+  return { mcpUrl: url(o.mcpUrl), httpBase: url(o.httpBase) };
+}
+
 /** The later of two ISO times (either may be null). */
 function laterIso(x: string | null, y: string | null): string | null {
   if (x === null) return y;
@@ -254,6 +263,11 @@ export function mirrorConnectionSummaryInTxn(
   };
   const paired = pairedClientOf(summary.pairedClient);
   if (paired !== undefined) patch.pairedClient = paired;
+  // Where the vendor reaches it, so Pairing details work on a machine that only mirrors it. A revoked connection
+  // reports none; the last known URLs stay.
+  const endpoints = endpointsOf(summary);
+  if (endpoints.mcpUrl !== null) patch.mcpUrl = endpoints.mcpUrl;
+  if (endpoints.httpBase !== null) patch.httpBase = endpoints.httpBase;
   const bindState = isOneOf(THREADS_BIND_STATES, summary.bindState) ? summary.bindState : row.bind_state ?? null;
   core.stmt(
     `UPDATE persistent_agent_connections
@@ -299,8 +313,9 @@ function localState(s: unknown): string {
 
 /**
  * A row that mirrors a connection of the account directory this machine did not create: no secret, no pairing,
- * never pulled (remote_json.directoryMirror), the Bridge's record shape with what the directory says about it.
- * Inserted current. Runs INSIDE the caller's transaction; returns the new row id.
+ * never pulled (remote_json.directoryMirror), the Bridge's record shape with what the directory says about it,
+ * its vendor-facing URLs included (a re-pairing from this machine shows them). Inserted current. Runs INSIDE the
+ * caller's transaction; returns the new row id.
  */
 function insertMirrorConnectionInTxn(
   core: StoreCore, identity: ThreadsIdentity, agentId: string, c: ThreadsConnectionSummaryView, now: string,
@@ -308,9 +323,11 @@ function insertMirrorConnectionInTxn(
   const id = core.newId();
   const transport = c.transport === 'relay-http' ? 'relay-http' : 'relay-mcp';
   const state = localState(c.state);
+  const endpoints = endpointsOf(c);
   const remote = {
     v: 1, origin: identity.origin, accountId: identity.accountId, relayConnectionId: c.connectionId, transport, label: null,
-    mcpUrl: '', httpBase: '', pairingIssuedAt: null, pairedClient: pairedClientOf(c.pairedClient) ?? null,
+    mcpUrl: endpoints.mcpUrl ?? '', httpBase: endpoints.httpBase ?? '', pairingIssuedAt: null,
+    pairedClient: pairedClientOf(c.pairedClient) ?? null,
     pairCalledAt: isoOf(c.pairCalledAt), firstInboundAt: null, firstPickupAt: isoOf(c.lastPickupAt),
     relayState: state === 'revoked' ? 'revoked' : 'active', directoryMirror: true,
   };
