@@ -94,7 +94,7 @@ describe('Move to thread', () => {
       const row = localRows(m, group).find((r) => r.record_id === moved.recordId)!;
       expect(row).toMatchObject({ sender_kind: 'agent', sender_agent_id: AGENT_A, body: 'I think the migration should go first.' });
       expect(JSON.parse(row.moved_json ?? 'null')).toEqual({ by: 'user', sourceRecordId: reply.message_id, sourceThreadId: AGENT_A });
-      expect(JSON.parse(row.addressed_json)).toEqual([AGENT_B]);
+      expect(JSON.parse(row.addressed_json ?? 'null')).toEqual([AGENT_B]);
       // The message stays where it was.
       expect(localRows(m, AGENT_A).map((r) => r.record_id)).toEqual([reply.message_id]);
     }
