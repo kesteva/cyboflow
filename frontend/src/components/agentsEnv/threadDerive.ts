@@ -66,15 +66,59 @@ export function deriveDeliveryLabel(delivery: DeliveryT, connectionState: Connec
   }
 }
 
+/** One member's line under the receipt of a message that went to several agents. */
+export interface ReceiptRow {
+  agentId: string;
+  label: string;
+  tone: LabelTone;
+}
+
+/** "Picked up by 2 of 3", and a line per member for the expanded view. */
+export interface ReceiptSummary {
+  text: string;
+  tone: LabelTone;
+  rows: ReceiptRow[];
+}
+
+const PICKED_UP_STATES: ReadonlySet<DeliveryT['state']> = new Set(['picked_up', 'accepted', 'declined']);
+
+/**
+ * The receipt of a message that went to several members. The count is of the members it was handed to: a skipped
+ * member (disconnected, removed, archived, deleted, rejected, unreadable) is left out of it, and said once after it.
+ * "Picked up" counts those whose vendor read it (picked up, accepted or declined). Every member still gets a row.
+ * Pure; `connectionStateOf` lets a queued row say it waits for a revoked connection.
+ */
+export function deriveReceiptSummary(
+  deliveries: readonly DeliveryT[],
+  connectionStateOf: (agentId: string) => ConnectionState | null = () => null,
+): ReceiptSummary {
+  const rows = deliveries.map((d) => {
+    const l = deriveDeliveryLabel(d, connectionStateOf(d.agentId));
+    return { agentId: d.agentId, label: l.label, tone: l.tone };
+  });
+  const counted = deliveries.filter((d) => d.state !== 'skipped');
+  const pickedUp = counted.filter((d) => PICKED_UP_STATES.has(d.state)).length;
+  const skipped = deliveries.length - counted.length;
+  if (counted.length === 0) return { text: 'Skipped', tone: 'warning', rows };
+  const trouble = counted.some((d) => d.state === 'expired' || d.state === 'too_large' || d.state === 'declined');
+  const text =
+    `Picked up by ${pickedUp} of ${counted.length}` + (skipped > 0 ? ` · ${skipped} skipped` : '');
+  return { text, tone: pickedUp === counted.length ? 'success' : trouble ? 'warning' : 'neutral', rows };
+}
+
 export interface MessageReceipt extends DerivedLabel {
   /** The reason a post failed, or what outcome unknown means; shown under the label. */
   detail: string | null;
   /** The post can be sent again (failed, or outcome unknown after a server restore). */
   canResend: boolean;
+  /** Set when the post went to several members: the per-member rows behind the label. */
+  summary?: ReceiptSummary;
 }
 
 export interface ReceiptContext {
   connectionState: ConnectionState | null;
+  /** Each member's connection state, for the rows of a receipt that went to several; absent = unknown. */
+  connectionStateOf?: (agentId: string) => ConnectionState | null;
   /** What the thread said about this machine's ability to post; a pending post says why it waits. */
   threadStatus: ThreadStatusT | null;
   now: Date;
@@ -131,22 +175,12 @@ export function deriveMessageReceipt(message: ThreadMessage, ctx: ReceiptContext
   if (deliveries.length === 0) return { label: 'Sent', tone: 'success', at: null, detail: null, canResend: false };
   if (deliveries.length === 1) return { ...deriveDeliveryLabel(deliveries[0], ctx.connectionState), detail: null, canResend: false };
 
-  const receipt = message.receipt;
-  if (receipt === null || receipt.of === 0) {
-    return { label: 'Skipped', tone: 'warning', at: null, detail: null, canResend: false };
-  }
-  const skipped = receipt.skipped > 0 ? ` · ${receipt.skipped} skipped` : '';
-  return {
-    label: `Picked up by ${receipt.pickedUp} of ${receipt.of}${skipped}`,
-    tone: receipt.pickedUp === receipt.of ? 'success' : 'neutral',
-    at: null,
-    detail: null,
-    canResend: false,
-  };
+  const summary = deriveReceiptSummary(deliveries, ctx.connectionStateOf);
+  return { label: summary.text, tone: summary.tone, at: null, detail: null, canResend: false, summary };
 }
 
 export interface MessageMarker {
-  id: 'held' | 'digested' | 'moved' | 'not_in_account' | 'kept' | 'expires' | 'expired';
+  id: 'held' | 'not_shared' | 'digested' | 'moved' | 'not_in_account' | 'kept' | 'expires' | 'expired';
   label: string;
   tone: LabelTone;
   /** Longer explanation for a tooltip. */
@@ -163,6 +197,19 @@ export function formatExpiresIn(ms: number): string {
 }
 
 /**
+ * An agent's message that the other members did not get: it has deliveries and every one was skipped. A message
+ * whose deliveries this machine does not hold, or one still held, is not judged.
+ */
+export function isNotShared(message: ThreadMessage): boolean {
+  return (
+    message.sender.kind === 'agent' &&
+    !message.held &&
+    message.deliveries.length > 0 &&
+    message.deliveries.every((d) => d.state === 'skipped')
+  );
+}
+
+/**
  * The small markers under a message, from what the record says about itself: held (not passed on), released in a
  * digest, moved by the user, left behind by a server restore, and how long your account keeps it. A pre-cut-over
  * row and a pending post have no record, so no expiry marker.
@@ -170,9 +217,21 @@ export function formatExpiresIn(ms: number): string {
 export function deriveMessageMarkers(message: ThreadMessage, now: Date): MessageMarker[] {
   const out: MessageMarker[] = [];
   if (message.held) {
-    out.push({ id: 'held', label: 'Held · not passed on', tone: 'warning', title: 'The thread paused, so this was kept but not sent to the other agents.' });
+    out.push({
+      id: 'held',
+      label: 'Held · not shared with the other agents yet',
+      tone: 'warning',
+      title: 'The thread paused, so this was kept but not sent to the other agents. Continue passes it on.',
+    });
   } else if (message.digested) {
     out.push({ id: 'digested', label: 'Released later', tone: 'neutral', title: 'Held while the thread was paused, then passed on in a digest.' });
+  } else if (isNotShared(message)) {
+    out.push({
+      id: 'not_shared',
+      label: 'Not shared with the other agents',
+      tone: 'warning',
+      title: 'Every other agent in the thread was skipped (disconnected, archived or removed), so none of them got this.',
+    });
   }
   if (message.movedByUser) {
     out.push({ id: 'moved', label: 'Moved by you', tone: 'neutral', title: 'You moved this here from the agent\'s private thread.' });

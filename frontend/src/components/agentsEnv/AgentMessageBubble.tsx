@@ -4,7 +4,8 @@ import type { ConnectionState } from '../../../../shared/types/persistentAgents'
 import { GhostButton } from '../landing/QueuePrimitives';
 import { formatClock, linkParts } from './agentsEnvFormat';
 import { deriveMessageMarkers, deriveMessageReceipt, systemNoteText } from './threadDerive';
-import type { ThreadMessage, ThreadStatusT } from './types';
+import { VendorAvatar } from './VendorAvatar';
+import type { ThreadMemberT, ThreadMessage, ThreadStatusT } from './types';
 
 /**
  * One message in an agent thread.
@@ -15,6 +16,7 @@ import type { ThreadMessage, ThreadStatusT } from './types';
  */
 
 const BODY_COLLAPSE_AT = 2000;
+const NO_MEMBERS: readonly ThreadMemberT[] = [];
 
 const TONE_CLASS = {
   neutral: 'text-text-tertiary',
@@ -33,14 +35,26 @@ export function ReceiptLabel({
   threadStatus = null,
   now,
   onResend,
+  nameOf = () => null,
+  connectionStateOf,
 }: {
   message: ThreadMessage;
   connectionState: ConnectionState | null;
   threadStatus?: ThreadStatusT | null;
   now: number;
   onResend?: (messageId: string) => void;
+  /** Names a member by agent id for the expanded per-member rows. */
+  nameOf?: (agentId: string) => string | null;
+  /** Each member's connection state (a queued row to a revoked connection says it waits). */
+  connectionStateOf?: (agentId: string) => ConnectionState | null;
 }): React.JSX.Element | null {
-  const r = deriveMessageReceipt(message, { connectionState, threadStatus, now: new Date(now) });
+  const [open, setOpen] = useState(false);
+  const r = deriveMessageReceipt(message, {
+    connectionState,
+    threadStatus,
+    now: new Date(now),
+    ...(connectionStateOf !== undefined ? { connectionStateOf } : {}),
+  });
   if (r.label === '') return null;
   const at = r.at !== null ? formatClock(r.at, new Date(now)) : '';
   return (
@@ -52,6 +66,29 @@ export function ReceiptLabel({
       >
         {at !== '' ? `${r.label} ${at}` : r.label}
       </span>
+      {r.summary !== undefined && (
+        <GhostButton
+          data-testid={`receipt-expand-${message.id}`}
+          aria-expanded={open}
+          onClick={() => setOpen((v) => !v)}
+        >
+          {open ? 'Hide members' : 'Show members'}
+        </GhostButton>
+      )}
+      {r.summary !== undefined && open && (
+        <ul data-testid={`receipt-rows-${message.id}`} className="basis-full space-y-0.5 pt-0.5">
+          {r.summary.rows.map((row) => (
+            <li
+              key={row.agentId}
+              data-testid={`receipt-row-${message.id}-${row.agentId}`}
+              className="flex flex-wrap gap-x-1.5"
+            >
+              <span className="break-words text-text-secondary">{nameOf(row.agentId) ?? 'An agent'}</span>
+              <span className={TONE_CLASS[row.tone]}>{row.label}</span>
+            </li>
+          ))}
+        </ul>
+      )}
       {r.canResend && onResend !== undefined && (
         <GhostButton data-testid={`resend-${message.id}`} onClick={() => onResend(message.id)}>
           Resend
@@ -118,6 +155,9 @@ export function AgentMessageBubble({
   threadStatus = null,
   onResend,
   nameOf = () => null,
+  members = NO_MEMBERS,
+  group = false,
+  connectionStateOf,
 }: {
   message: ThreadMessage;
   /** Fallback sender name for a record whose agent this machine has no row for. */
@@ -130,6 +170,12 @@ export function AgentMessageBubble({
   onResend?: (messageId: string) => void;
   /** Names an agent by id for system notes ("Muse joined the thread"). */
   nameOf?: (agentId: string) => string | null;
+  /** The thread's members: their handles and vendors for the addressed line and the sender's avatar. */
+  members?: readonly ThreadMemberT[];
+  /** A thread with several agents: an agent's message shows its avatar and handle. */
+  group?: boolean;
+  /** Each member's connection state, for the per-member receipt rows. */
+  connectionStateOf?: (agentId: string) => ConnectionState | null;
 }): React.JSX.Element {
   const [expanded, setExpanded] = useState(false);
 
@@ -142,6 +188,12 @@ export function AgentMessageBubble({
   const senderName = message.sender.displayName ?? message.sender.handle ?? agentName;
   const markers = deriveMessageMarkers(message, new Date(now));
   const receipt = outbound ? deriveMessageReceipt(message, { connectionState, threadStatus, now: new Date(now) }) : null;
+  const senderMember = message.sender.agentId !== null ? members.find((m) => m.agentId === message.sender.agentId) : undefined;
+  // "to @muse, @duet": only the members this machine knows a handle for (an unknown id is not shown).
+  const addressedHandles = message.addressed.agentIds.flatMap((id) => {
+    const h = members.find((m) => m.agentId === id)?.handle ?? null;
+    return h !== null ? [h] : [];
+  });
   const shown =
     message.body.length > BODY_COLLAPSE_AT && !expanded ? `${message.body.slice(0, BODY_COLLAPSE_AT)}…` : message.body;
   const links =
@@ -165,8 +217,23 @@ export function AgentMessageBubble({
       }`}
     >
       {eyebrow !== null && (
-        <div className="mb-0.5 break-words text-[10px] font-bold uppercase tracking-wide text-text-tertiary">
-          {eyebrow}
+        <div className="mb-0.5 flex items-center gap-1.5 break-words text-[10px] font-bold uppercase tracking-wide text-text-tertiary">
+          {group && !outbound && (
+            <VendorAvatar vendor={senderMember?.vendor ?? 'other'} name={senderName} />
+          )}
+          <span data-testid={`sender-${message.id}`} className="min-w-0 break-words">
+            {eyebrow}
+          </span>
+          {group && !outbound && (message.sender.handle ?? senderMember?.handle) != null && (
+            <span className="font-mono text-[10px] font-normal normal-case text-text-tertiary">
+              {`@${message.sender.handle ?? senderMember?.handle ?? ''}`}
+            </span>
+          )}
+        </div>
+      )}
+      {addressedHandles.length > 0 && (
+        <div data-testid={`addressed-${message.id}`} className="mb-0.5 break-words text-[11px] text-text-tertiary">
+          {`to ${addressedHandles.map((h) => `@${h}`).join(', ')}`}
         </div>
       )}
       <p className="whitespace-pre-wrap break-words text-[13px] leading-relaxed text-text-primary">{shown}</p>
@@ -187,6 +254,8 @@ export function AgentMessageBubble({
               threadStatus={threadStatus}
               now={now}
               onResend={onResend}
+              nameOf={nameOf}
+              {...(connectionStateOf !== undefined ? { connectionStateOf } : {})}
             />
           </>
         )}

@@ -9,6 +9,7 @@ import { ThreadBanner } from './ThreadBanner';
 import { ThreadComposer } from './ThreadComposer';
 import { ThreadHeader } from './ThreadHeader';
 import { EARLIER_NOT_KEPT_NOTE, failureCopyAndUnlock, gapRowText } from './agentsVocabulary';
+import type { ConnectionState } from '../../../../shared/types/persistentAgents';
 import { buildTimeline, computeRenderWindow, gapSize } from './threadWindow';
 import { threadLabel } from './threadDerive';
 import { composerLockReason, deriveThreadNotices } from './threadNotices';
@@ -177,6 +178,8 @@ export function PersistentAgentThreadView({
     const m = summary.members.find((x) => x.agentId === id);
     return m !== undefined ? (m.displayName ?? m.handle) : null;
   };
+  const connectionStateOf = (id: string): ConnectionState | null =>
+    agents.find((a) => a.id === id)?.connection?.state ?? null;
   const isBridge = agent?.connection?.kind === 'bridge';
   const memberAgents = summary.members.flatMap((m) => agents.find((a) => a.id === m.agentId) ?? []);
   const composerMembers = summary.members.map((m) => ({
@@ -278,6 +281,9 @@ export function PersistentAgentThreadView({
                 threadStatus={thread?.pageStatus ?? null}
                 onResend={(id) => void onResend(id)}
                 nameOf={memberName}
+                members={summary.members}
+                group={summary.members.length > 1}
+                connectionStateOf={connectionStateOf}
               />
             </div>
           ),

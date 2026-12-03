@@ -302,16 +302,134 @@ describe('AgentMessageBubble', () => {
       expect(screen.getByTestId('receipt-g1')).toHaveTextContent('Picked up by 1 of 2 · 1 skipped');
     });
 
+    it('three deliveries (two picked up, one queued) read Picked up by 2 of 3, and expand to a row per member', () => {
+      render(
+        <AgentMessageBubble
+          message={makeUserPost({
+            id: 'g3',
+            deliveries: [
+              makeDelivery({ agentId: 'a1', state: 'picked_up' }),
+              makeDelivery({ agentId: 'a2', state: 'accepted' }),
+              makeDelivery({ agentId: 'a3', state: 'queued' }),
+            ],
+          })}
+          agentName="My dot"
+          connectionState="verified"
+          now={NOW}
+          nameOf={(id) => ({ a1: 'Duet', a2: 'Muse', a3: 'Dot' })[id] ?? null}
+        />,
+      );
+      expect(screen.getByTestId('receipt-g3')).toHaveTextContent('Picked up by 2 of 3');
+      expect(screen.queryByTestId('receipt-rows-g3')).toBeNull();
+      fireEvent.click(screen.getByTestId('receipt-expand-g3'));
+      const rows = screen.getByTestId('receipt-rows-g3');
+      expect(rows.querySelectorAll('li')).toHaveLength(3);
+      expect(screen.getByTestId('receipt-row-g3-a1')).toHaveTextContent('Duet');
+      expect(screen.getByTestId('receipt-row-g3-a1')).toHaveTextContent('Picked up');
+      expect(screen.getByTestId('receipt-row-g3-a2')).toHaveTextContent('Muse');
+      expect(screen.getByTestId('receipt-row-g3-a2')).toHaveTextContent('Accepted');
+      expect(screen.getByTestId('receipt-row-g3-a3')).toHaveTextContent('Dot');
+      expect(screen.getByTestId('receipt-row-g3-a3')).toHaveTextContent('Queued');
+      fireEvent.click(screen.getByTestId('receipt-expand-g3'));
+      expect(screen.queryByTestId('receipt-rows-g3')).toBeNull();
+    });
+
+    it('an expired delivery shows Expired in the expanded rows, and a one-delivery receipt has no expand control', () => {
+      renderBubble(
+        makeUserPost({
+          id: 'g4',
+          deliveries: [makeDelivery({ agentId: 'a1', state: 'picked_up' }), makeDelivery({ agentId: 'a2', state: 'expired' })],
+        }),
+      );
+      fireEvent.click(screen.getByTestId('receipt-expand-g4'));
+      expect(screen.getByTestId('receipt-row-g4-a2')).toHaveTextContent('Expired');
+      cleanup();
+      renderBubble(makeUserPost({ id: 'g5' }));
+      expect(screen.queryByTestId('receipt-expand-g5')).toBeNull();
+    });
+
     it('an agent\'s message has no receipt', () => {
       renderBubble(makeMessage({ id: 'i2', band: THREAD_BAND_SEQUENCED, deliveries: [makeDelivery()] }));
       expect(screen.queryByTestId('receipt-i2')).toBeNull();
     });
   });
 
+  describe('group threads', () => {
+    const members = [
+      { agentId: 'a1', handle: 'duet', displayName: 'Duet', vendor: 'anthropic-duet' as const, joinedSeq: 0 },
+      { agentId: 'a2', handle: 'muse', displayName: 'Muse', vendor: 'meta-muse' as const, joinedSeq: 0 },
+    ];
+    const agentMsg = (over: Parameters<typeof makeMessage>[0]) =>
+      makeMessage({ sender: { kind: 'agent', agentId: 'a2', handle: 'muse', displayName: 'Muse' }, ...over });
+    const bubble = (message: ReturnType<typeof makeMessage>, group = true) =>
+      render(<AgentMessageBubble message={message} agentName="x" connectionState="verified" now={NOW} members={members} group={group} />);
+
+    it('an agent message shows its name and handle, and "to @handle" for who it addresses', () => {
+      bubble(agentMsg({ id: 'ga', addressed: { all: false, agentIds: ['a1'] } }));
+      expect(screen.getByTestId('sender-ga')).toHaveTextContent('Muse');
+      expect(screen.getByTestId('message-ga')).toHaveTextContent('@muse');
+      expect(screen.getByTestId('addressed-ga')).toHaveTextContent('to @duet');
+    });
+
+    it('no addressed line when nobody is addressed, and ids this computer does not know are left out', () => {
+      bubble(agentMsg({ id: 'gb', addressed: { all: false, agentIds: [] } }));
+      expect(screen.queryByTestId('addressed-gb')).toBeNull();
+      cleanup();
+      bubble(agentMsg({ id: 'gc', addressed: { all: false, agentIds: ['a9', 'a1'] } }));
+      expect(screen.getByTestId('addressed-gc')).toHaveTextContent('to @duet');
+      expect(screen.getByTestId('addressed-gc')).not.toHaveTextContent('a9');
+    });
+
+    it('the user\'s message with mentions shows who it names', () => {
+      bubble(makeUserPost({ id: 'gu', addressed: { all: false, agentIds: ['a1', 'a2'] } }));
+      expect(screen.getByTestId('addressed-gu')).toHaveTextContent('to @duet, @muse');
+    });
+
+    it('a handle with markup is shown as text', () => {
+      render(
+        <AgentMessageBubble
+          message={agentMsg({ id: 'gx', sender: { kind: 'agent', agentId: 'a2', handle: '<b>x</b>', displayName: '<i>Muse</i>' } })}
+          agentName="x"
+          connectionState="verified"
+          now={NOW}
+          members={members}
+          group
+        />,
+      );
+      const el = screen.getByTestId('message-gx');
+      expect(el.querySelector('b')).toBeNull();
+      expect(el.querySelector('i')).toBeNull();
+      expect(el).toHaveTextContent('<i>Muse</i>');
+    });
+
+    it('a one-member thread keeps the plain sender line (no handle, no avatar)', () => {
+      bubble(agentMsg({ id: 'gp' }), false);
+      expect(screen.getByTestId('message-gp')).not.toHaveTextContent('@muse');
+    });
+
+    it('a message every other member was skipped for says it was not shared; a normal one never does', () => {
+      bubble(agentMsg({ id: 'ns', deliveries: [makeDelivery({ agentId: 'a1', state: 'skipped', reason: 'disconnected' })] }));
+      expect(screen.getByTestId('marker-not_shared-ns')).toHaveTextContent('Not shared with the other agents');
+      cleanup();
+      bubble(agentMsg({ id: 'ok', deliveries: [makeDelivery({ agentId: 'a1', state: 'picked_up' })] }));
+      expect(screen.queryByTestId('marker-not_shared-ok')).toBeNull();
+      expect(screen.queryByTestId('marker-held-ok')).toBeNull();
+      cleanup();
+      bubble(agentMsg({ id: 'none', deliveries: [] }));
+      expect(screen.queryByTestId(/^marker-(held|not_shared)/)).toBeNull();
+    });
+
+    it('a held message shows the held marker and not the not-shared one', () => {
+      bubble(agentMsg({ id: 'hh', held: true, deliveries: [makeDelivery({ agentId: 'a1', state: 'held' })] }));
+      expect(screen.getByTestId('marker-held-hh')).toBeInTheDocument();
+      expect(screen.queryByTestId('marker-not_shared-hh')).toBeNull();
+    });
+  });
+
   describe('markers', () => {
     it('shows held, released, moved, not in your account, kept and expiry from the record', () => {
       const { unmount } = renderBubble(makeMessage({ id: 'h', held: true }));
-      expect(screen.getByTestId('marker-held-h')).toHaveTextContent('Held · not passed on');
+      expect(screen.getByTestId('marker-held-h')).toHaveTextContent('Held · not shared with the other agents yet');
       unmount();
       const r2 = renderBubble(makeMessage({ id: 'd', digested: true, movedByUser: true }));
       expect(screen.getByTestId('marker-digested-d')).toBeInTheDocument();

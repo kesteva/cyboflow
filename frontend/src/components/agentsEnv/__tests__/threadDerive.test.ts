@@ -9,7 +9,9 @@ import {
   deriveDeliveryLabel,
   deriveMessageMarkers,
   deriveMessageReceipt,
+  deriveReceiptSummary,
   formatExpiresIn,
+  isNotShared,
   sortThreadsByRecency,
   systemNoteText,
   unreadBadgeText,
@@ -96,6 +98,77 @@ describe('deriveMessageReceipt', () => {
       const r = deriveMessageReceipt(makeUserPost({ deliveries: [makeDelivery({ state, reason: state === 'skipped' ? 'rejected' : null })] }), ctx);
       expect(r.label).not.toMatch(/\b(read|seen|delivered)\b/i);
     }
+  });
+});
+
+describe('deriveReceiptSummary', () => {
+  it('counts the members the message was handed to: two of three picked up', () => {
+    const s = deriveReceiptSummary([
+      makeDelivery({ agentId: 'a1', state: 'picked_up' }),
+      makeDelivery({ agentId: 'a2', state: 'accepted' }),
+      makeDelivery({ agentId: 'a3', state: 'queued' }),
+    ]);
+    expect(s.text).toBe('Picked up by 2 of 3');
+    expect(s.tone).toBe('neutral');
+    expect(s.rows.map((r) => r.agentId)).toEqual(['a1', 'a2', 'a3']);
+    expect(s.rows[2]).toMatchObject({ label: 'Queued', tone: 'neutral' });
+  });
+
+  it('accepted and declined count as picked up; everyone picked up is success', () => {
+    expect(deriveReceiptSummary([makeDelivery({ state: 'declined' }), makeDelivery({ agentId: 'a2', state: 'picked_up' })])).toMatchObject({
+      text: 'Picked up by 2 of 2',
+      tone: 'success',
+    });
+  });
+
+  it('leaves skipped members out of the count, says so once, and still gives them a row', () => {
+    const s = deriveReceiptSummary([
+      makeDelivery({ agentId: 'a1', state: 'picked_up' }),
+      makeDelivery({ agentId: 'a2', state: 'skipped', reason: 'archived' }),
+      makeDelivery({ agentId: 'a3', state: 'skipped', reason: 'removed' }),
+    ]);
+    expect(s.text).toBe('Picked up by 1 of 1 · 2 skipped');
+    expect(s.tone).toBe('success');
+    expect(s.rows).toHaveLength(3);
+    expect(s.rows[1].label).toBe('Skipped · agent archived');
+  });
+
+  it('all skipped reads Skipped, and an expired or too large delivery makes it a warning', () => {
+    expect(deriveReceiptSummary([makeDelivery({ state: 'skipped', reason: 'removed' })])).toMatchObject({ text: 'Skipped', tone: 'warning' });
+    expect(deriveReceiptSummary([makeDelivery({ state: 'picked_up' }), makeDelivery({ agentId: 'a2', state: 'expired' })])).toMatchObject({
+      text: 'Picked up by 1 of 2',
+      tone: 'warning',
+    });
+    expect(deriveReceiptSummary([makeDelivery({ state: 'picked_up' }), makeDelivery({ agentId: 'a2', state: 'too_large' })]).tone).toBe('warning');
+  });
+
+  it('a queued row waits when its connection is revoked', () => {
+    const s = deriveReceiptSummary([makeDelivery({ agentId: 'a1', state: 'queued' })], () => 'revoked');
+    expect(s.rows[0].label).toBe('Waiting · agent disconnected');
+  });
+
+  it('never says read, seen or delivered', () => {
+    for (const state of THREAD_DELIVERY_STATES) {
+      const s = deriveReceiptSummary([makeDelivery({ state, reason: state === 'skipped' ? 'rejected' : null }), makeDelivery({ agentId: 'a2' })]);
+      expect([s.text, ...s.rows.map((r) => r.label)].join(' ')).not.toMatch(/\b(read|seen|delivered)\b/i);
+    }
+  });
+});
+
+describe('isNotShared and the held marker', () => {
+  const agentMsg = (over: Parameters<typeof makeMessage>[0]) => makeMessage({ sender: { kind: 'agent', agentId: 'a2', handle: null, displayName: null }, ...over });
+
+  it('is true only for an agent message whose deliveries were all skipped', () => {
+    expect(isNotShared(agentMsg({ deliveries: [makeDelivery({ state: 'skipped', reason: 'disconnected' })] }))).toBe(true);
+    expect(isNotShared(agentMsg({ deliveries: [makeDelivery({ state: 'skipped', reason: 'disconnected' }), makeDelivery({ agentId: 'a3', state: 'queued' })] }))).toBe(false);
+    expect(isNotShared(agentMsg({ deliveries: [] }))).toBe(false);
+    expect(isNotShared(agentMsg({ held: true, deliveries: [makeDelivery({ state: 'skipped' })] }))).toBe(false);
+    expect(isNotShared(makeUserPost({ deliveries: [makeDelivery({ state: 'skipped' })] }))).toBe(false);
+  });
+
+  it('the held marker says the other agents do not have it yet', () => {
+    const m = deriveMessageMarkers(makeMessage({ held: true }), NOW);
+    expect(m[0]).toMatchObject({ id: 'held', label: 'Held · not shared with the other agents yet', tone: 'warning' });
   });
 });
 
