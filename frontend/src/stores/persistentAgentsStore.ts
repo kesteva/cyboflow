@@ -592,10 +592,9 @@ export const usePersistentAgentsStore = create<PersistentAgentsState>((set, get)
     },
 
     markRead: (threadId) => {
-      // A home thread's id is its agent's id, so the agent card's own count goes with it.
+      // The thread list is the single source of unread (the agent card reads its home thread from it).
       set((s) => ({
         threadList: s.threadList.map((t) => (t.id === threadId ? { ...t, unreadCount: 0 } : t)),
-        agents: s.agents.map((a) => (a.id === threadId ? { ...a, unreadCount: 0 } : a)),
       }));
       const prev = markReadTimers.get(threadId);
       if (prev !== undefined) clearTimeout(prev);

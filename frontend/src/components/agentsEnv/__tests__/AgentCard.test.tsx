@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
-import { makeAgent, makeCloudStatus, makeConnection, makeStatus } from './fixtures';
+import { act, render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { makeAgent, makeCloudStatus, makeConnection, makeStatus, makeThread } from './fixtures';
 
 let disconnectMutate: ReturnType<typeof vi.fn>;
 let archiveMutate: ReturnType<typeof vi.fn>;
@@ -44,6 +44,7 @@ beforeEach(() => {
   openDevicesMutate = vi.fn().mockResolvedValue({ opened: true });
   cloudStatusQuery = vi.fn().mockResolvedValue(makeCloudStatus('signed_out'));
   useNavigationStore.setState({ agentsEnvOpen: true, agentsEnvThreadId: null });
+  usePersistentAgentsStore.setState({ threadList: [] });
 });
 
 function dotOf(): string | null {
@@ -74,14 +75,33 @@ describe('AgentCard', () => {
     expect(dotOf()).toBe('neutral');
   });
 
-  it('the unread pill shows only above zero and caps at 99+', () => {
-    const { rerender } = render(<AgentCard agent={makeAgent({ unreadCount: 0 })} {...handlers()} />);
+  it('the unread pill reads the home thread, shows only above zero and caps at 99+', () => {
+    const setUnread = (n: number): void =>
+      usePersistentAgentsStore.setState({ threadList: [makeThread({ unreadCount: n })] });
+    setUnread(0);
+    const { rerender } = render(<AgentCard agent={makeAgent()} {...handlers()} />);
     expect(screen.queryByLabelText(/unread/)).toBeNull();
-    rerender(<AgentCard agent={makeAgent({ unreadCount: 3 })} {...handlers()} />);
+    act(() => setUnread(3));
     expect(screen.getByLabelText('3 unread')).toHaveTextContent('3');
-    rerender(<AgentCard agent={makeAgent({ unreadCount: 150 })} {...handlers()} />);
+    act(() => setUnread(150));
+    rerender(<AgentCard agent={makeAgent()} {...handlers()} />);
     expect(screen.getByLabelText('150 unread')).toHaveTextContent('99+');
   });
+
+  it('does not read the agent\'s own unread count, and shows nothing without a home thread', () => {
+    usePersistentAgentsStore.setState({ threadList: [] });
+    render(<AgentCard agent={makeAgent({ unreadCount: 9 })} {...handlers()} />);
+    expect(screen.queryByTestId('agent-card-unread')).toBeNull();
+  });
+
+  it('the badge of another agent\'s thread or a group thread is not this card\'s', () => {
+    usePersistentAgentsStore.setState({
+      threadList: [makeThread({ id: 'a2', unreadCount: 5 }), makeThread({ id: 'th_g', kind: 'group', homeAgentId: null, unreadCount: 7 })],
+    });
+    render(<AgentCard agent={makeAgent()} {...handlers()} />);
+    expect(screen.queryByTestId('agent-card-unread')).toBeNull();
+  });
+
 
   it('Pairing details only for a pending Bridge connection or a pending Bridge switch', () => {
     const h = handlers();

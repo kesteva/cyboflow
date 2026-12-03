@@ -11,6 +11,7 @@ import { CapabilityChips } from './CapabilityChips';
 import { HealthDot } from './HealthDot';
 import { VendorAvatar } from './VendorAvatar';
 import { failureCopyAndUnlock, kindChipLabel } from './agentsVocabulary';
+import { unreadBadgeText } from './threadDerive';
 import type { AgentViewT, ConnectionViewT, RetiredConnectionViewT } from './types';
 
 /** Health for a connection row (card, rail, thread header). */
@@ -106,6 +107,8 @@ export function AgentCard({
   const now = useNow(30_000);
   const disconnect = usePersistentAgentsStore((s) => s.disconnect);
   const archiveAgent = usePersistentAgentsStore((s) => s.archiveAgent);
+  // The thread list is the single source of unread: a home thread's id is its agent's id.
+  const unread = usePersistentAgentsStore((s) => s.threadList.find((t) => t.id === agent.id)?.unreadCount ?? 0);
   const [confirm, setConfirm] = useState<'disconnect' | 'archive' | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -149,12 +152,13 @@ export function AgentCard({
         >
           {agent.displayName}
         </span>
-        {agent.unreadCount > 0 && (
+        {unreadBadgeText(unread) !== null && (
           <span
-            aria-label={`${agent.unreadCount} unread`}
+            data-testid="agent-card-unread"
+            aria-label={`${unread} unread`}
             className="shrink-0 rounded-full bg-interactive px-1.5 text-[10px] font-bold leading-4 text-text-on-interactive"
           >
-            {agent.unreadCount > 99 ? '99+' : agent.unreadCount}
+            {unreadBadgeText(unread)}
           </span>
         )}
       </div>

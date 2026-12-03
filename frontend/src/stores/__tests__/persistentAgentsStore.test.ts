@@ -605,7 +605,8 @@ describe('persistentAgentsStore: threads', () => {
     store.getState().markRead('a1');
     store.getState().markRead('a1');
     expect(store.getState().threadList.map((t) => t.unreadCount)).toEqual([0, 2]);
-    expect(store.getState().agents[0].unreadCount).toBe(0);
+    // The agent's own count is not part of unread any more: the thread list is the single source.
+    expect(store.getState().agents[0].unreadCount).toBe(3);
     store.getState().markRead('th_g');
     await advance(100);
     expect(markReadMutate).not.toHaveBeenCalled();
