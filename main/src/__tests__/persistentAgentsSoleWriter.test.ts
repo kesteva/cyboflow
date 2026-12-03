@@ -21,7 +21,13 @@ const MIGRATIONS_DIR = path.join(SRC, 'database', 'migrations');
 /** The store's module directory: the only production code allowed to write these tables. */
 const ALLOWED_DIR = path.join('orchestrator', 'persistentAgents', 'store') + path.sep;
 const FACADE = path.join('orchestrator', 'persistentAgents', 'persistentAgentStore.ts');
-const WRITE_RE = /(INSERT\s+INTO|UPDATE|DELETE\s+FROM)\s+(persistent_agent\w*|vendor_credentials)\b/i;
+/**
+ * Every SQLite write form: INSERT [OR <conflict>] INTO, REPLACE INTO, UPDATE [OR <conflict>], DELETE FROM. The
+ * conflict-clause forms matter most to sync appliers (INSERT OR IGNORE / OR REPLACE are the usual idempotent
+ * upserts), so they are named here rather than left to a reviewer's eye.
+ */
+const WRITE_RE =
+  /(INSERT(\s+OR\s+\w+)?\s+INTO|REPLACE\s+INTO|UPDATE(\s+OR\s+\w+)?|DELETE\s+FROM)\s+(persistent_agent\w*|vendor_credentials)\b/i;
 
 /** Every table the chokepoint covers. A persistent-agents migration that adds a table must add it here. */
 const TABLES = [
@@ -91,8 +97,13 @@ describe('persistent-agents sole writer', () => {
   });
 
   describe.each(TABLES)('the pattern covers %s', (table) => {
-    it('INSERT INTO, UPDATE and DELETE FROM match; SELECT does not', () => {
+    it('every insert, replace, update and delete form matches; SELECT does not', () => {
       expect(WRITE_RE.test(`INSERT INTO ${table} (id) VALUES (?)`)).toBe(true);
+      expect(WRITE_RE.test(`INSERT OR IGNORE INTO ${table} (id) VALUES (?)`)).toBe(true);
+      expect(WRITE_RE.test(`INSERT OR REPLACE INTO ${table} (id) VALUES (?)`)).toBe(true);
+      expect(WRITE_RE.test(`insert or abort into ${table} (id) values (?)`)).toBe(true);
+      expect(WRITE_RE.test(`REPLACE INTO ${table} (id) VALUES (?)`)).toBe(true);
+      expect(WRITE_RE.test(`UPDATE OR IGNORE ${table} SET x = 1`)).toBe(true);
       expect(WRITE_RE.test(`db.prepare("update ${table} set x = 1")`)).toBe(true);
       expect(WRITE_RE.test(`DELETE FROM ${table} WHERE id = ?`)).toBe(true);
       expect(WRITE_RE.test(`UPDATE\n  ${table}\n  SET x = 1`)).toBe(true);
