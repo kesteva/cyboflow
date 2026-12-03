@@ -1,5 +1,6 @@
 import type { LoggerLike } from '../../orchestrator/types';
 import type { CloudAccountHandle } from '../cloud/cloudAccountHandle';
+import type { ThreadsTransport } from './threadsContract';
 import type {
   ActivityType, ConnectionInput, ConnectionState, ConnectorAvailability, ConnectorDefinition, ConnectorKind,
   ControlVerb, MessageKind, NativeRemoteSelection, PairingPayload, PersistentAgentTransport, PersistentAgentVendor,
@@ -235,4 +236,9 @@ export interface ConnectorWiringContext {
 }
 
 /** start()/stop() idempotent AND restartable; stop() synchronous (quit drain). */
-export interface ConnectorWiring { start(): void; stop(): void }
+export interface ConnectorWiring {
+  start(): void;
+  stop(): void;
+  /** The thread API transport, when this wiring provides one (the Bridge, when a cloud account handle exists). */
+  threads?: ThreadsTransport;
+}

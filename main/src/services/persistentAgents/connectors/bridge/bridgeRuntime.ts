@@ -23,7 +23,7 @@ import {
   RELAY_BUDGET_REFILL_PER_MIN,
 } from './constants';
 import { RelayHttpError, type RelayErrorKind } from './relayErrors';
-import type { RelayClientHooks } from './relayClient';
+import type { RelayClientHooks, RelayGateKind } from './relayClient';
 import { RequestBudget } from './requestBudget';
 import type { BridgeDegradedReason, BridgeRevokeReason, BridgeStatus, DoorbellState } from './types';
 
@@ -75,6 +75,17 @@ function disposedBudget(): RequestBudget {
 }
 
 const OPERATIONAL: ReadonlySet<BridgeStatus['state']> = new Set(['ready', 'degraded']);
+
+/**
+ * Which requests a closed relay gate lets through. A probe always (it is how a gate is left). The protocol-1
+ * update gate does not apply to the thread API, which speaks its own protocol version. Losing the entitlement
+ * never blocks reading the thread state, switching the history option off or a delete (lifecycle calls).
+ */
+function passesRelayGate(gate: Exclude<RelayGate['kind'], 'open'>, kind: RelayGateKind): boolean {
+  if (kind === 'probe' || kind === 'lifecycle') return true;
+  if (kind === 'threads') return gate === 'needs_update';
+  return false;
+}
 
 export class BridgeRuntime implements RelayClientHooks {
   private readonly cloud: CloudAccountHandle;
@@ -268,7 +279,7 @@ export class BridgeRuntime implements RelayClientHooks {
 
   // ---- RelayClientHooks ------------------------------------------------------------------------
 
-  gate(kind: 'normal' | 'probe'): { ok: true } | { ok: false; error: RelayHttpError } {
+  gate(kind: RelayGateKind): { ok: true } | { ok: false; error: RelayHttpError } {
     const refuse = (code: string): { ok: false; error: RelayHttpError } => ({
       ok: false, error: new RelayHttpError({ status: 0, code, kind: 'paused', sent: false }),
     });
@@ -278,7 +289,7 @@ export class BridgeRuntime implements RelayClientHooks {
       if (base.state === 'locked') return refuse('locked');
       return refuse(base.state);
     }
-    if (this.relayGate.kind !== 'open' && kind === 'normal') {
+    if (this.relayGate.kind !== 'open' && !passesRelayGate(this.relayGate.kind, kind)) {
       return refuse(this.relayGate.kind);
     }
     const blockedUntil = this.currentBudget.blockedUntil();

@@ -31,7 +31,7 @@ describe('bridge architecture', () => {
     expect(productionFiles.map((f) => basename(f)).sort()).toEqual([
       'bridgeConnector.ts', 'bridgeRemote.ts', 'bridgeRuntime.ts', 'constants.ts', 'copy.ts', 'descriptor.ts',
       'doorbell.ts', 'doorbellSocket.ts', 'inboundMapper.ts', 'index.ts', 'instructionBrief.ts', 'relayClient.ts',
-      'relayErrors.ts', 'requestBudget.ts', 'types.ts',
+      'relayErrors.ts', 'requestBudget.ts', 'threadsClient.ts', 'threadsGuards.ts', 'types.ts',
     ]);
   });
 
@@ -49,8 +49,8 @@ describe('bridge architecture', () => {
     expect(touching.map((f) => basename(f))).toEqual(['doorbellSocket.ts']);
   });
 
-  it('production files import from services/persistentAgents only the contract, errors and flags', () => {
-    const allowed = new Set(['connectorContract', 'connectorErrors', 'flags']);
+  it('production files import from services/persistentAgents only the contracts, errors and flags', () => {
+    const allowed = new Set(['connectorContract', 'connectorErrors', 'flags', 'threadsContract']);
     const violations: string[] = [];
     for (const f of productionFiles) {
       for (const spec of importSpecifiers(readFileSync(f, 'utf8'))) {

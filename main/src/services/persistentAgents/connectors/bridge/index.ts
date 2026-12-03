@@ -17,6 +17,7 @@ import { BRIDGE_CONNECTOR_ID, BRIDGE_DEFINITION } from './descriptor';
 import { Doorbell } from './doorbell';
 import { createNodeWebSocketFactory, type DoorbellSocketFactory } from './doorbellSocket';
 import { RelayClient } from './relayClient';
+import { ThreadsRelayClient } from './threadsClient';
 import type { BridgeStatus } from './types';
 
 export { BRIDGE_DEFINITION, BRIDGE_CONNECTOR_ID } from './descriptor';
@@ -39,6 +40,8 @@ export interface BridgeInstance {
   runtime: BridgeRuntime;
   doorbell: Doorbell;
   relay: RelayClient;
+  /** The thread API on the same pipeline (no caller yet). */
+  threads: ThreadsRelayClient;
   /** Idempotent while running; restarts after stop(). */
   start(): void;
   /** Sync, reversible. */
@@ -109,6 +112,8 @@ export function createBridge(deps: CreateBridgeDeps): BridgeInstance {
     now: deps.now,
     random: deps.random,
   });
+
+  const threads = new ThreadsRelayClient({ relay, runtime, env: deps.env });
 
   const connector = new BridgeConnector({
     relay,
@@ -194,7 +199,7 @@ export function createBridge(deps: CreateBridgeDeps): BridgeInstance {
     doorbell.stop();
   }
 
-  return { connector, runtime, doorbell, relay, start, stop, dispose };
+  return { connector, runtime, doorbell, relay, threads, start, stop, dispose };
 }
 
 export interface WireBridgeOptions {
@@ -220,5 +225,5 @@ export function wireBridgeConnector(ctx: ConnectorWiringContext, opts: WireBridg
     random: opts.random,
   });
   ctx.register({ definition: BRIDGE_DEFINITION, factory: () => bridge.connector });
-  return { start: () => bridge.start(), stop: () => bridge.stop() };
+  return { start: () => bridge.start(), stop: () => bridge.stop(), threads: bridge.threads };
 }
