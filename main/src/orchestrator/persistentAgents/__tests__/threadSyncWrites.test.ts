@@ -161,6 +161,29 @@ describe('applyThreadSyncPage', () => {
     expect(raw.prepare('SELECT COUNT(*) AS n FROM persistent_agent_thread_messages').get()).toEqual({ n: 1 });
   });
 
+  it('an import that arrives after the send it came from was re-posted under its old id promotes that post instead of adding a row', async () => {
+    for (const state of ['pending', 'failed']) {
+      const id = `re-${state}`;
+      raw.prepare(
+        `INSERT INTO persistent_agent_thread_messages (id, thread_id, account_id, origin, band, order_key, client_op_id,
+           record_kind, sender_kind, body, post_state, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 2, (SELECT COALESCE(MAX(order_key), 0) + 1 FROM persistent_agent_thread_messages WHERE thread_id = ?), ?,
+           'message', 'user', 'maybe sent', ?, ?, ?)`,
+      ).run(id, AGENT_A, IDENTITY.accountId, IDENTITY.origin, AGENT_A, id, state, NOW, NOW);
+    }
+    await store.applyThreadSyncPage(IDENTITY, AGENT_A, syncPage({
+      threadId: AGENT_A,
+      records: [
+        recordView(AGENT_A, 1, { importedFrom: 're-pending', clientOpId: null, sender: { kind: 'user', agentId: null }, body: 'maybe sent' }),
+        recordView(AGENT_A, 2, { importedFrom: 're-failed', clientOpId: null, sender: { kind: 'user', agentId: null }, body: 'maybe sent' }),
+      ],
+      recordsThroughSeq: 2,
+    }), { epoch: 1, afterSeq: 0, deliveriesSince: 0 });
+    expect(row('re-pending')).toMatchObject({ band: 1, record_id: recId(1), seq: 1, post_state: 'posted', client_op_id: 're-pending' });
+    expect(row('re-failed')).toMatchObject({ band: 1, record_id: recId(2), seq: 2, post_state: 'posted', client_op_id: 're-failed' });
+    expect(raw.prepare('SELECT COUNT(*) AS n FROM persistent_agent_thread_messages WHERE thread_id = ?').get(AGENT_A)).toEqual({ n: 2 });
+  });
+
   it('a record at or below the clear is not stored; a page under another epoch or for an unknown thread is refused', async () => {
     await store.applyThreadsFeedPage(IDENTITY, {
       cursor: '1:2', more: false, rows: [{ type: 'thread', changeSeq: 2, thread: summary(G1, { clearedThrough: { epoch: 1, seq: 1 } }) }],

@@ -9,7 +9,8 @@
  * - Pending posts (band 2) and pre-cut-over rows (band 0) are never deleted by a clear, a delete or a
  *   snapshot: only sequenced records (band 1) are.
  * - A record is matched on its client_op_id (this machine's own post, promoted in place under the same row
- *   id), then on its record id, then a cut-over import on the pre-cut-over row it came from.
+ *   id), then on its record id, then a cut-over import on the pre-cut-over row it came from, or on the post
+ *   that re-posted that envelope under its old id (clientOpId = the envelope id).
  * - A delivery moves forward only (THREAD_DELIVERY_STATE_RANK), except on_bridge → queued, the one backward
  *   move the relay itself makes (a replace or a restore re-queues it), mirrored as reported.
  * - Inbound text is untrusted: bodies and links are sanitised and stored as inert text.
@@ -582,11 +583,17 @@ export function applyRecordInTxn(
     target = byOp;
   }
   if (!target && rec.importedFrom !== null && isEnvelopeId(rec.importedFrom)) {
-    target = core.stmt(
+    // An import names the protocol-1 envelope it came from: the pre-cut-over row mirrored or copied under that
+    // envelope id, or else a pre-thread send this machine re-posted under its old id (its clientOpId), which is
+    // promoted in place so the message shows once, whichever of the import and the re-post arrived first.
+    target = (core.stmt(
       `SELECT * FROM persistent_agent_thread_messages
         WHERE thread_id = ? AND band = ${THREAD_BAND_LEGACY} AND legacy_remote_event_id = ? AND record_id IS NULL
         ORDER BY order_key LIMIT 1`,
-    ).get(thread.id, rec.importedFrom) as ThreadMessageRow | undefined;
+    ).get(thread.id, rec.importedFrom) as ThreadMessageRow | undefined) ?? (core.stmt(
+      `SELECT * FROM persistent_agent_thread_messages
+        WHERE thread_id = ? AND band = ${THREAD_BAND_PENDING} AND client_op_id = ? AND record_id IS NULL LIMIT 1`,
+    ).get(thread.id, rec.importedFrom) as ThreadMessageRow | undefined);
   }
 
   if (target && target.band === THREAD_BAND_LEGACY) {
