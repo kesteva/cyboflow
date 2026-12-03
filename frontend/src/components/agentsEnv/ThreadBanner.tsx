@@ -210,7 +210,7 @@ function AgentBanner({
         >
           <span>
             {who}
-            Reconnecting · waiting for the new connection to verify.
+            {agent.pendingSwitch?.waiting ?? 'Reconnecting · waiting for the new connection to verify.'}
           </span>
           <Button variant="ghost" size="sm" onClick={() => onOpenPairing(agent.id)}>
             Pairing details

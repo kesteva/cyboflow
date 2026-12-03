@@ -101,7 +101,8 @@ export function listAgentsWithConnections(core: StoreCore, includeArchived: bool
         || (c.remote_revoke_state === 'pending' && c.remote_revoke_attempts >= REVOKE_SURFACE_AFTER))) {
       entry.retired.push(c);
     }
-    if (c.swap_error !== null && (lastSwitchAt.get(c.agent_id) ?? '') <= c.updated_at) {
+    // A pending swap's swap_error says why it waits (PendingSwitchView.waiting), not how a switch ended.
+    if (c.swap_error !== null && c.swap_state === null && (lastSwitchAt.get(c.agent_id) ?? '') <= c.updated_at) {
       lastSwitchAt.set(c.agent_id, c.updated_at);
       entry.lastSwitchError = c.swap_error;
     }

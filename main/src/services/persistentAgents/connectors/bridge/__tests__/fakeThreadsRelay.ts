@@ -1382,6 +1382,11 @@ export class FakeThreadsRelay {
       if (!next || !next.active || next.agentId !== null || next.connectionId === a.connection?.connectionId) {
         fail(CODE.connection_unavailable, { connectionId: body.newConnectionId });
       }
+      // A live current connection not bound yet still holds protocol-1 content the store never imported: refused,
+      // naming the CURRENT connection, so the desktop binds it first (as the relay does).
+      if (a.connection && a.connection.state !== 'revoked' && a.connection.bindState !== 'bound') {
+        fail(CODE.connection_unavailable, { connectionId: a.connection.connectionId, reason: 'unknown' });
+      }
       return () => this.applyReplace(agentId, a, next);
     });
   }

@@ -48,6 +48,19 @@ export function beginThreadsReplace(core: StoreCore, n: string): Promise<boolean
 }
 
 /**
+ * Why an activating swap target n waits (null clears it), kept in swap_error while the swap is pending (the switch
+ * strip shows it; activating clears it). Only on a target still 'activating'.
+ */
+export function noteThreadsReplaceWaiting(core: StoreCore, n: string, note: string | null): Promise<boolean> {
+  return core.write(queueKeyForConnection(core, n), () => {
+    const row = getConnectionRow(core, n);
+    if (!row || row.swap_state !== 'activating' || row.swap_error === note) return { result: false, emits: [] };
+    core.stmt('UPDATE persistent_agent_connections SET swap_error = ?, updated_at = ? WHERE id = ?').run(note, core.iso(), n);
+    return { result: true, emits: [a('connection', row.agent_id)] };
+  });
+}
+
+/**
  * The directory accepted the replace: in ONE transaction the old current row is retired (no longer current,
  * revoked, its remote revoke done: the directory revokes it) before n is promoted (idx_pac_current), and the
  * agent takes the generation the operation completes with. Only from 'activating'.

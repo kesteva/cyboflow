@@ -103,7 +103,7 @@ describe('ThreadBanner with the inline cloud prompt', () => {
   it('a pending switch adds the reconnecting line, and a failing remote revoke adds its warning', () => {
     const pending = makeConnection({ id: 'conn-2', state: 'pending' });
     const agent = makeAgent({
-      pendingSwitch: { connectionId: 'conn-2', swapState: 'awaiting_verify', startedAt: '2026-10-07T10:00:00.000Z', connection: pending },
+      pendingSwitch: { connectionId: 'conn-2', swapState: 'awaiting_verify', startedAt: '2026-10-07T10:00:00.000Z', waiting: null, connection: pending },
       retiredConnections: [
         { connectionId: 'old', connectorDisplayName: 'cyboflow Bridge', remoteRevoke: { state: 'pending', attempts: 3, lastError: null } },
       ],
@@ -111,6 +111,18 @@ describe('ThreadBanner with the inline cloud prompt', () => {
     render(<ThreadBanner members={[agent]} onOpenPairing={vi.fn()} onReconnect={vi.fn()} />);
     expect(screen.getByText('Reconnecting · waiting for the new connection to verify.')).toBeInTheDocument();
     expect(screen.getByTestId('agent-retired-revoke-warning')).toHaveTextContent('(3 tries) · retrying');
+  });
+
+  it('a switch that waits for the current connection to move onto agent threads says so', () => {
+    const pending = makeConnection({ id: 'conn-2', state: 'verified' });
+    const agent = makeAgent({
+      pendingSwitch: {
+        connectionId: 'conn-2', swapState: 'activating', startedAt: '2026-10-07T10:00:00.000Z',
+        waiting: 'Reconnecting · finishing the switch to agent threads first.', connection: pending,
+      },
+    });
+    render(<ThreadBanner members={[agent]} onOpenPairing={vi.fn()} onReconnect={vi.fn()} />);
+    expect(screen.getByTestId('thread-banner-switching')).toHaveTextContent('Reconnecting · finishing the switch to agent threads first.');
   });
 
   describe('a thread with several members', () => {
@@ -174,7 +186,7 @@ describe('ThreadBanner with the inline cloud prompt', () => {
       const switching = makeAgent({
         id: 'sw',
         displayName: 'Moving',
-        pendingSwitch: { connectionId: 'c2', swapState: 'awaiting_verify', startedAt: '2026-10-07T10:00:00.000Z', connection: makeConnection({ id: 'c2', state: 'pending' }) },
+        pendingSwitch: { connectionId: 'c2', swapState: 'awaiting_verify', startedAt: '2026-10-07T10:00:00.000Z', waiting: null, connection: makeConnection({ id: 'c2', state: 'pending' }) },
         retiredConnections: [
           { connectionId: 'old', connectorDisplayName: 'cyboflow Bridge', remoteRevoke: { state: 'pending', attempts: 3, lastError: null } },
         ],

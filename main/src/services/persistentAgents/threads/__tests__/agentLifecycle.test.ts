@@ -9,7 +9,7 @@ import { FakeThreadsRelay, type FakeThreadsDevice } from '../../connectors/bridg
 import { ConnectorError } from '../../connectorErrors';
 import { THREADS_ACTION_COPY } from '../threadsErrors';
 import type { ThreadsTransport } from '../../threadsContract';
-import { AgentLifecycle, REPLACE_LOST_COPY, replaceOpId, type AgentLifecycleDeps } from '../agentLifecycle';
+import { AgentLifecycle, REPLACE_LOST_COPY, REPLACE_WAITING_FOR_BIND_COPY, replaceOpId, type AgentLifecycleDeps } from '../agentLifecycle';
 import { DirectorySync } from '../directorySync';
 import {
   SharedClock, completeBridgeCreate, makeMachine, op, routesSince, seedLocalAgent, uuidIds, type Machine,
@@ -37,7 +37,11 @@ function spying(t: ThreadsTransport): { transport: ThreadsTransport; calls: Arra
   return { transport, calls };
 }
 
-async function setup(opts: { verified?: string[] } = {}) {
+/**
+ * One machine with one registered agent. Its current connection is bound to agent threads unless `bound` is false
+ * (the directory refuses to replace a connection not bound yet).
+ */
+async function setup(opts: { verified?: string[]; bound?: boolean; bindOwnConnections?: AgentLifecycleDeps['bindOwnConnections'] } = {}) {
   const relay = new FakeThreadsRelay();
   const clock = new SharedClock(relay);
   const verified = opts.verified ?? [];
@@ -60,6 +64,7 @@ async function setup(opts: { verified?: string[] } = {}) {
     logger: m.logger,
     captureSeamError: (seam, err) => { m.seamErrors.push({ seam, err }); },
     newClientOpId: () => op('lc'),
+    ...(opts.bindOwnConnections ? { bindOwnConnections: opts.bindOwnConnections } : {}),
   };
   const lifecycle = new AgentLifecycle(deps);
   const directory = new DirectorySync({
@@ -69,6 +74,10 @@ async function setup(opts: { verified?: string[] } = {}) {
   const agent = await seedLocalAgent(m, relay, { displayName: 'Muse' });
   await directory.registerPending();
   const other = relay.device({ deviceId: 'dev_other' });
+  if (opts.bound !== false) {
+    await other.bindAgent(agent.agentId, { clientOpId: op('bind'), expectGeneration: 1 });
+    await m.store.recordConnectionBindState(agent.connectionId, 'bound');
+  }
   return { relay, clock, m, lifecycle, deps, spy, revoked, agent, other, verified };
 }
 
@@ -91,6 +100,43 @@ async function relayAgent(other: FakeThreadsDevice, agentId: string) {
 }
 
 describe('AgentLifecycle: replace', () => {
+  it('a current connection not bound yet is bound first (this machine\'s binder), then the replace goes ahead; nothing is revoked', async () => {
+    const holder: { bind: () => Promise<void> } = { bind: async () => undefined };
+    const { relay, m, lifecycle, revoked, agent, other } = await setup({ bound: false, bindOwnConnections: () => holder.bind() });
+    let binderRuns = 0;
+    holder.bind = async () => {
+      binderRuns += 1;
+      await m.transport.bindAgent(agent.agentId, { clientOpId: op('bind'), expectGeneration: 1 });
+      await m.store.recordConnectionBindState(agent.connectionId, 'bound');
+    };
+    const { n, relayConnectionId } = await startSwap(m, relay, agent.agentId);
+    expect(await lifecycle.onConnectionVerified(n)).toEqual({ outcome: 'replaced', generation: 2 });
+    expect(binderRuns).toBe(1);
+    expect(revoked).toEqual([]);
+    expect(currentRows(m, agent.agentId)).toEqual([{ id: n }]);
+    expect(m.store.getConnectionRow(n)?.swap_error).toBeNull();
+    expect((await relayAgent(other, agent.agentId)).connection?.connectionId).toBe(relayConnectionId);
+  });
+
+  it('while the current connection cannot be bound yet the swap waits, keeps the new connection and says why; it resumes once bound', async () => {
+    const { relay, m, lifecycle, revoked, agent, other } = await setup({ bound: false, bindOwnConnections: async () => undefined });
+    const { n, relayConnectionId } = await startSwap(m, relay, agent.agentId);
+    expect(await lifecycle.onConnectionVerified(n)).toMatchObject({ outcome: 'retry', code: 'connection_unavailable' });
+    const nrow = m.store.getConnectionRow(n)!;
+    expect([nrow.swap_state, nrow.state, nrow.swap_error, nrow.remote_revoke_state]).toEqual(['activating', 'verified', REPLACE_WAITING_FOR_BIND_COPY, null]);
+    expect(revoked).toEqual([]);
+    expect(relay.connectionInfo(relayConnectionId)?.active).toBe(true);
+    // Not a failed switch: the agent's last switch error stays empty, and the pending switch carries the reason.
+    const view = m.store.listAgentsWithConnections(false).connections.get(agent.agentId);
+    expect(view?.lastSwitchError).toBeNull();
+    // The binder binds it later; the periodic resume finishes the replace.
+    await other.bindAgent(agent.agentId, { clientOpId: op('bind'), expectGeneration: 1 });
+    await m.store.recordConnectionBindState(agent.connectionId, 'bound');
+    expect(await lifecycle.resumePending()).toEqual([{ outcome: 'replaced', generation: 2 }]);
+    expect(m.store.getConnectionRow(n)?.swap_error).toBeNull();
+    expect(revoked).toEqual([]);
+  });
+
   it('a verified swap target is installed through the directory; exactly one current row remains', async () => {
     const { relay, m, lifecycle, spy, agent, other } = await setup();
     const { n, relayConnectionId } = await startSwap(m, relay, agent.agentId);

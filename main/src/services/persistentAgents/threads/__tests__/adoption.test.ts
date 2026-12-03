@@ -280,6 +280,23 @@ describe('directory adoption', () => {
     expect(JSON.parse(onA.remote_json ?? '{}').directoryMirror).toBe(true);
   });
 
+  it('a replace from B of a connection A never bound binds it through the account first, then replaces; B keeps its new connection', async () => {
+    const { relay, clock, a, b } = await twoMachines();
+    const agent = await seedLocalAgent(a, relay, { displayName: 'Muse' });
+    await directoryOf(a).registerPending();
+    await b.feed.runNow();
+    expect(b.store.getCurrentConnection(agent.agentId)?.bind_state ?? 'unbound').not.toBe('bound');
+    const { connectionId: n } = await b.store.createPendingConnection(agent.agentId, {
+      kind: 'bridge', connectorId: 'bridge', connectorVersion: 1, transport: 'relay-mcp', credentialId: null,
+      descriptor: BRIDGE_FIXTURE_DEFINITION.capabilities,
+    });
+    const next = await completeBridgeCreate(b, relay, n);
+    await b.store.setConnectionState(n, { state: 'verified' });
+    expect(await lifecycleOf(b, clock, relay).onConnectionVerified(n)).toMatchObject({ outcome: 'replaced' });
+    expect(b.store.getCurrentConnection(agent.agentId)?.remote_id).toBe(next);
+    expect(relay.connectionInfo(next)?.active).toBe(true);
+  });
+
   it('an archive on another machine reaches B', async () => {
     const { relay, a, b } = await twoMachines();
     const agent = await agentOnA(relay, a);

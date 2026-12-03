@@ -19,8 +19,14 @@
  *   record. Refused because another machine changed the agent first (generation_conflict), or the connection
  *   cannot be used: this machine fails the swap and revokes the connection it had just created (protocol 1: the
  *   directory never took it). A generation_conflict that names the new connection itself means the directory
- *   already took this replace (its answer was lost): it is installed, not revoked. A transient failure leaves the
- *   swap in 'activating'; resumePending() retries it.
+ *   already took this replace (its answer was lost): it is installed, not revoked. A connection_unavailable that
+ *   names ANOTHER connection than the new one is about the agent's current connection: it has not moved onto agent
+ *   threads yet (its protocol-1 content was never imported), so the directory binds it first. The swap stays
+ *   'activating' and says why (REPLACE_WAITING_FOR_BIND_COPY), the new connection is kept, the current one is bound
+ *   (this machine's own through the ConnectionBinder, which settles its unknown sends first; an adopted mirror by
+ *   the bind operation itself, which any computer of the account may start), and the replace is tried again once
+ *   it is bound, else by resumePending(). A transient failure leaves the swap in 'activating'; resumePending()
+ *   retries it.
  * - Repair: the same connection re-pairs under a new generation (POST /agents/:id/repair). The pairing code comes
  *   back once, to this machine only.
  * - Disconnect: revoked here first (the store's disconnect), then POST /agents/:id/disconnect. A transient failure
@@ -41,7 +47,7 @@ import {
   THREADS_REPLACE_FROM,
   type PersistentAgentStore,
 } from '../../../orchestrator/persistentAgents/persistentAgentStore';
-import { swapBaseGenerationOf, type AgentRow, type ConnectionRow } from '../../../orchestrator/persistentAgents/rows';
+import { parseRemote, swapBaseGenerationOf, type AgentRow, type ConnectionRow } from '../../../orchestrator/persistentAgents/rows';
 import type { DisconnectOutcome } from '../../../orchestrator/persistentAgentsBridge';
 import { AgentNotFoundError, AgentNotSendableError } from '../errors';
 import { ConnectorError } from '../connectorErrors';
@@ -54,16 +60,20 @@ import {
   type ThreadsTransportIdentity,
 } from '../threadsContract';
 import { THREADS_ACTION_COPY, threadsActionError } from './threadsErrors';
+import { bindOpId } from './connectionBinder';
 import { errorName, pinnedTo, threadsWorkGate, type ThreadsWorkPauseReason } from './threadsWork';
 
 /** The reason a replace another machine won leaves on the swap (kept by the store, which also writes it). */
 export { REPLACE_LOST_COPY };
 
+/** Shown on a switch that waits for the agent's current connection to move onto agent threads first. */
+export const REPLACE_WAITING_FOR_BIND_COPY = 'Reconnecting · finishing the switch to agent threads first.';
+
 export type AgentLifecycleStore = Pick<
   PersistentAgentStore,
   | 'getAgentRow' | 'getConnectionRow' | 'getCurrentConnection' | 'getSwapTarget' | 'listResumableSwaps'
   | 'beginThreadsReplace' | 'activateThreadsReplace' | 'failSwap' | 'recordAgentGeneration' | 'recordThreadsRepair'
-  | 'disconnectAgent' | 'recordRemoteRevoke' | 'listRelayRevokesDue'
+  | 'disconnectAgent' | 'recordRemoteRevoke' | 'listRelayRevokesDue' | 'noteThreadsReplaceWaiting' | 'recordConnectionBindState'
 >;
 
 export interface AgentLifecycleDeps {
@@ -74,6 +84,12 @@ export interface AgentLifecycleDeps {
    * losing candidate) and record the outcome. The composition passes ConnectionService's remote revoke.
    */
   revokeUnregistered(connectionId: string): Promise<void>;
+  /**
+   * Bind this machine's own connections not bound yet (the ConnectionBinder's run: unknown sends settled first). A
+   * replace refused because the agent's current connection is not bound runs it; without it, nothing is bound here
+   * and the replace waits for the binder's own triggers.
+   */
+  bindOwnConnections?: () => Promise<unknown>;
   isRunning(): boolean;
   isThreadsKilled(): boolean;
   now(): Date;
@@ -143,6 +159,18 @@ export function replaceOpId(n: string): string {
 /** The clientOpId of a disconnect of connection row `c` at generation `g` (stable per attempt at that generation). */
 export function disconnectOpId(c: string, g: number): string {
   return `dis:${c}:${g}`.slice(0, 128);
+}
+
+/**
+ * A replace refused because the agent's CURRENT connection is not bound yet: connection_unavailable naming another
+ * connection than the new one (the relay names the current one: "the desktop binds it first"). Returns that relay
+ * connection id, else null (a refusal of the new connection itself, or anything else).
+ */
+function currentUnbound(n: ConnectionRow, err: unknown): string | null {
+  if (!isThreadsTransportError(err)) return null;
+  const d = err.detailsOf(CODE.connection_unavailable);
+  if (!d || typeof d.connectionId !== 'string' || d.connectionId === '' || d.connectionId === n.remote_id) return null;
+  return d.connectionId;
 }
 
 function isRegistered(agent: AgentRow): agent is AgentRow & { relay_generation: number } {
@@ -242,17 +270,62 @@ export class AgentLifecycle {
     const gate = this.gate();
     if (!gate.ok) return { outcome: 'retry', code: gate.reason, retryAfterMs: null };
     if (!ownedBy(agent, gate.identity)) return { outcome: 'retry', code: 'other_account', retryAfterMs: null };
-    let generation: number;
-    try {
-      const res = await transport.replaceAgent(agent.id, {
-        clientOpId: replaceOpId(n), expectGeneration: swapBaseGenerationOf(row) ?? agent.relay_generation,
-        newConnectionId: row.remote_id,
-      }, pinnedTo(gate.identity));
-      generation = res.generation;
-    } catch (err) {
-      return this.replaceFailure(row, err);
+    let generation: number | null = null;
+    for (let attempt = 0; generation === null; attempt++) {
+      try {
+        const res = await transport.replaceAgent(agent.id, {
+          clientOpId: replaceOpId(n), expectGeneration: swapBaseGenerationOf(row) ?? agent.relay_generation,
+          newConnectionId: row.remote_id,
+        }, pinnedTo(gate.identity));
+        generation = res.generation;
+      } catch (err) {
+        const current = currentUnbound(row, err);
+        if (current === null) return this.replaceFailure(row, err);
+        // The agent's current connection must move onto agent threads first: keep n, bind the current one, retry.
+        await store.noteThreadsReplaceWaiting(n, REPLACE_WAITING_FOR_BIND_COPY);
+        if (attempt > 0 || !(await this.bindCurrent(agent, current, gate.identity))) {
+          this.deps.logger.info('[persistent-agents] replace waits for the current connection to be bound', { agentId: agent.id });
+          return { outcome: 'retry', code: CODE.connection_unavailable, retryAfterMs: null };
+        }
+      }
     }
     return this.installReplaced(row, generation);
+  }
+
+  /**
+   * Bind the agent's current connection (relay id `relayConnectionId`) so a refused replace can go ahead. This
+   * machine's own goes through the ConnectionBinder (its unknown pre-thread sends are settled first); an adopted
+   * mirror is bound by the operation itself, under the clientOpId the owner's binder uses, so the two dedupe.
+   * Returns true when it is bound now.
+   */
+  private async bindCurrent(agent: AgentRow & { relay_generation: number }, relayConnectionId: string, identity: ThreadsTransportIdentity): Promise<boolean> {
+    const { store, transport } = this.deps;
+    const cur = store.getCurrentConnection(agent.id);
+    const local = cur !== null && cur.remote_id === relayConnectionId ? cur : null;
+    if (local !== null && parseRemote(local.remote_json).directoryMirror !== true) {
+      if (!this.deps.bindOwnConnections) return false;
+      try {
+        await this.deps.bindOwnConnections();
+      } catch (err) {
+        this.deps.logger.warn('[persistent-agents] binding before a replace failed', { agentId: agent.id, error: errorName(err) });
+        return false;
+      }
+      return store.getConnectionRow(local.id)?.bind_state === 'bound';
+    }
+    try {
+      const res = await transport.bindAgent(agent.id, {
+        clientOpId: bindOpId(agent.id, relayConnectionId), expectGeneration: agent.relay_generation,
+      }, pinnedTo(identity));
+      await store.recordAgentGeneration(agent.id, res.generation);
+      if (local !== null) await store.recordConnectionBindState(local.id, res.state === 'done' ? 'bound' : 'importing');
+      return res.state === 'done';
+    } catch (err) {
+      if (isThreadsTransportError(err)) await this.noteConflictGeneration(agent.id, err);
+      this.deps.logger.info('[persistent-agents] binding before a replace will be retried', {
+        agentId: agent.id, error: isThreadsTransportError(err) ? err.code : errorName(err),
+      });
+      return false;
+    }
   }
 
   /** The directory took swap target `n` as the agent's connection at `generation`: promote it here. */

@@ -532,6 +532,11 @@ export class PersistentAgentStore {
     return lifecycleWrites.beginThreadsReplace(this.core, n);
   }
 
+  /** Why an activating swap target waits (null clears it): shown on the switch strip until the swap ends. */
+  noteThreadsReplaceWaiting(n: string, note: string | null): Promise<boolean> {
+    return lifecycleWrites.noteThreadsReplaceWaiting(this.core, n, note);
+  }
+
   /** The directory accepted the replace: n becomes current, the old row is retired, the generation recorded. */
   activateThreadsReplace(n: string, generation: number): Promise<boolean> {
     return lifecycleWrites.activateThreadsReplace(this.core, n, generation);

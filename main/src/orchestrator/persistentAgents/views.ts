@@ -221,6 +221,7 @@ export function buildAgentView(input: AgentViewInput, lookup: ConnectorLookup): 
         connectionId: swap.id,
         swapState,
         startedAt: swap.swap_started_at ?? swap.created_at,
+        waiting: swap.swap_error,
         connection: buildConnectionView(swap, ctx),
       };
     }

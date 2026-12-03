@@ -279,6 +279,8 @@ export function composePersistentAgents(deps: PersistentAgentsCompositionDeps): 
       ...common, now,
       // The losing candidate's revoke is queued on its row (failSwap with revokeNew); run the protocol-1 retries.
       revokeUnregistered: () => conn().runRevokeRetries(),
+      // A replace refused because the current connection is not bound yet binds it first.
+      bindOwnConnections: () => binder.run(),
     });
     const management = new ThreadManagement({ ...common, deletes, onChanged: () => feed.kick() });
     const history = new HistorySettings({ ...common, deletes, onChanged: () => feed.kick() });

@@ -447,6 +447,8 @@ export interface PendingSwitchView {
   connectionId: string;
   swapState: SwapState;
   startedAt: string;
+  /** Why the switch waits, in the user's words (null: waiting for the new connection to verify, or nothing). */
+  waiting: string | null;
   connection: ConnectionView;
 }
 

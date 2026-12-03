@@ -127,7 +127,7 @@ describe('AgentCard', () => {
       <AgentCard
         agent={makeAgent({
           connection: makeConnection({ state: 'revoked' }),
-          pendingSwitch: { connectionId: 'c2', swapState: 'awaiting_verify', startedAt: '2026-10-07T10:00:00.000Z', connection: makeConnection({ id: 'c2', state: 'pending' }) },
+          pendingSwitch: { connectionId: 'c2', swapState: 'awaiting_verify', startedAt: '2026-10-07T10:00:00.000Z', waiting: null, connection: makeConnection({ id: 'c2', state: 'pending' }) },
         })}
         {...h}
       />,
