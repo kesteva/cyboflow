@@ -166,7 +166,7 @@ describe('Delete thread everywhere', () => {
     expect(relay.summary(threadId)).toBeNull();
     await b.feed.runNow();
     expect(b.store.getThreadRow(threadId)?.deleted_at).not.toBeNull();
-    expect(b.store.listVisibleThreadRows(b.identity).map((t) => t.id)).not.toContain(threadId);
+    expect(b.store.listVisibleThreadRows().map((t) => t.id)).not.toContain(threadId);
   });
 
   it('a home thread is cleared, never deleted: what was written before goes everywhere, what comes after stays', async () => {

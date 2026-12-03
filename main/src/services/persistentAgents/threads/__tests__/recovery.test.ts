@@ -232,7 +232,7 @@ describe('a server restore, on one machine', () => {
     await m.feed.runNow();
     // Still deleted here: a thread this machine deleted is not brought back by the snapshot.
     expect(m.store.getThreadRow(GROUP)?.deleted_at).not.toBeNull();
-    expect(m.store.listVisibleThreadRows(m.identity).map((t) => t.id)).not.toContain(GROUP);
+    expect(m.store.listVisibleThreadRows().map((t) => t.id)).not.toContain(GROUP);
 
     const seen = spyDeletes();
     expect(await m.deletes.runNow()).toEqual({ outcome: 'done', sent: 0, replayed: 1, failed: 0 });

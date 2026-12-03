@@ -123,16 +123,17 @@ export function listThreadRows(core: StoreCore, identity: ThreadsIdentity, inclu
 }
 
 /**
- * The threads the rail shows: the signed-in account's (null = signed out: every thread), plus any thread not
- * stamped with an account yet (a home thread made before sign-in). Deleted ones are left out. Newest first.
+ * The threads the rail shows: every thread this machine holds that is not deleted. That is the signed-in
+ * account's, any thread not stamped with an account yet (a home thread made before sign-in), and those of
+ * another account: signing in as another account leaves them in place and paused (their summary says so, and
+ * nothing is posted or synced for them). Newest first.
  */
-export function listVisibleThreadRows(core: StoreCore, identity: ThreadsIdentity | null): ThreadRow[] {
+export function listVisibleThreadRows(core: StoreCore): ThreadRow[] {
   return core.stmt(
     `SELECT * FROM persistent_agent_threads
       WHERE deleted_at IS NULL
-        AND (? IS NULL OR (origin = ? AND account_id = ?) OR (account_id IS NULL AND origin IS NULL))
       ORDER BY COALESCE(head_at, relay_created_at, created_at) DESC, id`,
-  ).all(identity?.accountId ?? null, identity?.origin ?? null, identity?.accountId ?? null) as ThreadRow[];
+  ).all() as ThreadRow[];
 }
 
 export function listThreadMemberRows(core: StoreCore, threadIds: readonly string[]): ThreadMemberRow[] {

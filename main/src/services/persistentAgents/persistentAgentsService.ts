@@ -234,11 +234,14 @@ export class PersistentAgentsService implements PersistentAgentsFacade {
     return this.threadPage(threadId, this.pageAgentId(threadId), input.before ?? null, limit);
   }
 
-  /** The threads the rail shows, newest first: the signed-in account's, and local ones not stamped yet. */
+  /**
+   * The threads the rail shows, newest first: the signed-in account's, local ones not stamped yet, and another
+   * account's, left in place with `otherAccount` set (paused and read-only; nothing is posted or synced for them).
+   */
   listThreads(): AgentThreadSummaryView[] {
     const { store } = this.deps;
     const identity = this.signedIn();
-    const rows = store.listVisibleThreadRows(identity);
+    const rows = store.listVisibleThreadRows();
     const members = store.listThreadMemberRows(rows.map((r) => r.id));
     const agents = new Map<string, AgentRow>();
     for (const m of members) {

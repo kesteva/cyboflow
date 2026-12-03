@@ -282,9 +282,16 @@ describe('PersistentAgentsService', () => {
     expect(threads.outbox.resend).toHaveBeenCalledWith(messageId);
     expect(() => svc.getThread({ limit: 10 })).toThrow(InvalidAgentInputError);
 
-    // A thread of another account: shown as such, status other_account.
+    // A thread of another account: left in place in the list, shown as such, status other_account.
     h.raw.prepare(`UPDATE persistent_agent_threads SET account_id = 'acct_2', origin = 'https://cloud.test' WHERE id = ?`).run(agentId);
+    expect(svc.listThreads().map((t) => [t.id, t.otherAccount])).toEqual([[agentId, true]]);
     expect(svc.threadStatus(agentId)).toBe('other_account');
+    // Its page still opens (read-only), and says why it cannot be posted to.
+    expect(svc.getThread({ threadId: agentId, limit: 10 })).toMatchObject({ threadId: agentId, status: 'other_account' });
+    // The signed-in account's own threads are listed beside it; a deleted thread is not listed at all.
+    h.raw.prepare(`UPDATE persistent_agent_threads SET deleted_at = '2026-10-07 10:00:00' WHERE id = ?`).run(agentId);
+    expect(svc.listThreads()).toEqual([]);
+    h.raw.prepare(`UPDATE persistent_agent_threads SET deleted_at = NULL WHERE id = ?`).run(agentId);
     // Signed out: not signed in.
     const out = makeService(ON, stubThreads(null));
     expect(out.threadStatus(agentId)).toBe('not_signed_in');

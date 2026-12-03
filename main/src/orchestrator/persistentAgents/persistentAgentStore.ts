@@ -629,9 +629,9 @@ export class PersistentAgentStore {
     return threadReads.listThreadRows(this.core, identity, includeDeleted);
   }
 
-  /** The threads the rail shows (the signed-in account's and unstamped ones; null = signed out: all). */
-  listVisibleThreadRows(identity: ThreadsIdentity | null): ThreadRow[] {
-    return threadReads.listVisibleThreadRows(this.core, identity);
+  /** The threads the rail shows: every thread not deleted, another account's included (paused, read-only). */
+  listVisibleThreadRows(): ThreadRow[] {
+    return threadReads.listVisibleThreadRows(this.core);
   }
 
   listThreadMemberRows(threadIds: readonly string[]): ThreadMemberRow[] {
