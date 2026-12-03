@@ -213,6 +213,23 @@ describe('PersistentAgentThreadView', () => {
     await waitFor(() => expect(sendMutate).toHaveBeenCalledWith({ threadId: 'a1', text: 'hello there' }));
   });
 
+  it('a paused group thread shows the strip between the banner and the log, and not in an agent\'s own thread', async () => {
+    listThreads(
+      makeThread({
+        id: 'th_g',
+        kind: 'group',
+        title: 'Launch plan',
+        homeAgentId: null,
+        members: [makeMember(), makeMember({ agentId: 'a2', handle: 'muse', displayName: 'Muse', vendor: 'meta-muse' })],
+        round: { round: 2, autoUsed: 6, limit: 6, paused: true, heldCount: 1 },
+      }),
+    );
+    getThreadQuery.mockResolvedValue(page([mk(1, { threadId: 'th_g' })], { threadId: 'th_g', agentId: 'th_g' }));
+    await mount('th_g');
+    expect(await screen.findByTestId('thread-paused-strip')).toHaveTextContent('Paused after 6 agent turns');
+    expect(screen.getByTestId('thread-continue')).toBeInTheDocument();
+  });
+
   it('a post in a group thread carries the agents it names, and none when it names nobody', async () => {
     listThreads(
       makeThread({

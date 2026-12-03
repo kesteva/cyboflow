@@ -8,6 +8,7 @@ import { AgentMessageBubble } from './AgentMessageBubble';
 import { ThreadBanner } from './ThreadBanner';
 import { ThreadComposer } from './ThreadComposer';
 import { ThreadHeader } from './ThreadHeader';
+import { ThreadPausedStrip } from './ThreadPausedStrip';
 import { EARLIER_NOT_KEPT_NOTE, failureCopyAndUnlock, gapRowText } from './agentsVocabulary';
 import type { ConnectionState } from '../../../../shared/types/persistentAgents';
 import { buildTimeline, computeRenderWindow, gapSize } from './threadWindow';
@@ -212,6 +213,7 @@ export function PersistentAgentThreadView({
           <span className="min-w-0 break-words">{n.text}</span>
         </div>
       ))}
+      <ThreadPausedStrip thread={summary} unavailable={notices.length > 0 && notices.some((n) => n.id !== 'not_in_account')} />
       <div
         ref={listRef}
         onScroll={onScroll}
