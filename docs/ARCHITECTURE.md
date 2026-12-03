@@ -768,7 +768,9 @@ restored, and every bound and marker compares in write order (`compareWriteOrder
   opened on this machine is synced when its head or delivery head moves; read every 60 s while the
   account-wide doorbell socket is open, else 5 s while active backing off to 5 min), `PostOutbox` (a
   pending row, then the idempotent post named by its `clientOpId`, carrying the history generation
-  and epoch it expects), `HistoryPager` (the newest page first, older pages on request, 1 MiB per
+  and epoch it expects; a synced user record is matched to its pending row on that id, while every
+  other record is matched on its record id alone, since the records written for one act, such as a
+  group's join record per member, all carry that act's id), `HistoryPager` (the newest page first, older pages on request, 1 MiB per
   page), `ThreadDeletes` (the delete ledger), `ThreadManagement` (create, rename, archive, turn
   limit, delete or clear; group membership, Continue and Move to thread), `HistorySettings` (the
   account's history option, kept size and quota), `DirectorySync` (registers this machine's agents
