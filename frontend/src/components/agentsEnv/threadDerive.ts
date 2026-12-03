@@ -130,6 +130,7 @@ const WAITING_COPY: Partial<Record<ThreadStatusT, string>> = {
   not_signed_in: 'Waiting · sign in to send',
   paused: 'Waiting · threads paused',
   other_account: 'Waiting · another account',
+  awaiting_cutover: 'Waiting · finishing the switch to agent threads',
 };
 
 export const OUTCOME_UNKNOWN_DETAIL =

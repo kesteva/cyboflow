@@ -273,6 +273,8 @@ export class PersistentAgentsService implements PersistentAgentsFacade {
     }
     if (!this.status().running || this.deps.isThreadsKilled() || !isConnectorCallable(threads.transport.availability())) return 'paused';
     if (this.deps.store.getThreadsFeedState(identity)?.threads_enabled === 0) return 'paused';
+    // The agent's connection has not moved onto agent threads yet: posts wait for the bind (design 8).
+    if (this.deps.store.isHomeThreadHeldUntilBound(threadId)) return 'awaiting_cutover';
     return 'ready';
   }
 

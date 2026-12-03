@@ -73,6 +73,13 @@ describe('deriveMessageReceipt', () => {
     expect(deriveMessageReceipt(unknown, ctx)).toMatchObject({ label: 'Outcome unknown', canResend: true });
   });
 
+  it('a pending post says why it waits: threads paused, or the agent not switched to agent threads yet', () => {
+    const pending = makeUserPost({ band: THREAD_BAND_PENDING, postState: 'pending', deliveries: [] });
+    expect(deriveMessageReceipt(pending, { ...ctx, threadStatus: 'paused' }).label).toBe('Waiting · threads paused');
+    expect(deriveMessageReceipt(pending, { ...ctx, threadStatus: 'awaiting_cutover' }))
+      .toMatchObject({ label: 'Waiting · finishing the switch to agent threads', tone: 'warning', canResend: false });
+  });
+
   it('a pending post whose sequenced copy has a delivery still reads from its post state first', () => {
     const m = makeUserPost({ postState: 'pending', band: THREAD_BAND_PENDING, deliveries: [makeDelivery({ state: 'picked_up' })] });
     expect(deriveMessageReceipt(m, ctx).label).toBe('Sending…');

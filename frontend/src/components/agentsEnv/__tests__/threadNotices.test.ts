@@ -20,6 +20,7 @@ describe('deriveThreadNotices', () => {
     expect(ids({ deleting: true }, 'ready')).toEqual(['deleting']);
     expect(ids({ archived: true }, 'ready')).toEqual(['archived']);
     expect(ids({ notInAccount: true }, 'ready')).toEqual(['not_in_account']);
+    expect(ids({}, 'awaiting_cutover')).toEqual(['awaiting_cutover']);
   });
 
   it('shows deleted rather than deleting once the delete finished, and another account instead of a paused or signed-out line', () => {
@@ -32,6 +33,7 @@ describe('deriveThreadNotices', () => {
       composerLockReason(deriveThreadNotices(makeThread(t), s));
     expect(lock({}, 'paused')).toBeNull();
     expect(lock({}, 'not_signed_in')).toBeNull();
+    expect(lock({}, 'awaiting_cutover')).toBeNull();
     expect(lock({ notInAccount: true }, 'ready')).toBeNull();
     expect(lock({ otherAccount: true }, 'ready')).toBe('Another account');
     expect(lock({ deletedAt: '2026-12-01T10:00:00.000Z' }, 'ready')).toBe('Thread deleted');

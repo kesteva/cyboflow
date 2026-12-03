@@ -366,6 +366,16 @@ export class PersistentAgentStore {
     return feedWrites.applyAccountState(this.core, identity, state, expected);
   }
 
+  /** The server said threads are on or off for this account (before or after any snapshot): see recordThreadsSwitch. */
+  recordThreadsSwitch(identity: ThreadsIdentity, enabled: boolean): Promise<boolean> {
+    return feedWrites.recordThreadsSwitch(this.core, identity, enabled);
+  }
+
+  /** A home thread whose agent's current connection is not bound yet: its posts wait for the bind. */
+  isHomeThreadHeldUntilBound(threadId: string): boolean {
+    return threadReads.isHomeThreadHeldUntilBound(this.core, threadId);
+  }
+
   /** A resync / reset answer: forget the feed cursor so the next round takes a snapshot. */
   dropThreadsFeedCursor(identity: ThreadsIdentity, error: string | null): Promise<void> {
     return feedWrites.dropFeedCursor(this.core, identity, error);

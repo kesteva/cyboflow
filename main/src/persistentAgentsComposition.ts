@@ -256,6 +256,8 @@ export function composePersistentAgents(deps: PersistentAgentsCompositionDeps): 
       },
       history: pager,
       onConnectionVerified,
+      // Threads were off on the server (registration and the bind stopped there): register and bind now.
+      onThreadsEnabled: () => signInChanged(),
     });
     feedRef = feed;
     const directory = new DirectorySync({ ...common, onRegistered: () => feed.kick() });

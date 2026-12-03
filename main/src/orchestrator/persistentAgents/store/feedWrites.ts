@@ -284,6 +284,27 @@ export function applyAccountState(
 }
 
 /**
+ * The server said whether agent threads are switched on for this account (GET /state, or a `threads_disabled`
+ * answer), possibly before any snapshot was taken here: record it on the account row, so the threads read as paused
+ * (or no longer paused) whatever the feed has applied. Off creates the row when there is none yet; on only lifts an
+ * off this machine recorded (the next snapshot brings the rest of the account state). Returns whether it changed.
+ */
+export function recordThreadsSwitch(core: StoreCore, identity: ThreadsIdentity, enabled: boolean): Promise<boolean> {
+  return core.write(THREADS_QUEUE, () => {
+    const fs = getFeedStateRow(core, identity);
+    const value = enabled ? 1 : 0;
+    if (fs ? fs.threads_enabled === value : enabled) return { result: false, emits: [] };
+    const now = core.iso();
+    core.stmt(
+      `INSERT INTO persistent_agent_feed_state (origin, account_id, threads_enabled, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(origin, account_id) DO UPDATE SET threads_enabled = excluded.threads_enabled, updated_at = excluded.updated_at`,
+    ).run(identity.origin, identity.accountId, value, now, now);
+    return { result: true, emits: [{ t: 'a', ev: { kind: 'threads', agentId: null } }] };
+  });
+}
+
+/**
  * Forget the feed position (a `resync` or `reset` answer): the next round takes a snapshot. Rows stay; the
  * snapshot reconciles them.
  */

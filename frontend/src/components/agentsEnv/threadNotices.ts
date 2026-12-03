@@ -1,13 +1,13 @@
 /**
  * What the thread view tells the reader about the thread as a whole, in the user's words: paused, signed out,
- * another account's, deleted, deleting, archived, or kept after a server restore. Pure; the view renders the
- * result, and the composer is locked while one of them says nothing can be sent.
+ * waiting for the switch to agent threads, another account's, deleted, deleting, archived, or kept after a server
+ * restore. Pure; the view renders the result, and the composer is locked while one of them says nothing can be sent.
  */
 import type { ThreadStatusT, ThreadSummaryT } from './types';
 
 export interface ThreadNotice {
   /** Stable id (test id suffix). */
-  id: 'deleted' | 'deleting' | 'other_account' | 'not_signed_in' | 'paused' | 'archived' | 'not_in_account';
+  id: 'deleted' | 'deleting' | 'other_account' | 'not_signed_in' | 'paused' | 'awaiting_cutover' | 'archived' | 'not_in_account';
   tone: 'info' | 'warning';
   text: string;
   /** Set when nothing can be sent while this applies: the composer shows this short reason and is disabled. */
@@ -48,6 +48,13 @@ export function deriveThreadNotices(
       id: 'paused',
       tone: 'warning',
       text: 'Threads are paused. What you write waits here and is sent when they resume.',
+      composerLock: null,
+    });
+  } else if (status === 'awaiting_cutover') {
+    out.push({
+      id: 'awaiting_cutover',
+      tone: 'info',
+      text: 'This agent is still switching to agent threads. What you write waits here and is sent once that finishes.',
       composerLock: null,
     });
   }

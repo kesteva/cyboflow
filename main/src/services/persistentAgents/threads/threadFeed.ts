@@ -80,6 +80,7 @@ export type ThreadFeedStore = Pick<
   | 'getThreadRow'
   | 'applyThreadSyncPage'
   | 'markThreadOpened'
+  | 'recordThreadsSwitch'
 >;
 
 export interface ThreadFeedApplied {
@@ -110,6 +111,11 @@ export interface ThreadFeedDeps {
   hasPendingPosts?: (identity: ThreadsIdentity) => boolean;
   /** After a run that applied a snapshot or feed rows (the post outbox's cue: an epoch it can claim under). */
   onApplied?: (e: ThreadFeedApplied) => void;
+  /**
+   * The server switched agent threads back on for this account after this machine recorded them off: the cue to
+   * redo what a `threads_disabled` answer stopped (directory registration, the bind).
+   */
+  onThreadsEnabled?: () => void;
   /**
    * The history pager: an opened thread this machine never synced gets its newest page first, and thread sync
    * then starts above it (older records come by request). Without it, sync starts at the thread's first record.
@@ -365,7 +371,22 @@ export class ThreadFeed {
       if (err instanceof Dropped) {
         return { kind: 'paused', reason: err.reason, retryAtMs: err.reason === 'identity_changed' ? this.nowMs() : null };
       }
+      if (gen === this.gen && isThreadsTransportError(err) && err.kind === 'threads_disabled') await this.recordSwitch(false);
       return this.onError(err, gen);
+    }
+  }
+
+  /**
+   * Record what the server said about the threads switch for the signed-in account, a snapshot or not (design 4.6:
+   * the desktop shows threads as paused and keeps pending posts). Best effort: the feed state is in memory anyway.
+   */
+  private async recordSwitch(enabled: boolean): Promise<void> {
+    const id = this.deps.transport.identity();
+    if (id === null) return;
+    try {
+      await this.deps.store.recordThreadsSwitch(storeIdentity(id), enabled);
+    } catch (err) {
+      this.deps.logger.warn('[persistent-agents] the threads switch could not be recorded', { error: errorName(err) });
     }
   }
 
@@ -508,6 +529,13 @@ export class ThreadFeed {
     }
     const state = await this.deps.transport.getState(call);
     live();
+    if (await this.deps.store.recordThreadsSwitch(identity, state.threadsEnabled) && state.threadsEnabled) {
+      try {
+        this.deps.onThreadsEnabled?.();
+      } catch (err) {
+        this.deps.logger.warn('[persistent-agents] thread feed listener threw', { error: errorName(err) });
+      }
+    }
     if (!state.threadsEnabled) {
       this.disabled = { key, recheckAt: now + FEED_DISABLED_RECHECK_MS };
       return { kind: 'paused', reason: 'threads_disabled', retryAtMs: now + FEED_DISABLED_RECHECK_MS };

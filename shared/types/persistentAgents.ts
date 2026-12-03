@@ -653,9 +653,10 @@ export interface ThreadMessageView {
  * - ready: signed in to the thread's account, threads running;
  * - paused: threads are switched off (on this computer or on the server), or the service cannot be reached;
  * - not_signed_in: nobody is signed in to cyboflow cloud (posts wait);
- * - other_account: the thread belongs to another account than the signed-in one (read-only; posts wait).
+ * - other_account: the thread belongs to another account than the signed-in one (read-only; posts wait);
+ * - awaiting_cutover: a home thread whose agent's connection has not moved onto agent threads yet (posts wait for it).
  */
-export const AGENT_THREAD_STATUSES = ['ready', 'paused', 'not_signed_in', 'other_account'] as const;
+export const AGENT_THREAD_STATUSES = ['ready', 'paused', 'not_signed_in', 'other_account', 'awaiting_cutover'] as const;
 export type AgentThreadStatus = (typeof AGENT_THREAD_STATUSES)[number];
 
 /**

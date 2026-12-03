@@ -24,6 +24,7 @@ import type { ReconcileItem, ReconcileResult } from '../connectorContract';
 import { THREADS_CUTOVER_MIGRATION, THREADS_MIGRATIONS, readThreadsMigration } from './threadsFixtures';
 import { createFakeConnector, emptyBatch, makeLogger, type FakeConnector } from './fakeConnector';
 import { mapInboundPage } from '../connectors/bridge/inboundMapper';
+import { FEED_DISABLED_RECHECK_MS } from '../threads/threadFeed';
 import type { InboundPage, RelayEnvelope } from '../../../../../shared/types/relayProtocol';
 
 const AGENT = 'aaaaaaaa-1111-4222-8333-444444444444';
@@ -156,6 +157,38 @@ async function settle(...ms: Machine[]): Promise<void> {
 }
 
 describe('two machines, one account: the cut-over and parity of the home thread', () => {
+  it('first launch with threads off on the server reads paused; then a bind that keeps failing says posts wait for the switch', async () => {
+    const relay = new FakeThreadsRelay();
+    const relayConnectionId = relay.createConnection();
+    relay.threadsEnabled = false;
+    const a = machine(relay, 'a', seedPreCutover(relay, relayConnectionId));
+    a.fake.script.pushReconcile(async (): Promise<ReconcileResult[]> => [{ messageId: 'amb-1', outcome: 'not_found' }]);
+    a.comp.start();
+    await settle(a);
+    // No snapshot was ever taken, yet the threads read as paused and the queued post says why it waits.
+    expect(a.raw.prepare('SELECT cursor, threads_enabled FROM persistent_agent_feed_state').all()).toEqual([{ cursor: null, threads_enabled: 0 }]);
+    expect(a.comp.service.threadsStatus().state).toBe('paused');
+    const page = a.comp.service.getThread({ threadId: AGENT, limit: 50 });
+    expect(page.status).toBe('paused');
+    expect(page.messages.find((v) => v.body === 'queued one')?.postState).toBe('pending');
+
+    // Threads on, but the bind keeps failing: the home thread waits for the switch to agent threads.
+    relay.threadsEnabled = true;
+    relay.advance(FEED_DISABLED_RECHECK_MS + 1);
+    relay.inject({ route: 'bindAgent', times: 1_000 }, { kind: 'error', code: 'unavailable', retryAfterMs: 1 });
+    await settle(a);
+    expect(a.comp.service.threadsStatus().state).toBe('ready');
+    expect(a.comp.service.getThread({ threadId: AGENT, limit: 50 }).status).toBe('awaiting_cutover');
+    // Threads coming back redoes the registration the off switch stopped.
+    expect(a.raw.prepare('SELECT directory_state FROM persistent_agents').get()).toEqual({ directory_state: 'registered' });
+    relay.clearFaults();
+    for (let i = 0; i < 10 && a.comp.service.getThread({ threadId: AGENT, limit: 50 }).status !== 'ready'; i++) {
+      relay.advance(30 * MIN);
+      await settle(a);
+    }
+    expect(a.comp.service.getThread({ threadId: AGENT, limit: 50 }).status).toBe('ready');
+  });
+
   it('a reply to an agent created here is stored without its thread being opened; an adopted agent\'s thread syncs once opened', async () => {
     const relay = new FakeThreadsRelay();
     const relayConnectionId = relay.createConnection();

@@ -196,6 +196,12 @@ export const HOME_THREAD_HELD_UNTIL_BOUND_SQL = `EXISTS (SELECT 1 FROM persisten
                  WHERE t.is_home = 1 AND hc.agent_id = t.home_agent_id AND hc.is_current = 1
                    AND COALESCE(hc.bind_state, 'unbound') != 'bound')`;
 
+/** The thread is a home thread whose agent's current connection is not bound yet (HOME_THREAD_HELD_UNTIL_BOUND_SQL). */
+export function isHomeThreadHeldUntilBound(core: StoreCore, threadId: string): boolean {
+  return core.stmt(`SELECT 1 FROM persistent_agent_threads t WHERE t.id = ? AND ${HOME_THREAD_HELD_UNTIL_BOUND_SQL}`)
+    .get(threadId) !== undefined;
+}
+
 /**
  * This account has posts waiting to be sent (pending, due now or later), leaving out the ones held until their
  * home thread's connection is bound (HOME_THREAD_HELD_UNTIL_BOUND_SQL): those wait for the bind, not for a poll.

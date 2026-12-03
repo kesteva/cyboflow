@@ -204,6 +204,9 @@ describe('PersistentAgentsService', () => {
     const threads = stubThreads();
     const svc = makeService(ON, threads);
     const { agentId } = await svc.connect({ agent: { displayName: 'Dot', vendor: 'openai-dots' }, connection: BRIDGE });
+    // An agent created here is opened from the start; as for an adopted one, reading marks a thread opened.
+    expect(h.store.getThreadRow(agentId)?.opened_at).not.toBeNull();
+    h.raw.prepare('UPDATE persistent_agent_threads SET opened_at = NULL WHERE id = ?').run(agentId);
     const ids: string[] = [];
     for (const t of ['one', 'two', 'three']) ids.push((await svc.send({ agentId, text: t })).messageId);
     const newest = svc.getThread({ agentId, limit: 2 });
@@ -355,9 +358,13 @@ describe('PersistentAgentsService', () => {
     const list = svc.listThreads();
     // (The harness mints non-UUID ids, so the row is not recognised as a home thread by its id shape here.)
     expect(list.map((t) => [t.id, t.otherAccount])).toEqual([[agentId, false]]);
-    // Not stamped yet, signed in, no feed state: ready.
-    expect(svc.threadStatus(agentId)).toBe('ready');
+    // Not stamped yet, signed in, no feed state, but the agent's connection is not bound yet: its posts wait for the
+    // switch to agent threads.
+    expect(svc.threadStatus(agentId)).toBe('awaiting_cutover');
     expect(svc.threadsStatus()).toEqual({ state: 'ready', account: { origin: IDENTITY.origin, accountId: IDENTITY.accountId } });
+    // Bound: ready.
+    h.raw.prepare(`UPDATE persistent_agent_connections SET bind_state = 'bound' WHERE agent_id = ?`).run(agentId);
+    expect(svc.threadStatus(agentId)).toBe('ready');
     const { messageId } = await svc.send({ threadId: agentId, text: 'by thread id' });
     expect(svc.getThread({ threadId: agentId, limit: 10 })).toMatchObject({ agentId, threadId: agentId, status: 'ready' });
     expect(await svc.loadOlder({ threadId: agentId })).toEqual({ outcome: 'loaded', added: 3, hasMore: true, earlierNotKept: true });
