@@ -2,11 +2,15 @@
  * Copy for Settings → Integrations → "Keep history in your account". Every string here is a pinned constant
  * (historyCopy.test.ts): the disclosure in the enable dialog is what the owner approved point by point, so a
  * wording change has to be a deliberate edit of this file AND of the test, and raises HISTORY_DISCLOSURE_VERSION in
- * shared/types/persistentAgents.ts (the dialog acknowledges the version main reports).
+ * shared/types/persistentAgents.ts. The dialog acknowledges HISTORY_DISCLOSURE_TEXT_VERSION, the version of the text
+ * defined here, never a number echoed back from main; the test pins the version and the points as one pair, so the
+ * text cannot change without the version changing too.
  *
  * DRAFT: the exact words are still for the owner to review. The five points they must cover are what is kept,
  * where, how it is protected (and that it is not end-to-end encrypted), how long, and how to delete it.
  */
+
+import { HISTORY_DISCLOSURE_VERSION } from '../../../../../shared/types/persistentAgents';
 
 export const HISTORY_SECTION_TITLE = 'Thread history';
 export const HISTORY_SECTION_DESCRIPTION =
@@ -33,6 +37,9 @@ export const HISTORY_DELETE_CONFIRM_TITLE = 'Delete history in your account?';
 export const HISTORY_DELETE_CONFIRM_MESSAGE =
   'This deletes every message in every thread from your account, kept or not, and your other computers drop them when they next connect. Threads and their members stay. What an agent has already read cannot be recalled.';
 export const HISTORY_DELETE_CONFIRM_BUTTON = 'Delete history';
+
+/** The disclosure version of the text below: what the enable dialog acknowledges when the user confirms it. */
+export const HISTORY_DISCLOSURE_TEXT_VERSION: number = HISTORY_DISCLOSURE_VERSION;
 
 /** The enable dialog. The six points are separate constants so each can be pinned and none dropped quietly. */
 export const HISTORY_ENABLE_TITLE = 'Keep history in your account?';

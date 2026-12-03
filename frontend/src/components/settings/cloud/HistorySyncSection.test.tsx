@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import { makeCloudStatus, makeHistoryState, makeStatus } from '../../agentsEnv/__tests__/fixtures';
 import type { CloudStatus } from '../../../../../shared/types/cloudAccountWire';
+import { HISTORY_DISCLOSURE_VERSION } from '../../../../../shared/types/persistentAgents';
 
 let cloudStatus: CloudStatus;
 let historyQuery: ReturnType<typeof vi.fn>;
@@ -99,8 +100,10 @@ describe('HistorySyncSection: the switch', () => {
     expect(screen.getByRole('switch', { name: 'Keep history in my account' })).toHaveAttribute('aria-checked', 'false');
   });
 
-  it('the dialog shows every disclosure point, and confirming turns it on with the version it showed', async () => {
-    historyQuery.mockResolvedValue(makeHistoryState({ disclosureVersion: 4 }));
+  it('the dialog shows every disclosure point, and confirming acknowledges the version of the text it showed, not the one main reports', async () => {
+    // Main reports another version: the dialog still acknowledges the version of its own text, so main can refuse a
+    // renderer whose disclosure text is out of date instead of accepting an echo of its own number.
+    historyQuery.mockResolvedValue(makeHistoryState({ disclosureVersion: HISTORY_DISCLOSURE_VERSION + 3 }));
     setup();
     render(<HistorySyncSection />);
     await screen.findByTestId('history-kept');
@@ -109,7 +112,7 @@ describe('HistorySyncSection: the switch', () => {
     const shown = within(dialog).getAllByTestId('history-disclosure-point').map((li) => li.textContent);
     expect(shown).toEqual([...HISTORY_DISCLOSURE_POINTS]);
     fireEvent.click(within(dialog).getByTestId('history-enable-confirm'));
-    await waitFor(() => expect(setMutate).toHaveBeenCalledWith({ enabled: true, acknowledgedDisclosureVersion: 4 }));
+    await waitFor(() => expect(setMutate).toHaveBeenCalledWith({ enabled: true, acknowledgedDisclosureVersion: HISTORY_DISCLOSURE_VERSION }));
     await waitFor(() => expect(screen.queryByTestId('history-enable-dialog')).toBeNull());
     expect(screen.getByRole('switch', { name: 'Keep history in my account' })).toHaveAttribute('aria-checked', 'true');
   });

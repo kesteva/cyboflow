@@ -28,6 +28,7 @@ import {
   HISTORY_DELETE_PENDING_NOTE,
   HISTORY_DELETE_REFUSED_NOTE,
   HISTORY_DISCLOSURE_POINTS,
+  HISTORY_DISCLOSURE_TEXT_VERSION,
   HISTORY_ENABLE_CANCEL,
   HISTORY_ENABLE_CONFIRM,
   HISTORY_ENABLE_INTRO,
@@ -100,7 +101,7 @@ export function HistorySyncSection(): React.JSX.Element | null {
 
   const confirmEnable = async (): Promise<void> => {
     if (state === null) return;
-    const ok = await setEnabled(true, state.disclosureVersion);
+    const ok = await setEnabled(true, HISTORY_DISCLOSURE_TEXT_VERSION);
     if (ok) setEnableOpen(false);
   };
 
