@@ -1295,8 +1295,8 @@ export class FakeThreadsRelay {
     this.expect(body);
     const src = this.findRecord(body.sourceRecordId);
     const agentId = src?.rec.view.sender.agentId ?? null;
-    if (!src || !src.thread.isHome || src.rec.view.sender.kind !== 'agent' || agentId !== src.thread.threadId
-      || !this.isReadable(src.thread, src.rec)) {
+    if (!src || !src.thread.isHome || src.rec.view.sender.kind !== 'agent' || src.rec.view.kind === 'system'
+      || agentId !== src.thread.threadId || !this.isReadable(src.thread, src.rec)) {
       fail(CODE.move_source_invalid, { recordId: body.sourceRecordId });
     }
     const current = this.currentMembers(t);
@@ -1311,7 +1311,7 @@ export class FakeThreadsRelay {
       moved: { by: 'user', sourceRecordId: source.recordId, sourceThreadId: src.thread.threadId },
     });
     for (const m of current) if (m !== agentId) this.createDelivery(rec, m, body.mentions.includes(m), 'queued');
-    this.appendSystem(src.thread, { code: 'moved', recordId: rec.recordId, toThreadId: threadId });
+    // The source record stays where it is; nothing is written to the home thread.
     const response: MoveRecordResponse = { record: clone(rec), duplicate: false };
     this.rememberOp(body.clientOpId, ROUTE.moveRecord, rec.recordId, response);
     return response;

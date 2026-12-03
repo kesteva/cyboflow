@@ -8,6 +8,7 @@ import {
   REVOKE_SURFACE_AFTER,
   THREAD_BAND_LEGACY,
   THREAD_BAND_PENDING,
+  THREAD_BAND_SEQUENCED,
   threadOrderKey,
   type ActivityView,
   type AgentThreadDeliveryView,
@@ -322,6 +323,7 @@ export function buildThreadMessageView(row: MessageRow): ThreadMessageView {
     digested: false,
     receipt: null,
     digest: null,
+    moveTargetThreadIds: [],
     systemCode: null,
     system: null,
     movedByUser: false,
@@ -456,12 +458,33 @@ function buildDigestView(system: ThreadSystemView | null, messageIds: ReadonlyMa
   };
 }
 
+/**
+ * Whether the user can move this row out of its thread (design 6.2): an agent's message or delivery report, in that
+ * agent's own home thread (thread id = agent id), sequenced (the relay holds it under a record id), not left behind
+ * by a server restore, and not past its expiry (an expired record is no longer served, so it cannot be moved).
+ */
+export function isMovable(row: ThreadMessageRow, now: string): boolean {
+  return row.band === THREAD_BAND_SEQUENCED
+    && row.record_id !== null
+    && row.sender_kind === 'agent'
+    && row.record_kind !== 'system'
+    && row.sender_agent_id !== null
+    && row.sender_agent_id === row.thread_id
+    && row.not_in_account === 0
+    && (row.expires_at === null || row.expires_at > now);
+}
+
 export interface ThreadMessageViewContext {
   /** This record's deliveries (any order; deliveries of other records are ignored). */
   deliveries: readonly DeliveryRow[];
   agents: AgentRowLookup;
   /** Local message ids by record id, for the records digests fold (absent: none known). */
   messageIdsByRecordId?: ReadonlyMap<string, string>;
+  /**
+   * For a home thread's page: the group threads its agent is a current member of (store listMoveTargetThreadIds),
+   * and the time to judge a record's expiry by (ISO). Absent: nothing can be moved.
+   */
+  move?: { targetThreadIds: readonly string[]; now: string };
   /**
    * The order key the thread read decided for this row (store/threadReads.ts): it alone knows where a post
    * that stopped was frozen. Absent: derived from the band and position.
@@ -542,6 +565,7 @@ export function buildThreadMessageViewFromRecord(row: ThreadMessageRow, ctx: Thr
     digested: deliveries.some((d) => d.state === 'digested') && !deliveries.some((d) => d.state === 'held'),
     receipt: band === THREAD_BAND_LEGACY ? null : buildReceiptView(senderKind, deliveries),
     digest: buildDigestView(system, ctx.messageIdsByRecordId ?? new Map()),
+    moveTargetThreadIds: ctx.move && isMovable(row, ctx.move.now) ? [...ctx.move.targetThreadIds] : [],
     systemCode: system?.code ?? null,
     system,
     movedByUser: row.moved_json !== null,

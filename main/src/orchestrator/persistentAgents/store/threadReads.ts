@@ -149,6 +149,21 @@ export function listDeliveryRows(core: StoreCore, recordIds: readonly string[]):
   return out;
 }
 
+/**
+ * Where an agent's message can be moved from its home thread: this account's group threads that take messages now
+ * (not deleted, being deleted, archived or left behind by a server restore) whose current members include the agent.
+ * Newest activity first.
+ */
+export function listMoveTargetThreadIds(core: StoreCore, identity: ThreadsIdentity, agentId: string): string[] {
+  return (core.stmt(
+    `SELECT t.id FROM persistent_agent_threads t
+       JOIN persistent_agent_thread_members m ON m.thread_id = t.id AND m.agent_id = ?
+      WHERE t.is_home = 0 AND t.origin = ? AND t.account_id = ? AND t.deleted_at IS NULL AND t.deleting = 0
+        AND t.archived = 0 AND t.not_in_account = 0
+      ORDER BY COALESCE(t.head_at, t.relay_created_at, t.created_at) DESC, t.id`,
+  ).all(agentId, identity.origin, identity.accountId) as Array<{ id: string }>).map((r) => r.id);
+}
+
 /** The local message id of each record id this machine holds (records it has not fetched are left out). */
 export function mapRecordIdsToMessageIds(core: StoreCore, recordIds: readonly string[]): Map<string, string> {
   const out = new Map<string, string>();

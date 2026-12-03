@@ -43,6 +43,7 @@ function stubThreads(identity: ThreadsTransportIdentity | null = IDENTITY): Pers
       addMember: vi.fn(async () => undefined),
       removeMember: vi.fn(async () => undefined),
       continueRound: vi.fn(async () => ({ continued: false, round: { round: 1, autoUsed: 0, limit: 6, paused: false, heldCount: 0 }, released: 0 })),
+      moveToThread: vi.fn(async () => ({ threadId: `th_${'a'.repeat(26)}`, recordId: `rec_${'b'.repeat(26)}` })),
     },
     history: {
       view: vi.fn(() => ({ ...UNKNOWN_HISTORY_VIEW, known: true, enabled: true })),
@@ -144,7 +145,7 @@ describe('PersistentAgentsService', () => {
       .rejects.toMatchObject({ name: 'InvalidAgentInputError', field: 'text' });
   });
 
-  it('group actions go to the thread workers: add and remove a member, Continue', async () => {
+  it('group actions go to the thread workers: add and remove a member, Continue, Move to thread', async () => {
     h = makeHarness({ connectors: [createFakeConnector()], cutover: true });
     const threads = stubThreads();
     const svc = makeService(ON, threads);
@@ -156,6 +157,9 @@ describe('PersistentAgentsService', () => {
     expect(threads.management.addMember).toHaveBeenCalledWith(add);
     expect(threads.management.removeMember).toHaveBeenCalledWith({ threadId: TH, agentId: add.agentId });
     expect(threads.management.continueRound).toHaveBeenCalledWith({ threadId: TH });
+    const move = { messageId: 'm-1', threadId: TH, mentions: [add.agentId] };
+    expect(await svc.moveToThread(move)).toEqual({ threadId: TH, recordId: `rec_${'b'.repeat(26)}` });
+    expect(threads.management.moveToThread).toHaveBeenCalledWith(move);
     const off = makeService({ ...ON, killed: true }, threads);
     await expect(off.continueThread({ threadId: TH })).rejects.toBeInstanceOf(PersistentAgentsDisabledError);
   });

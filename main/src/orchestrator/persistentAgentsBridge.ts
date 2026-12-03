@@ -13,7 +13,7 @@
 import { EventEmitter } from 'node:events';
 import type {
   ActivityView, AddCredentialInput, AgentThreadAddMemberInput, AgentThreadContinueOutcome, AgentThreadCreateInput,
-  AgentThreadDeleteOutcome, AgentThreadRemoveMemberInput, AgentThreadSummaryView,
+  AgentThreadDeleteOutcome, AgentThreadMoveInput, AgentThreadRemoveMemberInput, AgentThreadSummaryView,
   AgentThreadUpdateInput, AgentThreadsHistoryView, AgentThreadsStatusView, AgentView, ConnectInput, DeleteLedgerState,
   SetHistoryInput,
   ConnectResultData, ConnectorView, ControlVerb, CredentialReference, CredentialView, GetThreadInput, MarkReadInput,
@@ -60,6 +60,8 @@ export interface PersistentAgentsFacade {
   removeThreadMember(input: AgentThreadRemoveMemberInput): Promise<void>;
   /** Continue a paused thread; a thread shown neither paused nor holding anything is left alone. */
   continueThread(input: { threadId: string }): Promise<AgentThreadContinueOutcome>;
+  /** "Move to thread…": an agent's message in its home thread into a group thread it is a member of. */
+  moveToThread(input: AgentThreadMoveInput): Promise<{ threadId: string; recordId: string }>;
   /** The account's history option as this machine holds it (never throws a network error). */
   historyState(): AgentThreadsHistoryView;
   /** Read the account state from cyboflow cloud now (works without the entitlement). */

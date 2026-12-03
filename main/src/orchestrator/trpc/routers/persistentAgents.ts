@@ -17,6 +17,7 @@
  *   addThreadMember       : mutation     -> OkResult                 (group thread; needs the group disclosure acknowledged)
  *   removeThreadMember    : mutation     -> OkResult                 (group thread; keeps at least one member)
  *   continueThread        : mutation     -> ContinueThreadResult     (release a paused thread; a no-op when not paused)
+ *   moveToThread          : mutation     -> MoveToThreadResult       (an agent's home-thread message into a group it is in)
  *   historyState          : query        -> AgentThreadsHistoryView  (local copy; unset -> unknown)
  *   refreshHistoryState   : mutation     -> HistoryResult            (GET /state; works without the entitlement)
  *   setHistoryEnabled     : mutation     -> HistoryResult            (on needs acknowledgedDisclosureVersion)
@@ -104,6 +105,7 @@ import type {
   ConnectorAvailabilityState,
   ConnectorErrorKind,
   ConnectorView,
+  MoveToThreadResult,
   AgentThreadsHistoryView,
   CreateThreadResult,
   CredentialMutationResult,
@@ -551,6 +553,10 @@ export const persistentAgentsRouter = router({
   continueThread: protectedProcedure
     .input(z.object({ threadId: id }).strict())
     .mutation(({ input }): Promise<ContinueThreadResult> => run((f) => f.continueThread(input))),
+
+  moveToThread: protectedProcedure
+    .input(z.object({ messageId: id, threadId: groupThreadId, mentions }).strict())
+    .mutation(({ input }): Promise<MoveToThreadResult> => run((f) => f.moveToThread(input))),
 
   historyState: protectedProcedure.query((): AgentThreadsHistoryView => {
     const unknown: AgentThreadsHistoryView = {

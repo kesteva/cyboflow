@@ -29,6 +29,7 @@ import {
   type AgentThreadAddMemberInput,
   type AgentThreadContinueOutcome,
   type AgentThreadCreateInput,
+  type AgentThreadMoveInput,
   type AgentThreadRemoveMemberInput,
   type AgentThreadDeleteOutcome,
   type AgentThreadSummaryView,
@@ -80,6 +81,7 @@ class FakeFacade implements PersistentAgentsFacade {
   async addThreadMember(_input: AgentThreadAddMemberInput): Promise<void> { return unexpected(); }
   async removeThreadMember(_input: AgentThreadRemoveMemberInput): Promise<void> { return unexpected(); }
   async continueThread(_input: { threadId: string }): Promise<AgentThreadContinueOutcome> { return unexpected(); }
+  async moveToThread(_input: AgentThreadMoveInput): Promise<{ threadId: string; recordId: string }> { return unexpected(); }
   historyState(): AgentThreadsHistoryView { return unexpected(); }
   async refreshHistoryState(): Promise<AgentThreadsHistoryView> { return unexpected(); }
   async setHistoryEnabled(_input: SetHistoryInput): Promise<AgentThreadsHistoryView> { return unexpected(); }
@@ -449,6 +451,30 @@ describe('group thread actions through the router', () => {
     expect(await pa.removeThreadMember({ threadId: TH, agentId: AG })).toEqual({
       ok: false, error: 'conflict', message: 'A thread keeps at least one agent.', retryAt: null,
     });
+  });
+});
+
+describe('Move to thread through the router', () => {
+  const AG = '11111111-2222-4333-8444-555555555555';
+  const TH = `th_${'a'.repeat(26)}`;
+
+  it('passes a move through; zod rejects a home thread as the target and a mention that is not an agent id', async () => {
+    const facade = new FakeFacade();
+    const seen: unknown[] = [];
+    facade.moveToThread = async (input) => { seen.push(input); return { threadId: TH, recordId: `rec_${'b'.repeat(26)}` }; };
+    setPersistentAgentsFacade(facade);
+    const pa = caller();
+    expect(await pa.moveToThread({ messageId: 'm-1', threadId: TH, mentions: [AG] })).toEqual({ ok: true, threadId: TH, recordId: `rec_${'b'.repeat(26)}` });
+    expect(seen).toEqual([{ messageId: 'm-1', threadId: TH, mentions: [AG] }]);
+    for (const bad of [
+      pa.moveToThread({ messageId: 'm-1', threadId: AG, mentions: [] }),
+      pa.moveToThread({ messageId: 'm-1', threadId: TH, mentions: ['muse'] }),
+      pa.moveToThread({ messageId: 'm-1', threadId: TH } as never),
+    ]) expect(await codeOf(bad)).toBe('BAD_REQUEST');
+    facade.moveToThread = async () => {
+      throw named('ConnectorError', 'This message can no longer be moved: it expired or was deleted.', { kind: 'conflict', code: 'move_source_invalid' });
+    };
+    expect(await pa.moveToThread({ messageId: 'm-1', threadId: TH, mentions: [] })).toMatchObject({ ok: false, error: 'conflict' });
   });
 });
 

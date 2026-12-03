@@ -51,6 +51,7 @@ import {
   type AgentThreadAddMemberInput,
   type AgentThreadContinueOutcome,
   type AgentThreadCreateInput,
+  type AgentThreadMoveInput,
   type AgentThreadRemoveMemberInput,
   type AgentThreadDeleteOutcome,
   type AgentThreadStatus,
@@ -110,7 +111,7 @@ export interface PersistentAgentsThreadsDeps {
   pager: Pick<HistoryPager, 'view' | 'loadOlder'>;
   directory: Pick<DirectorySync, 'registerPending'>;
   lifecycle: Pick<AgentLifecycle, 'disconnect' | 'repair' | 'probe'>;
-  management: Pick<ThreadManagement, 'create' | 'update' | 'remove' | 'addMember' | 'removeMember' | 'continueRound'>;
+  management: Pick<ThreadManagement, 'create' | 'update' | 'remove' | 'addMember' | 'removeMember' | 'continueRound' | 'moveToThread'>;
   history: Pick<HistorySettings, 'view' | 'refresh' | 'setEnabled' | 'deleteHistory'>;
 }
 
@@ -358,6 +359,12 @@ export class PersistentAgentsService implements PersistentAgentsFacade {
     return this.threadWorkers().management.continueRound(input);
   }
 
+  /** "Move to thread…": an agent's message in its home thread into a group thread it is a member of. */
+  async moveToThread(input: AgentThreadMoveInput): Promise<{ threadId: string; recordId: string }> {
+    this.guard();
+    return this.threadWorkers().management.moveToThread(input);
+  }
+
   historyState(): AgentThreadsHistoryView {
     const history = this.deps.threads?.history;
     return history ? history.view(this.signedIn()) : { ...UNKNOWN_HISTORY_VIEW };
@@ -403,6 +410,11 @@ export class PersistentAgentsService implements PersistentAgentsFacade {
     // A digest links to the records it folds: the local ids of those this machine holds.
     const folded = page.rows.flatMap((r) => digestRecordIds(parseSystemView(r.row.system_json)));
     const messageIdsByRecordId = folded.length > 0 ? store.mapRecordIdsToMessageIds(folded) : new Map<string, string>();
+    // An agent's message in its home thread can be moved to the group threads the agent is in.
+    const identity = this.signedIn();
+    const move = thread.is_home === 1 && thread.home_agent_id !== null && identity !== null
+      ? { targetThreadIds: store.listMoveTargetThreadIds(identity, thread.home_agent_id), now: this.deps.now().toISOString() }
+      : undefined;
     const history = this.deps.threads?.pager.view(threadId) ?? null;
     if (this.deps.threads && thread.opened_at === null && this.status().running) {
       void store.markThreadOpened(threadId).then((marked) => {
@@ -414,7 +426,9 @@ export class PersistentAgentsService implements PersistentAgentsFacade {
     return {
       agentId,
       threadId,
-      messages: page.rows.map((o) => buildThreadMessageViewFromRecord(o.row, { deliveries, agents, orderKey: o.orderKey, messageIdsByRecordId })),
+      messages: page.rows.map((o) => buildThreadMessageViewFromRecord(o.row, {
+        deliveries, agents, orderKey: o.orderKey, messageIdsByRecordId, ...(move ? { move } : {}),
+      })),
       hasMore: page.hasMore || (history?.hasMore ?? false),
       earlierNotKept: history?.earlierNotKept ?? false,
       status: this.threadStatus(threadId),

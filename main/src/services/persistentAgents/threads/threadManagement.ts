@@ -13,6 +13,10 @@
  *   join digest or nothing) and remove one (a thread keeps at least one). A change is a record on cyboflow cloud, so
  *   every machine orders it by position; this machine stores the answer's members and round when the feed did not
  *   move meanwhile, and the membership record arrives with thread sync.
+ * - Move to thread (design 6.2): an agent's message in its home thread (a reply that named no thread lands there)
+ *   into a group thread the agent is a current member of, addressing only the members the user names. Cyboflow
+ *   cloud appends one new record there, sent by the agent and marked moved by the user, and re-checks the agent's
+ *   membership in the same step; the message stays in the home thread. Moving is a user act, so it opens a round.
  * - Continue (design 6.3): releases a paused thread by opening the next round, naming the round this machine shows
  *   so a second machine (or a retry under a new id) cannot open two; a thread shown neither paused nor holding
  *   anything is left alone. The desktop never computes the turn budget: rounds, turns used, the pause and what is
@@ -53,6 +57,7 @@ import {
 } from '../../../../../shared/types/relayProtocol';
 import {
   GROUP_THREAD_DISCLOSURE_VERSION,
+  THREAD_BAND_SEQUENCED,
   THREAD_JOIN_SHARE_OPTIONS,
   type AgentThreadContinueOutcome,
   type DeleteLedgerState,
@@ -106,7 +111,7 @@ export type ThreadManagementStore = Pick<
   PersistentAgentStore,
   | 'getThreadsFeedState' | 'getThreadRow' | 'getAgentRow' | 'applyThreadCreated' | 'applyThreadPatched'
   | 'recordThreadDeleteIssued' | 'listThreadDeleteLedgerRows' | 'listThreadMemberRows'
-  | 'applyThreadMembershipAnswer' | 'applyThreadRoundAnswer'
+  | 'applyThreadMembershipAnswer' | 'applyThreadRoundAnswer' | 'getThreadMessageRow'
 >;
 
 export interface ThreadManagementDeps {
@@ -131,6 +136,15 @@ export interface CreateThreadInput {
   threadId?: string;
   /** Required (= GROUP_THREAD_DISCLOSURE_VERSION) for several members. */
   acknowledgedGroupDisclosureVersion?: number;
+}
+
+export interface MoveToThreadInput {
+  /** The local id of the agent's message in its home thread. */
+  messageId: string;
+  /** The group thread to move it to. */
+  threadId: string;
+  /** Agent ids of the target's current members the moved message addresses (none = nobody). */
+  mentions: readonly string[];
 }
 
 export interface AddMemberInput {
@@ -360,6 +374,48 @@ export class ThreadManagement {
     const res = await this.send(expect, (e) => this.deps.transport.removeMember(thread.id, query(e), call));
     await this.deps.store.applyThreadMembershipAnswer(identity, expect.expectEpoch, res.thread, sentAt);
     this.deps.onChanged?.();
+  }
+
+  /**
+   * Move an agent's message from its home thread into a group thread it is a member of (see the module comment).
+   * Resolves with the record cyboflow cloud appended; the target thread's sync brings it to every machine that has
+   * the thread open.
+   */
+  async moveToThread(input: MoveToThreadInput): Promise<{ threadId: string; recordId: string }> {
+    const mentions = [...input.mentions];
+    if (!mentions.every(isAgentId) || new Set(mentions).size !== mentions.length || mentions.length > THREAD_MEMBERS_MAX) {
+      throw new InvalidAgentInputError('Mention each agent of the thread at most once.');
+    }
+    const { identity, call } = this.pin(false);
+    const source = this.deps.store.getThreadMessageRow(input.messageId);
+    if (!source) throw new ThreadNotWritableError('not_found');
+    const home = this.ownThread(source.thread_id, identity);
+    if (source.band !== THREAD_BAND_SEQUENCED || source.record_id === null || source.sender_kind !== 'agent'
+      || source.record_kind === 'system' || source.sender_agent_id !== home.id || home.is_home !== 1) {
+      throw new InvalidAgentInputError("Only an agent's message in its private thread can be moved.");
+    }
+    if (source.not_in_account === 1) throw new ThreadNotWritableError('not_in_account');
+    const target = this.groupThread(input.threadId, identity);
+    if (target.archived === 1) throw new ConnectorError('conflict', THREADS_ACTION_COPY.archived, { code: CODE.thread_archived });
+    const members = this.members(target.id);
+    if (!members.includes(home.id)) throw new ConnectorError('conflict', THREADS_ACTION_COPY.moveNotMember, { code: CODE.not_member });
+    if (!mentions.every((m) => members.includes(m))) throw new InvalidAgentInputError('Mention only agents in that thread.');
+    const recordId = source.record_id;
+    const expect = this.expectation(identity);
+    const clientOpId = this.opId('mv');
+    let res;
+    try {
+      res = await this.send(expect, (e) => this.deps.transport.moveRecord(target.id, { clientOpId, sourceRecordId: recordId, mentions, ...e }, call));
+    } catch (err) {
+      // The agent left the target meanwhile (another computer removed it): say what to do, and let the feed show it.
+      if (err instanceof ConnectorError && err.code === CODE.not_member) {
+        this.deps.onChanged?.();
+        throw new ConnectorError('conflict', THREADS_ACTION_COPY.moveNotMember, { code: CODE.not_member });
+      }
+      throw err;
+    }
+    this.deps.onChanged?.();
+    return { threadId: target.id, recordId: res.record.recordId };
   }
 
   /**

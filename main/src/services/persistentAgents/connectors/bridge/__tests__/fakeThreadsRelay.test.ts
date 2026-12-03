@@ -1005,7 +1005,18 @@ describe('fake thread store: group threads', () => {
       moved: { by: 'user', sourceRecordId: priv.message_id, sourceThreadId: A },
     });
     expect(acc.relay.deliveries(moved.record.recordId).map((d) => d.agentId)).toEqual([B]);
-    expect(acc.relay.records(A).at(-1)?.system).toEqual({ code: 'moved', recordId: moved.record.recordId, toThreadId: G });
+    // The source stays where it was; nothing is written to the home thread.
+    expect(acc.relay.records(A).map((r) => r.recordId)).toEqual([priv.message_id]);
+    // Moving is a user act: it opens a round, addressing only the members named (B has a free reply, A has none).
+    expect(acc.relay.summary(G)?.round).toMatchObject({ autoUsed: 0 });
+    acc.relay.vendorPost(B, { body: 'free for B', threadId: G });
+    acc.relay.vendorPost(A, { body: 'costs A one', threadId: G });
+    expect(acc.relay.summary(G)?.round.autoUsed).toBe(1);
+    // An expired source can no longer be moved.
+    const old = acc.relay.vendorPost(A, { body: 'about to expire' });
+    acc.relay.advance(THREAD_RECORD_TTL_MS + 1);
+    expect((await failure(acc.d1.moveRecord(G, { clientOpId: op('mv'), sourceRecordId: old.message_id, mentions: [], ...acc.w() })))
+      .hasCode(CODE.move_source_invalid)).toBe(true);
     const notMember = acc.relay.vendorPost(C, { body: 'c private' });
     expect((await failure(acc.d1.moveRecord(G, { clientOpId: op('mv'), sourceRecordId: notMember.message_id, mentions: [], ...acc.w() })))
       .hasCode(CODE.not_member)).toBe(true);

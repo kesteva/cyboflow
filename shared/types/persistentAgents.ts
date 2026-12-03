@@ -610,6 +610,11 @@ export interface ThreadMessageView {
   receipt: AgentThreadReceiptView | null;
   /** Present on a digest system record. */
   digest: AgentThreadDigestView | null;
+  /**
+   * "Move to thread…": for an agent's message in its own home thread that the account still holds, the group threads
+   * of this account the agent is a current member of (where the user can move it); [] for anything else.
+   */
+  moveTargetThreadIds: string[];
   /** Present on system records. */
   systemCode: ThreadSystemCode | null;
   system: ThreadSystemView | null;
@@ -729,6 +734,13 @@ export interface AgentThreadAddMemberInput {
 /** Remove a member from a group thread (a thread keeps at least one). */
 export interface AgentThreadRemoveMemberInput { threadId: string; agentId: string }
 /**
+ * "Move to thread…" (design 6.2): an agent's message in its home thread (messageId, a local message id) into a group
+ * thread the agent is a current member of, addressing only `mentions` (agent ids of the target's current members;
+ * none = nobody). Cyboflow cloud appends one new record there, sent by the agent and marked moved by the user; the
+ * message stays in the home thread. Moving opens a round in the target.
+ */
+export interface AgentThreadMoveInput { messageId: string; threadId: string; mentions: string[] }
+/**
  * Continue a paused thread: opens the next round, releasing what was held as a digest. continued is false (and no
  * request is made) when this machine shows the thread neither paused nor holding anything.
  */
@@ -811,6 +823,8 @@ export type OkResult = PersistentAgentsResult;
 export type CreateThreadResult = PersistentAgentsResult<{ threadId: string }>;
 export type DeleteThreadResult = PersistentAgentsResult<AgentThreadDeleteOutcome>;
 export type ContinueThreadResult = PersistentAgentsResult<AgentThreadContinueOutcome>;
+/** The record the move appended in the target thread. */
+export type MoveToThreadResult = PersistentAgentsResult<{ threadId: string; recordId: string }>;
 export type HistoryResult = PersistentAgentsResult<{ history: AgentThreadsHistoryView }>;
 export type DeleteHistoryResult = PersistentAgentsResult<{ opId: string; state: DeleteLedgerState }>;
 export type CredentialMutationResult = PersistentAgentsResult<{ credential: CredentialView }>;

@@ -643,12 +643,21 @@ export class PersistentAgentStore {
    * order key the screen sorts by (pre-cut-over rows, then sequenced records, then pending posts; a stopped
    * post frozen where it was).
    */
+  getThreadMessageRow(messageId: string): ThreadMessageRow | null {
+    return threadReads.getThreadMessageRow(this.core, messageId);
+  }
+
   getThreadMessagePage(threadId: string, before: string | null, limit: number): threadReads.ThreadMessagePage {
     return threadReads.getThreadMessagePage(this.core, threadId, before, limit);
   }
 
   listThreadDeliveryRows(recordIds: readonly string[]): DeliveryRow[] {
     return threadReads.listDeliveryRows(this.core, recordIds);
+  }
+
+  /** This account's group threads an agent's home-thread message can be moved to (it is a current member). */
+  listMoveTargetThreadIds(identity: ThreadsIdentity, agentId: string): string[] {
+    return threadReads.listMoveTargetThreadIds(this.core, identity, agentId);
   }
 
   /** The local message id of each record id this machine holds (a digest's links to the records it folds). */

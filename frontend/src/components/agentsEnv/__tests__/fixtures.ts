@@ -135,6 +135,7 @@ export function makeMessage(over: Partial<ThreadMessage> = {}): ThreadMessage {
     digested: false,
     receipt: null,
     digest: null,
+    moveTargetThreadIds: [],
     systemCode: null,
     system: null,
     movedByUser: false,

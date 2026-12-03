@@ -49,6 +49,8 @@ export const THREADS_ACTION_COPY = {
   homeThread: "An agent's private thread always has just that agent.",
   roundMoved: 'This thread was continued on another computer. Check it and try again.',
   archived: 'This thread is archived.',
+  moveSourceInvalid: 'This message can no longer be moved: it expired or was deleted.',
+  moveNotMember: 'This agent is not in that thread. Add it first, then move the message.',
 } as const;
 
 /** The fixed copy of the protocol error codes a user action names specifically. */
@@ -64,6 +66,7 @@ const MESSAGE_BY_CODE: ReadonlyArray<readonly [ThreadsErrorCode, string]> = [
   [CODE.home_thread, THREADS_ACTION_COPY.homeThread],
   [CODE.stale_round, THREADS_ACTION_COPY.roundMoved],
   [CODE.thread_archived, THREADS_ACTION_COPY.archived],
+  [CODE.move_source_invalid, THREADS_ACTION_COPY.moveSourceInvalid],
 ];
 
 export function threadsActionError(err: unknown): ConnectorError {
