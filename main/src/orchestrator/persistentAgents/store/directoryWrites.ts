@@ -14,6 +14,8 @@ import {
   THREADS_BIND_STATES,
   THREADS_CONNECTION_STATES,
   isAgentHandle,
+  isAgentId,
+  provisionalHandle,
   type DirectoryAgentView,
   type PairedClient,
   type ThreadsConnectionSummaryView,
@@ -25,6 +27,10 @@ import { MAX_ERROR_CHARS, a, mergeRemoteJson, type StoreCore } from './storeCore
 import { ensureHomeThreadInTxn } from './threadWrites';
 import { cut } from './sanitize';
 import { getAgentRow } from './reads';
+
+/** Shown on an adopted agent whose directory handle another agent on this machine already uses. */
+export const HANDLE_PLACEHOLDER_COPY =
+  'Another agent on this computer already uses this handle. Rename this agent to use it here.';
 
 /** Shown on an agent the directory registered under a provisional handle. */
 export const HANDLE_CONFLICT_COPY = 'Another agent in your account already uses this handle. Rename this agent to use it.';
@@ -97,14 +103,15 @@ export function writeDirectoryEntryInTxn(
             relay_handle = COALESCE(?, relay_handle),
             directory_state = CASE WHEN directory_state = 'adopted' THEN 'adopted' WHEN ? = 1 THEN 'handle_conflict'
                                    ELSE 'registered' END,
-            directory_error = CASE WHEN ? = 1 THEN ? ELSE NULL END,
+            directory_error = CASE WHEN ? = 1 THEN ? WHEN COALESCE(?, relay_handle) IS NOT handle THEN ? ELSE NULL END,
             registered_at = COALESCE(registered_at, ?), updated_at = ?
       WHERE id = ?`,
   ).run(
     identity.accountId, identity.origin,
     isGeneration(view.generation) ? view.generation : null, isGeneration(view.generation) ? view.generation : null,
     isAgentHandle(view.handle) ? view.handle : null,
-    conflict ? 1 : 0, conflict ? 1 : 0, HANDLE_CONFLICT_COPY, now, now, row.id,
+    conflict ? 1 : 0, conflict ? 1 : 0, HANDLE_CONFLICT_COPY,
+    isAgentHandle(view.handle) ? view.handle : null, HANDLE_PLACEHOLDER_COPY, now, now, row.id,
   );
   return true;
 }
@@ -238,4 +245,163 @@ export function mirrorConnectionSummaryInTxn(
     row.id,
   );
   return row.state !== 'verified' && state === 'verified' ? row.id : null;
+}
+
+// ---------------------------------------------------------------------------
+// Adoption, and changes other computers made
+// ---------------------------------------------------------------------------
+
+const RETIRED_REVOKE_STATE = `CASE WHEN remote_revoke_state IS NULL OR remote_revoke_state IN ('pending', 'gave_up')
+                                  THEN 'done' ELSE remote_revoke_state END`;
+
+/**
+ * A free local handle for an agent whose directory handle `requested` another local agent uses: the same
+ * `<handle>-<4 hex>` shape the directory uses for a provisional handle, the suffix seeded from the agent id so
+ * every replay picks the same one. Null when none is free (practically never).
+ */
+function placeholderHandle(core: StoreCore, requested: string, agentId: string): string | null {
+  const seed = Number.parseInt(agentId.replace(/-/g, '').slice(0, 4), 16) || 0;
+  for (let i = 0; i < 256; i++) {
+    const h = provisionalHandle(requested, ((seed + i) % 0x10000).toString(16).padStart(4, '0'));
+    if (!isHandleTakenLocally(core, h, null)) return h;
+  }
+  return null;
+}
+
+/** The local row state for a directory connection state. */
+function localState(s: unknown): string {
+  return isOneOf(THREADS_CONNECTION_STATES, s) ? s : 'pending';
+}
+
+/**
+ * A row that mirrors a connection of the account directory this machine did not create: no secret, no pairing,
+ * never pulled (remote_json.directoryMirror), the Bridge's record shape with what the directory says about it.
+ * Inserted current. Runs INSIDE the caller's transaction; returns the new row id.
+ */
+function insertMirrorConnectionInTxn(
+  core: StoreCore, identity: ThreadsIdentity, agentId: string, c: ThreadsConnectionSummaryView, now: string,
+): string {
+  const id = core.newId();
+  const transport = c.transport === 'relay-http' ? 'relay-http' : 'relay-mcp';
+  const state = localState(c.state);
+  const remote = {
+    v: 1, origin: identity.origin, accountId: identity.accountId, relayConnectionId: c.connectionId, transport, label: null,
+    mcpUrl: '', httpBase: '', pairingIssuedAt: null, pairedClient: pairedClientOf(c.pairedClient) ?? null,
+    pairCalledAt: isoOf(c.pairCalledAt), firstInboundAt: null, firstPickupAt: isoOf(c.lastPickupAt),
+    relayState: state === 'revoked' ? 'revoked' : 'active', directoryMirror: true,
+  };
+  core.stmt(
+    `INSERT INTO persistent_agent_connections
+       (id, agent_id, kind, connector_id, connector_version, transport, state, credential_id, capabilities_json, remote_id,
+        remote_json, is_current, generation, bind_state, verified_at, last_seen_at, created_at, updated_at)
+     VALUES (?, ?, 'bridge', 'bridge', 0, ?, ?, NULL, '{}', ?, ?, 1, 1, ?, ?, ?, ?, ?)`,
+  ).run(
+    id, agentId, transport, state, c.connectionId, JSON.stringify(remote),
+    isOneOf(THREADS_BIND_STATES, c.bindState) ? c.bindState : null, isoOf(c.verifiedAt),
+    laterIso(isoOf(c.lastVendorCallAt), isoOf(c.lastPickupAt)), now, now,
+  );
+  return id;
+}
+
+/**
+ * Adopt an agent another computer created: an agent row (directory_state 'adopted', the account stamp, the
+ * directory's generation and handle), a read-only mirror of its connection, and its home thread (thread id =
+ * agent id, so a replay never makes a second one). It needs no pairing and holds no secret. When its handle is
+ * taken by another agent on this machine it gets a placeholder handle and shows as needing a rename. Runs INSIDE
+ * the caller's transaction; returns false (nothing written) for a malformed entry.
+ */
+export function adoptAgentInTxn(core: StoreCore, identity: ThreadsIdentity, agent: DirectoryAgentView, now: string): boolean {
+  if (!isAgentId(agent.agentId) || !isAgentHandle(agent.handle) || typeof agent.vendor !== 'string') return false;
+  const taken = isHandleTakenLocally(core, agent.handle, null);
+  const handle = taken ? placeholderHandle(core, agent.handle, agent.agentId) : agent.handle;
+  if (handle === null) return false;
+  const name = typeof agent.name === 'string' && agent.name.trim() !== '' ? cut(agent.name.trim(), 80) ?? handle : handle;
+  const conflict = agent.handleConflict !== null && agent.handleConflict !== undefined;
+  const createdAt = isoOf(agent.createdAt) ?? now;
+  core.stmt(
+    `INSERT INTO persistent_agents
+       (id, handle, display_name, vendor, github_login, archived_at, created_at, updated_at, account_id, origin,
+        relay_generation, relay_handle, directory_state, directory_error, registered_at)
+     VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, 'adopted', ?, ?)`,
+  ).run(
+    agent.agentId, handle, name, cut(agent.vendor, 64) ?? 'other', agent.archived === true ? now : null, createdAt, now,
+    identity.accountId, identity.origin, isGeneration(agent.generation) ? agent.generation : null, agent.handle,
+    taken ? HANDLE_PLACEHOLDER_COPY : conflict ? HANDLE_CONFLICT_COPY : null, createdAt,
+  );
+  if (agent.connection && typeof agent.connection.connectionId === 'string' && agent.connection.connectionId !== '') {
+    insertMirrorConnectionInTxn(core, identity, agent.agentId, agent.connection, now);
+  }
+  ensureHomeThreadInTxn(core, agent.agentId, identity, now);
+  core.stmt(
+    `UPDATE persistent_agent_threads SET account_id = ?, origin = ?, updated_at = ?
+      WHERE id = ? AND account_id IS NULL AND origin IS NULL`,
+  ).run(identity.accountId, identity.origin, now, agent.agentId);
+  return true;
+}
+
+/**
+ * What another computer changed on an agent this machine has, INSIDE the caller's transaction. `before` is the
+ * row as it was before this report was written. A report a generation behind what is held changes nothing.
+ * - A rename made in the directory (its handle changed since the last report, with no conflict) is followed here
+ *   when the handle is free on this machine; otherwise the local handle stays and the agent shows as needing a
+ *   rename.
+ * - Archived in the directory: archived here. An adopted agent also follows a name change and an unarchive.
+ * - No connection (disconnected elsewhere): the current row is revoked, its remote revoke done.
+ * - Another connection is now the agent's (replaced elsewhere, or this machine's own replace whose answer was
+ *   lost): the current row is retired (revoked by the directory) and the row for that connection becomes current,
+ *   inserted as a mirror when this machine has none. The summary itself is mirrored afterwards.
+ */
+export function applyDirectoryChangesInTxn(
+  core: StoreCore, before: AgentRow, agent: DirectoryAgentView, now: string, identity: ThreadsIdentity,
+): void {
+  const held = typeof before.relay_generation === 'number' ? before.relay_generation : null;
+  if (held !== null && isGeneration(agent.generation) && agent.generation < held) return;
+  const adopted = before.directory_state === 'adopted';
+  const prevRelayHandle = before.relay_handle ?? null;
+  if (isAgentHandle(agent.handle) && (agent.handleConflict === null || agent.handleConflict === undefined)
+    && prevRelayHandle !== null && prevRelayHandle !== agent.handle && before.handle !== agent.handle
+    && !isHandleTakenLocally(core, agent.handle, before.id)) {
+    core.stmt('UPDATE persistent_agents SET handle = ?, directory_error = NULL, updated_at = ? WHERE id = ?')
+      .run(agent.handle, now, before.id);
+  }
+  if (adopted && typeof agent.name === 'string' && agent.name.trim() !== '') {
+    core.stmt('UPDATE persistent_agents SET display_name = ?, updated_at = ? WHERE id = ?').run(cut(agent.name.trim(), 80), now, before.id);
+  }
+  if (agent.archived === true) {
+    core.stmt('UPDATE persistent_agents SET archived_at = COALESCE(archived_at, ?), updated_at = ? WHERE id = ?').run(now, now, before.id);
+  } else if (adopted && agent.archived === false) {
+    core.stmt('UPDATE persistent_agents SET archived_at = NULL, updated_at = ? WHERE id = ?').run(now, before.id);
+  }
+  const cur = core.stmt('SELECT * FROM persistent_agent_connections WHERE agent_id = ? AND is_current = 1').get(before.id) as
+    ConnectionRow | undefined;
+  const c = agent.connection;
+  if (c === null) {
+    if (cur && cur.remote_id !== null) {
+      core.stmt(
+        `UPDATE persistent_agent_connections
+            SET state = 'revoked', remote_revoke_state = ${RETIRED_REVOKE_STATE}, remote_revoke_next_at = NULL,
+                remote_json = ?, updated_at = ?
+          WHERE id = ?`,
+      ).run(mergeRemoteJson(cur.remote_json, { relayState: 'revoked' }), now, cur.id);
+    }
+    return;
+  }
+  if (!c || typeof c.connectionId !== 'string' || c.connectionId === '' || cur?.remote_id === c.connectionId) return;
+  const known = core.stmt(
+    `SELECT * FROM persistent_agent_connections WHERE agent_id = ? AND remote_id = ? ORDER BY created_at DESC LIMIT 1`,
+  ).get(before.id, c.connectionId) as ConnectionRow | undefined;
+  // Retire before promoting (idx_pac_current).
+  core.stmt(
+    `UPDATE persistent_agent_connections
+        SET is_current = 0, replaced_at = COALESCE(replaced_at, ?), state = 'revoked',
+            remote_revoke_state = ${RETIRED_REVOKE_STATE}, remote_revoke_next_at = NULL, updated_at = ?
+      WHERE agent_id = ? AND is_current = 1`,
+  ).run(now, now, before.id);
+  if (known) {
+    core.stmt(
+      `UPDATE persistent_agent_connections SET is_current = 1, swap_state = NULL, swap_error = NULL, updated_at = ? WHERE id = ?`,
+    ).run(now, known.id);
+  } else {
+    insertMirrorConnectionInTxn(core, identity, before.id, c, now);
+  }
 }

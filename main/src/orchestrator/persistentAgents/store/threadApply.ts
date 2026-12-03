@@ -56,7 +56,12 @@ import {
 import { isValidLink, sanitizeInboundBody, sanitizeLinks } from './sanitize';
 import { threadEmit, type Emit, type StoreCore } from './storeCore';
 import { getThreadRow, listThreadRangeRows } from './threadReads';
-import { mirrorConnectionSummaryInTxn, writeDirectoryEntryInTxn } from './directoryWrites';
+import {
+  adoptAgentInTxn,
+  applyDirectoryChangesInTxn,
+  mirrorConnectionSummaryInTxn,
+  writeDirectoryEntryInTxn,
+} from './directoryWrites';
 
 // ---------------------------------------------------------------------------
 // Small pure helpers
@@ -416,25 +421,41 @@ export function applyReadMarkerInTxn(
 // ---------------------------------------------------------------------------
 
 /**
- * A directory entry for an agent this machine already has: stamp it with the account (when unstamped), mirror
- * its relay generation, the directory's handle and registration, and the summary of the connection the entry
- * names (state, verification, pairing facts, bind state). An agent this machine does not have is left alone
- * (adoption is a separate step); one stamped for another account too. A connection that became verified by
- * this report is added to `verified` (the swap and verification cue).
+ * One directory entry, applied on its own (a savepoint inside the caller's transaction, so a failure here never
+ * stalls the rest of a snapshot or feed page): an agent this machine does not have is adopted (adoptAgentInTxn);
+ * one it has is stamped with the account when unstamped, takes the directory's generation, handle and
+ * registration, follows what other computers changed (applyDirectoryChangesInTxn), and mirrors the summary of
+ * its connection (state, verification, pairing facts, bind state). An agent stamped for another account is left
+ * alone. A connection that became verified by this report is added to `verified` (the swap and verification cue).
+ * Returns whether anything was applied.
  */
 export function applyDirectoryAgentInTxn(
   core: StoreCore, identity: ThreadsIdentity, agent: DirectoryAgentView, now: string, verified?: string[],
 ): boolean {
   if (!isAgentId(agent.agentId)) return false;
-  const row = core.stmt('SELECT * FROM persistent_agents WHERE id = ?').get(agent.agentId) as AgentRow | undefined;
-  if (!row) return false;
-  if (!writeDirectoryEntryInTxn(core, identity, row, agent, msToIso(agent.createdAt) ?? now)) return false;
-  core.stmt('UPDATE persistent_agents SET updated_at = ? WHERE id = ?').run(now, agent.agentId);
-  if (agent.connection && typeof agent.connection === 'object') {
-    const became = mirrorConnectionSummaryInTxn(core, agent.agentId, agent.connection, now);
-    if (became !== null) verified?.push(became);
+  const found: string[] = [];
+  let applied: boolean;
+  try {
+    applied = core.nested(() => {
+      const row = core.stmt('SELECT * FROM persistent_agents WHERE id = ?').get(agent.agentId) as AgentRow | undefined;
+      if (!row) return adoptAgentInTxn(core, identity, agent, now);
+      if (!writeDirectoryEntryInTxn(core, identity, row, agent, msToIso(agent.createdAt) ?? now)) return false;
+      core.stmt('UPDATE persistent_agents SET updated_at = ? WHERE id = ?').run(now, agent.agentId);
+      applyDirectoryChangesInTxn(core, row, agent, now, identity);
+      if (agent.connection && typeof agent.connection === 'object') {
+        const became = mirrorConnectionSummaryInTxn(core, agent.agentId, agent.connection, now);
+        if (became !== null) found.push(became);
+      }
+      return true;
+    });
+  } catch (err) {
+    core.logger?.warn('[persistent-agents] a directory entry could not be applied; the rest of the page was', {
+      error: err instanceof Error ? err.name : 'unknown',
+    });
+    return false;
   }
-  return true;
+  if (applied) verified?.push(...found);
+  return applied;
 }
 
 // ---------------------------------------------------------------------------

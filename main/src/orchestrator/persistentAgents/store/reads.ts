@@ -178,6 +178,7 @@ export function listPumpTargets(core: StoreCore): PumpTargetRow[] {
        JOIN persistent_agents a ON a.id = c.agent_id
       WHERE c.connect_state IS NULL
         AND a.archived_at IS NULL
+        AND COALESCE(CASE WHEN json_valid(c.remote_json) THEN json_extract(c.remote_json, '$.directoryMirror') END, 0) != 1
         AND (
               ((c.is_current = 1 OR c.swap_state = 'awaiting_verify')
                 AND (c.state IN ('pending', 'verified', 'stale') OR (c.state = 'auth_failed' AND c.auth_retry_at IS NOT NULL)))
@@ -250,8 +251,9 @@ export function hasQueuedProbe(core: StoreCore, connectionId: string): boolean {
 
 export function listRevokeDue(core: StoreCore, nowIso: string): ConnectionRow[] {
   return core.stmt(
-    `SELECT * FROM persistent_agent_connections
+    `SELECT * FROM persistent_agent_connections c
       WHERE remote_revoke_state = 'pending' AND (remote_revoke_next_at IS NULL OR remote_revoke_next_at <= ?)
+        AND COALESCE(CASE WHEN json_valid(c.remote_json) THEN json_extract(c.remote_json, '$.directoryMirror') END, 0) != 1
       ORDER BY remote_revoke_next_at ASC`,
   ).all(nowIso) as ConnectionRow[];
 }
@@ -278,12 +280,18 @@ export function lastOutboundAtByAgent(core: StoreCore): Map<string, string> {
   return m;
 }
 
-/** The connector wiring's directory: live, non-revoked current or swap rows of one connector. */
+/**
+ * The connector wiring's directory: live, non-revoked current or swap rows of one connector. A row that only
+ * mirrors the account directory (an agent adopted from another computer, or a connection another computer
+ * installed) is never listed: this machine holds no mailbox for it. The pump and the protocol-1 revoke skip
+ * those rows too.
+ */
 export function listHandleRows(core: StoreCore, connectorId: string): ConnectionRow[] {
   return core.stmt(
     `SELECT c.* FROM persistent_agent_connections c JOIN persistent_agents a ON a.id = c.agent_id
       WHERE c.connector_id = ? AND c.connect_state IS NULL AND a.archived_at IS NULL AND c.state != 'revoked'
         AND (c.is_current = 1 OR c.swap_state IS NOT NULL)
+        AND COALESCE(CASE WHEN json_valid(c.remote_json) THEN json_extract(c.remote_json, '$.directoryMirror') END, 0) != 1
       ORDER BY c.created_at ASC`,
   ).all(connectorId) as ConnectionRow[];
 }

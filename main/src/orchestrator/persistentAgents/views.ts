@@ -159,8 +159,9 @@ export function buildConnectionView(conn: ConnectionRow, ctx: ConnectionViewCont
       availability = DISABLED_AVAILABILITY;
     }
   }
-  const mcpUrl = typeof remote.mcpUrl === 'string' ? remote.mcpUrl : null;
-  const httpBase = typeof remote.httpBase === 'string' ? remote.httpBase : null;
+  // A connection mirrored from the account directory has no endpoints here (the directory does not carry them).
+  const mcpUrl = typeof remote.mcpUrl === 'string' && remote.mcpUrl !== '' ? remote.mcpUrl : null;
+  const httpBase = typeof remote.httpBase === 'string' && remote.httpBase !== '' ? remote.httpBase : null;
   const revokeState = toRemoteRevokeState(conn.remote_revoke_state);
   return {
     id: conn.id,

@@ -97,8 +97,10 @@ describe('directory connection summary mirror', () => {
     expect(store.getAgentRow(AGENT_A)?.relay_generation).toBe(4);
   });
 
-  it('a summary naming a connection this machine has no row for changes nothing here', async () => {
-    await applySnapshot(conn({ connectionId: 'c_unknown', state: 'verified' }));
-    expect(row().state).toBe('pending');
+  it('a summary naming another connection mirrors it as the current one; the summary of the old one is not applied to it', async () => {
+    await applySnapshot(conn({ connectionId: 'c_unknown', state: 'verified', verifiedAt: NOW_MS }));
+    expect([row().state, row().is_current, row().verified_at]).toEqual(['revoked', 0, null]);
+    const mirror = store.getCurrentConnection(AGENT_A)!;
+    expect([mirror.remote_id, mirror.state]).toEqual(['c_unknown', 'verified']);
   });
 });

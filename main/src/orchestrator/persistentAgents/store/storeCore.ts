@@ -112,6 +112,14 @@ export class StoreCore {
     }) as Promise<T>;
   }
 
+  /**
+   * Run `fn` INSIDE the current write's transaction as a savepoint: when it throws, only its own changes are
+   * rolled back and the error is rethrown to the caller, which may carry on with the rest of its transaction.
+   */
+  nested<T>(fn: () => T): T {
+    return (this.db.transaction(fn) as () => T)();
+  }
+
   fire(e: Emit): void {
     try {
       if (e.t === 'a') emitPersistentAgentsChanged(e.ev);

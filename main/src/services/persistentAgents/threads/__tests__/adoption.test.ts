@@ -1,0 +1,214 @@
+/**
+ * Directory adoption and other-machine directory changes, on two machines signed in to one account against the
+ * in-memory thread store double: machine B adopts an agent created on A (no pairing, no secret, a read-only
+ * mirror of its connection), posts to its home thread, runs lifecycle operations, and follows what A changes;
+ * a local handle collision gets a placeholder handle; one entry that cannot be applied never stalls the feed.
+ */
+import { afterEach, describe, expect, it } from 'vitest';
+import { agentHandleConflict } from '../../../../orchestrator/persistentAgents/rows';
+import { FakeThreadsRelay } from '../../connectors/bridge/__tests__/fakeThreadsRelay';
+import { AgentLifecycle } from '../agentLifecycle';
+import { DirectorySync } from '../directorySync';
+import {
+  SharedClock, makeMachine, op, seedLocalAgent, uuidIds, type Machine,
+} from './threadsHarness';
+
+const machines: Machine[] = [];
+afterEach(() => {
+  for (const m of machines.splice(0)) {
+    m.feed.stop();
+    m.outbox.stop();
+    m.raw.close();
+  }
+});
+
+function lifecycleOf(m: Machine, clock: SharedClock, relay: FakeThreadsRelay): AgentLifecycle {
+  return new AgentLifecycle({
+    store: m.store,
+    transport: m.transport,
+    revokeUnregistered: async (id) => {
+      const row = m.store.getConnectionRow(id);
+      if (row?.remote_id) relay.v1Revoke(row.remote_id);
+      await m.store.recordRemoteRevoke(id, { ok: true });
+    },
+    isRunning: () => true,
+    isThreadsKilled: () => false,
+    now: clock.now,
+    logger: m.logger,
+    captureSeamError: (seam, err) => { m.seamErrors.push({ seam, err }); },
+  });
+}
+
+function directoryOf(m: Machine): DirectorySync {
+  return new DirectorySync({
+    store: m.store, transport: m.transport, isRunning: () => true, isThreadsKilled: () => false, logger: m.logger,
+    captureSeamError: () => undefined,
+  });
+}
+
+async function twoMachines() {
+  const relay = new FakeThreadsRelay();
+  const clock = new SharedClock(relay);
+  const a = makeMachine(relay, clock, { name: 'a', newId: uuidIds() });
+  const b = makeMachine(relay, clock, { name: 'b', newId: uuidIds() });
+  machines.push(a, b);
+  a.feed.start();
+  b.feed.start();
+  return { relay, clock, a, b };
+}
+
+/** An agent created on A, registered and bound (as A's connect and cut-over leave it). */
+async function agentOnA(relay: FakeThreadsRelay, a: Machine, displayName = 'Muse') {
+  const agent = await seedLocalAgent(a, relay, { displayName });
+  await directoryOf(a).registerPending();
+  await a.device.bindAgent(agent.agentId, { clientOpId: op('bind'), expectGeneration: 1 });
+  return agent;
+}
+
+const count = (m: Machine, sql: string, ...p: unknown[]): number => (m.raw.prepare(sql).get(...p) as { n: number }).n;
+
+describe('directory adoption', () => {
+  it('machine B adopts an agent created on A: a read-only mirror, no pairing, no secret, its home thread', async () => {
+    const { relay, a, b } = await twoMachines();
+    const agent = await agentOnA(relay, a);
+    await b.feed.runNow();
+    const row = b.store.getAgentRow(agent.agentId)!;
+    expect(row).toMatchObject({
+      handle: 'muse', display_name: 'Muse', directory_state: 'adopted', relay_generation: 1, relay_handle: 'muse',
+      account_id: relay.accountId, origin: relay.origin, directory_error: null,
+    });
+    const conn = b.store.getCurrentConnection(agent.agentId)!;
+    expect(conn).toMatchObject({ kind: 'bridge', connector_id: 'bridge', remote_id: agent.relayConnectionId, credential_id: null, bind_state: 'bound' });
+    expect(JSON.parse(conn.remote_json ?? '{}')).toMatchObject({ directoryMirror: true, relayConnectionId: agent.relayConnectionId, accountId: relay.accountId });
+    // Never pulled, never handed to the connector: this machine holds no mailbox for it.
+    expect(b.store.listPumpTargets()).toEqual([]);
+    expect(b.store.listHandleRows('bridge')).toEqual([]);
+    expect(b.store.getThreadRow(agent.agentId)).toMatchObject({ is_home: 1, home_agent_id: agent.agentId, account_id: relay.accountId });
+  });
+
+  it('B can post to the adopted agent\'s home thread', async () => {
+    const { relay, a, b } = await twoMachines();
+    const agent = await agentOnA(relay, a);
+    await b.feed.runNow();
+    await b.store.enqueueThreadPost(b.identity, agent.agentId, { body: 'from b' });
+    b.outbox.start();
+    expect(await b.outbox.runNow()).toEqual({ outcome: 'idle', sent: 1 });
+    expect(relay.records(agent.agentId).filter((r) => r.sender.kind === 'user').map((r) => r.body)).toEqual(['from b']);
+  });
+
+  it('a replay never makes a second agent, home thread or current connection', async () => {
+    const { relay, a, b } = await twoMachines();
+    const agent = await agentOnA(relay, a);
+    await b.feed.runNow();
+    await b.store.dropThreadsFeedCursor(b.identity, 'test resync');
+    await b.feed.runNow();
+    await a.device.patchAgent(agent.agentId, { clientOpId: op('pa'), name: 'Muse Two' });
+    await b.feed.runNow();
+    expect(count(b, 'SELECT COUNT(*) AS n FROM persistent_agents WHERE id = ?', agent.agentId)).toBe(1);
+    expect(count(b, 'SELECT COUNT(*) AS n FROM persistent_agent_threads WHERE home_agent_id = ?', agent.agentId)).toBe(1);
+    expect(count(b, 'SELECT COUNT(*) AS n FROM persistent_agent_connections WHERE agent_id = ?', agent.agentId)).toBe(1);
+    expect(b.store.getAgentRow(agent.agentId)?.display_name).toBe('Muse Two');
+  });
+
+  it('a local handle collision yields a placeholder that needs a rename; renaming it renames it everywhere', async () => {
+    const { relay, a, b } = await twoMachines();
+    // B already uses "muse" for an agent of another account.
+    await seedLocalAgent(b, relay, { displayName: 'Muse', accountId: 'acct_other' });
+    const agent = await agentOnA(relay, a);
+    await b.feed.runNow();
+    const row = b.store.getAgentRow(agent.agentId)!;
+    expect(row.handle).toMatch(/^muse-[0-9a-f]{4}$/);
+    expect(row.relay_handle).toBe('muse');
+    expect(row.directory_state).toBe('adopted');
+    expect(agentHandleConflict(row)).toBe(true);
+    expect(row.directory_error).toMatch(/Rename/);
+    // A later report keeps the placeholder and its reason.
+    await a.device.patchAgent(agent.agentId, { clientOpId: op('pa'), name: 'Muse!' });
+    await b.feed.runNow();
+    expect(b.store.getAgentRow(agent.agentId)).toMatchObject({ handle: row.handle, directory_error: row.directory_error });
+    // Rename to use, on B: the directory takes the new handle and A follows it.
+    await directoryOf(b).renameAgent(agent.agentId, 'muse-b');
+    expect(agentHandleConflict(b.store.getAgentRow(agent.agentId)!)).toBe(false);
+    await a.feed.runNow();
+    expect(a.store.getAgentRow(agent.agentId)).toMatchObject({ handle: 'muse-b', relay_handle: 'muse-b' });
+  });
+
+  it('a provisional handle from registration is never followed on its own', async () => {
+    const { relay, a, b } = await twoMachines();
+    const theirs = await agentOnA(relay, b, 'Muse');
+    const ours = await agentOnA(relay, a, 'Muse');
+    await a.feed.runNow();
+    const row = a.store.getAgentRow(ours.agentId)!;
+    expect(row.handle).toBe('muse');
+    expect(row.relay_handle).toMatch(/^muse-[0-9a-f]{4}$/);
+    expect(row.directory_state).toBe('handle_conflict');
+    // The other machine's agent was adopted here under a placeholder: "muse" is ours locally.
+    expect(a.store.getAgentRow(theirs.agentId)?.handle).toMatch(/^muse-[0-9a-f]{4}$/);
+  });
+
+  it('a disconnect on A shows revoked on B; a replace on A switches B to a mirror of the new connection', async () => {
+    const { relay, clock, a, b } = await twoMachines();
+    const first = await agentOnA(relay, a, 'First');
+    const second = await agentOnA(relay, a, 'Second');
+    await b.feed.runNow();
+    const la = lifecycleOf(a, clock, relay);
+    await la.disconnect(first.agentId);
+    const next = relay.createConnection();
+    await a.device.replaceAgent(second.agentId, { clientOpId: op('re'), expectGeneration: 1, newConnectionId: next });
+    await b.feed.runNow();
+    const gone = b.store.getCurrentConnection(first.agentId)!;
+    expect([gone.state, gone.remote_revoke_state]).toEqual(['revoked', 'done']);
+    const cur = b.store.getCurrentConnection(second.agentId)!;
+    expect([cur.remote_id, cur.is_current]).toEqual([next, 1]);
+    expect(count(b, 'SELECT COUNT(*) AS n FROM persistent_agent_connections WHERE agent_id = ? AND is_current = 1', second.agentId)).toBe(1);
+    const old = b.raw.prepare('SELECT state, is_current FROM persistent_agent_connections WHERE remote_id = ?').get(second.relayConnectionId);
+    expect(old).toEqual({ state: 'revoked', is_current: 0 });
+    expect(b.store.getAgentRow(second.agentId)?.relay_generation).toBe(2);
+  });
+
+  it('lifecycle operations work from the adopting machine', async () => {
+    const { relay, clock, a, b } = await twoMachines();
+    const agent = await agentOnA(relay, a);
+    await b.feed.runNow();
+    const lb = lifecycleOf(b, clock, relay);
+    const probe = await lb.probe(agent.agentId);
+    expect(probe.probeId).toMatch(/^pb_/);
+    relay.vendorRead(agent.agentId);
+    await b.feed.runNow();
+    expect(b.store.getCurrentConnection(agent.agentId)?.state).toBe('verified');
+    const repaired = await lb.repair(agent.agentId);
+    expect(repaired.generation).toBe(2);
+    await a.feed.runNow();
+    expect(a.store.getAgentRow(agent.agentId)?.relay_generation).toBe(2);
+    expect(a.store.getCurrentConnection(agent.agentId)?.state).toBe('pending');
+    expect((await lb.disconnect(agent.agentId)).remoteRevoke).toBe('done');
+    await a.feed.runNow();
+    expect(a.store.getCurrentConnection(agent.agentId)?.state).toBe('revoked');
+  });
+
+  it('an archive on another machine reaches B', async () => {
+    const { relay, a, b } = await twoMachines();
+    const agent = await agentOnA(relay, a);
+    await b.feed.runNow();
+    await a.device.patchAgent(agent.agentId, { clientOpId: op('pa'), archived: true });
+    await b.feed.runNow();
+    expect(b.store.getAgentRow(agent.agentId)?.archived_at).not.toBeNull();
+  });
+
+  it('one entry that cannot be applied never stalls the feed; it is adopted once it can be', async () => {
+    const { relay, a, b } = await twoMachines();
+    const bad = await agentOnA(relay, a, 'Bad');
+    const good = await agentOnA(relay, a, 'Good');
+    b.raw.exec(`CREATE TRIGGER refuse_bad BEFORE INSERT ON persistent_agents WHEN NEW.id = '${bad.agentId}'
+                BEGIN SELECT RAISE(ABORT, 'refused'); END;`);
+    expect(await b.feed.runNow()).toMatchObject({ outcome: 'synced' });
+    expect(b.store.getAgentRow(good.agentId)?.directory_state).toBe('adopted');
+    expect(b.store.getAgentRow(bad.agentId)).toBeNull();
+    expect(count(b, 'SELECT COUNT(*) AS n FROM persistent_agent_connections WHERE agent_id = ?', bad.agentId)).toBe(0);
+    expect(b.store.getThreadsFeedState(b.identity)?.cursor).not.toBeNull();
+    b.raw.exec('DROP TRIGGER refuse_bad');
+    await a.device.patchAgent(bad.agentId, { clientOpId: op('pa'), name: 'Bad, fixed' });
+    await b.feed.runNow();
+    expect(b.store.getAgentRow(bad.agentId)).toMatchObject({ directory_state: 'adopted', display_name: 'Bad, fixed' });
+  });
+});

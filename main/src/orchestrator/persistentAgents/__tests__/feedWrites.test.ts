@@ -239,7 +239,8 @@ describe('applyThreadsSnapshot', () => {
     expect(raw.prepare('SELECT bind_state FROM persistent_agent_connections WHERE id = ?').get('c1')).toEqual({ bind_state: 'bound' });
     expect(raw.prepare('SELECT account_id, relay_generation FROM persistent_agents WHERE id = ?').get(AGENT_B))
       .toEqual({ account_id: 'acct-2', relay_generation: null });
-    expect(raw.prepare('SELECT COUNT(*) AS n FROM persistent_agents WHERE id = ?').get(unknown)).toEqual({ n: 0 });
+    // An agent this machine does not have is adopted (adoption.test.ts has the rules).
+    expect(raw.prepare('SELECT directory_state FROM persistent_agents WHERE id = ?').get(unknown)).toEqual({ directory_state: 'adopted' });
   });
 
   it("another account's thread row is never overwritten", async () => {
