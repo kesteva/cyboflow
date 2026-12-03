@@ -78,7 +78,8 @@ export function PersistentAgentThreadView({
   const inHistory = anchorIndex >= 0;
   const win = computeRenderWindow(messages, inHistory ? { mode: 'history', startIndex: anchorIndex } : { mode: 'latest' });
   const shown = win.shown;
-  const timeline = buildTimeline(shown, thread?.gaps ?? [], { firstShownIsOldest: win.hiddenAbove === 0 });
+  // Gaps above the first shown message belong to it only when nothing older is left to show or load.
+  const timeline = buildTimeline(shown, thread?.gaps ?? [], { firstShownIsOldest: win.hiddenAbove === 0 && thread?.hasMore !== true });
   let latestOtherId: string | null = null;
   for (let i = messages.length - 1; i >= 0; i--) {
     // Anything not written by the user counts: an agent's reply, a note from the relay.

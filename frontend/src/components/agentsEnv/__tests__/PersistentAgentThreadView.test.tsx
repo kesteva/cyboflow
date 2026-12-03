@@ -578,6 +578,14 @@ describe('PersistentAgentThreadView', () => {
       expect(rows.map((r) => r.getAttribute('data-gap-reason'))).toEqual(['deleted', 'expired', 'unreadable']);
     });
 
+    it('a gap below the loaded messages is not drawn above them while older messages are still to load', async () => {
+      getThreadQuery.mockResolvedValue(page([mk(161), mk(162)], { hasMore: true, gaps: [{ fromSeq: 1, toSeq: 10, reason: 'expired' }] }));
+      await mount();
+      await screen.findByText('body 162');
+      // Messages 11..160 lie between the gap and the first loaded message: the gap row waits until they are loaded.
+      expect(screen.queryByTestId('thread-gap-row')).toBeNull();
+    });
+
     it('shows the not-kept note only when the account says so and nothing older can be loaded', async () => {
       getThreadQuery.mockResolvedValue(page([mk(5)], { earlierNotKept: true }));
       const first = await mount();
