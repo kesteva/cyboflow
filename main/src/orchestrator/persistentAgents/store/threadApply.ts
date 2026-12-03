@@ -259,6 +259,12 @@ export function applyThreadSummaryInTxn(
     core.logger?.warn('[persistent-agents] ignored a thread summary for a thread of another account');
     return null;
   }
+  if (existing && existing.deleted_at !== null && threadDeleteOwedInTxn(core, identity, id, opts.accountEpoch)) {
+    // This machine deleted the thread and its ledger still owes the account that delete (a server restore brought
+    // the thread back; the delete runner re-sends it with its original bound). It stays deleted here meanwhile:
+    // its content is not fetched again and nothing can be posted to it.
+    return { row: existing, deletedMessageIds: [], leftBehindMessageIds: [] };
+  }
   const head = isPosition(s.head) ? s.head : null;
   const cleared = maxWriteOrder(existing ? threadClearedThrough(existing) : null, isPosition(s.clearedThrough) ? s.clearedThrough : null);
   const reported = isPosition(s.readThrough) ? s.readThrough : null;
@@ -308,6 +314,20 @@ export function applyThreadSummaryInTxn(
   const row = getThreadRow(core, id);
   if (!row) throw new Error('thread upsert produced no row');
   return { row, deletedMessageIds, leftBehindMessageIds };
+}
+
+/**
+ * This machine's delete ledger holds a "Delete thread everywhere" for `threadId` that the account at epoch
+ * `accountEpoch` may not have yet: not refused, and either not finished or last accepted under an older epoch (a
+ * server restore since; the delete runner replays it).
+ */
+function threadDeleteOwedInTxn(core: StoreCore, identity: ThreadsIdentity, threadId: string, accountEpoch: number): boolean {
+  return core.stmt(
+    `SELECT 1 FROM persistent_agent_delete_ledger
+      WHERE origin = ? AND account_id = ? AND thread_id = ? AND kind = 'delete_thread' AND state != 'refused'
+        AND (state != 'done' OR sent_epoch IS NULL OR sent_epoch < ?)
+      LIMIT 1`,
+  ).get(identity.origin, identity.accountId, threadId, accountEpoch) !== undefined;
 }
 
 export function replaceMembersInTxn(

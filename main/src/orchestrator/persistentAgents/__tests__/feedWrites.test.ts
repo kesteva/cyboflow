@@ -191,6 +191,25 @@ describe('applyThreadsSnapshot', () => {
     expect(store.listThreadRows(IDENTITY).map((t) => t.id)).toEqual([G3]);
   });
 
+  it('a restore brings back a thread this machine deleted: it stays deleted while the ledger owes the account the delete', async () => {
+    await store.applyThreadsSnapshot(IDENTITY, snapshot(1, 1, { threads: [summary(G1), summary(G2)] }), { cursor: null });
+    // Both deleted here; only G1's delete is in this machine's ledger (accepted and finished under epoch 1).
+    await store.recordThreadDeleteIssued(IDENTITY, { opId: 'del-g1', kind: 'delete_thread', threadId: G1 });
+    await store.recordThreadDeleteAccepted(IDENTITY, { opId: 'del-g1', bound: { kind: 'delete_thread', threadId: G1, through: { epoch: 1, seq: 0 } }, state: 'done', repeat: false }, 1);
+    await store.applyThreadsSnapshot(IDENTITY, snapshot(1, 2, { threads: [], deletedThreadIds: [G1, G2] }), { cursor: cursor(1, 1) });
+    expect([thread(G1).deleted_at, thread(G2).deleted_at]).toEqual([NOW, NOW]);
+    // Epoch 2 brings both back. G1 stays deleted (the delete runner re-sends it); G2 is the account's again.
+    await store.applyThreadsSnapshot(IDENTITY, snapshot(2, 1, { threads: [summary(G1), summary(G2)] }), { cursor: cursor(1, 2) });
+    expect(thread(G1)).toMatchObject({ deleted_at: NOW, not_in_account: 0 });
+    expect(thread(G2).deleted_at).toBeNull();
+    // Once the replay is accepted under epoch 2 and finished, a summary of a thread that survived it applies again.
+    await store.recordThreadDeleteAccepted(IDENTITY, { opId: 'del-g1', bound: { kind: 'delete_thread', threadId: G1, through: { epoch: 1, seq: 0 } }, state: 'done', repeat: true }, 2);
+    await store.applyThreadsFeedPage(IDENTITY, {
+      cursor: cursor(2, 2), more: false, rows: [{ type: 'thread', changeSeq: 2, thread: summary(G1, { title: 'Kept' }) }],
+    }, { cursor: cursor(2, 1) });
+    expect(thread(G1)).toMatchObject({ deleted_at: null, title: 'Kept' });
+  });
+
   it('a missing home thread is never deleted: left alone while its agent is unregistered, marked after a restore once registered', async () => {
     insertAgent(AGENT_A, { directoryState: 'local' });
     insertAgent(AGENT_B, { directoryState: 'registered' });
