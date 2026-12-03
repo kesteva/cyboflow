@@ -80,6 +80,7 @@ import { THREADS_ACTION_COPY, acceptedEarlier, threadsActionError } from './thre
 import { pinnedTo, storeIdentity, threadsWorkGate } from './threadsWork';
 
 /** Control characters (C0 and DEL): cyboflow cloud refuses a title that holds one. */
+// eslint-disable-next-line no-control-regex
 const TITLE_CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/;
 
 /** Why cyboflow cloud would refuse this thread title (null when it takes it): its length or a control character. */

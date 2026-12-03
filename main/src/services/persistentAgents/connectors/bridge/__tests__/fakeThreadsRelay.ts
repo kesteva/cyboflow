@@ -422,9 +422,12 @@ function fail<C extends ThreadsErrorCode>(code: C, details?: Partial<ThreadsErro
   });
 }
 
+// eslint-disable-next-line no-control-regex
+const TITLE_CONTROL_RE = /[\u0000-\u001f\u007f]/;
+
 /** A title the relay takes: a string of at most THREAD_TITLE_MAX_CHARS characters, no control characters. */
 function isTitle(v: unknown): v is string {
-  return typeof v === 'string' && v.length <= THREAD_TITLE_MAX_CHARS && !/[\u0000-\u001f\u007f]/.test(v);
+  return typeof v === 'string' && v.length <= THREAD_TITLE_MAX_CHARS && !TITLE_CONTROL_RE.test(v);
 }
 
 function invalid(field: string): never {
