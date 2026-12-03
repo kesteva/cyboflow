@@ -9,7 +9,8 @@
  *   into the agent's home thread as pre-cut-over rows (band 0), keyed by the envelope id, so the user still sees
  *   replies and nothing is acknowledged or destroyed. A row that a cut-over import already brought (its record
  *   names the same envelope in importedFrom) is not mirrored again; an import that arrives later is matched to
- *   the mirrored row (threadApply). Receipts land on the pre-cut-over outbound row they name.
+ *   the mirrored row (threadApply). Receipts land on the pre-cut-over outbound row they name. The pull's
+ *   activity, delivery hints and usage are stored as before the cut-over (events and usage tables).
  * - Before the bind, every ambiguous pre-thread send is settled: found by the protocol-1 reconcile (it is on
  *   the mailbox, awaiting import), or else re-posted under its old id when younger than the mailbox's 7-day
  *   retention, or shown failed with Resend.
@@ -22,8 +23,10 @@ import {
   type ThreadsBindState,
 } from '../../../../../shared/types/relayProtocol';
 import {
+  ACTIVITY_TYPES,
   MESSAGE_KINDS,
   REMOTE_STATUSES,
+  USAGE_COVERAGES,
   THREAD_BAND_LEGACY,
   THREAD_BAND_PENDING,
   VERIFIED_FLAGS,
@@ -43,7 +46,7 @@ import {
   type ThreadsIdentity,
 } from '../rows';
 import { MAX_ERROR_CHARS, THREADS_QUEUE, a, mergeRemoteJson, threadEmit, type Emit, type StoreCore } from './storeCore';
-import { cut, intOrNull, isValidLink, normalizeIso, sanitizeInboundBody, sanitizeLinks } from './sanitize';
+import { cut, finiteOrNull, intOrNull, isValidLink, normalizeIso, sanitizeInboundBody, sanitizeLinks } from './sanitize';
 import { getAgentRow, getConnectionRow, queueKeyForConnection, requireConnection } from './reads';
 import { getThreadMessageRow, getThreadRow } from './threadReads';
 import { ensureHomeThreadInTxn, nextLegacyOrderKey } from './threadWrites';
@@ -115,6 +118,7 @@ export function applyLegacyPull(
     const inserted: string[] = [];
     let unread = false;
     let evidence = false;
+    let deliveryReportInserted = false;
     const held = core.stmt(
       `SELECT 1 FROM persistent_agent_thread_messages
         WHERE thread_id = ? AND (legacy_remote_event_id = ? OR imported_from = ?) LIMIT 1`,
@@ -147,6 +151,7 @@ export function applyLegacyPull(
       inserted.push(id);
       if (author !== 'local') evidence = true;
       if (author === 'agent' && (kind === 'text' || kind === 'delivery_report')) unread = true;
+      if (kind === 'delivery_report') deliveryReportInserted = true;
     }
 
     const receiptIds: string[] = [];
@@ -169,15 +174,30 @@ export function applyLegacyPull(
     }
     if (receiptIds.length > 0) evidence = true;
 
+    // Activity, delivery hints and usage: connection facts, not thread content, kept as before the cut-over
+    // (persistent_agent_events / persistent_agent_usage), so the agent's activity and usage stay current.
+    const activityInserted = insertActivity(core, agent.id, connectionId, batch, now);
+    if (activityInserted > 0) evidence = true;
+    const validHints = insertDeliveryHints(core, agent.id, connectionId, batch, now);
+    const usageReplaced = replaceUsage(core, agent.id, connectionId, batch, now);
+
     const emits: Emit[] = [];
     const touched = [...inserted, ...receiptIds];
     if (touched.length > 0) emits.push(threadEmit(thread, 'messages', touched));
+    if (activityInserted > 0) emits.push(threadEmit(thread, 'activity', []));
+    if (usageReplaced > 0) emits.push(threadEmit(thread, 'usage', []));
     if (unread) emits.push(a('unread', agent.id));
-    const result: ApplyInboundResult = { ...base, insertedMessageIds: inserted, receiptsApplied: receiptIds.length, evidence };
+    const result: ApplyInboundResult = {
+      ...base, insertedMessageIds: inserted, receiptsApplied: receiptIds.length, activityInserted, usageReplaced, evidence,
+    };
     if (fenced) return { result, emits };
 
-    // The connection's facts (a Bridge connection is verified only by what the connector observed).
+    // The connection's facts (a Bridge connection is verified only by what the connector observed; delivery,
+    // activity and usage are observed from what this pull stored).
     const observedNow = new Set<VerifiedFlag>((batch.observed ?? []).filter((f) => isOneOf(VERIFIED_FLAGS, f)));
+    if (deliveryReportInserted || validHints > 0) observedNow.add('delivery');
+    if (activityInserted > 0) observedNow.add('activity');
+    if (usageReplaced > 0) observedNow.add('usage');
     const caps = parseCapabilities(conn.capabilities_json);
     const observedAdded: VerifiedFlag[] = [];
     for (const f of observedNow) {
@@ -236,6 +256,85 @@ export function applyLegacyPull(
       emits,
     };
   });
+}
+
+const MAX_SUMMARY_CHARS = 500;
+const MAX_PAYLOAD_BYTES = 16_384;
+const PAYLOAD_PREVIEW_CHARS = 16_000;
+
+/** A pull's activity events (deduped on the connection and the remote event id). Returns how many were new. */
+function insertActivity(core: StoreCore, agentId: string, connectionId: string, batch: InboundBatch, now: string): number {
+  let n = 0;
+  for (const ev of batch.activity ?? []) {
+    if (typeof ev.remoteEventId !== 'string' || ev.remoteEventId === '') continue;
+    let payload: string | null = null;
+    if (ev.payload !== undefined) {
+      try {
+        payload = JSON.stringify(ev.payload) ?? null;
+      } catch {
+        payload = null;
+      }
+      if (payload !== null && Buffer.byteLength(payload, 'utf8') > MAX_PAYLOAD_BYTES) {
+        payload = JSON.stringify({ truncated: true, preview: payload.slice(0, PAYLOAD_PREVIEW_CHARS) });
+      }
+    }
+    n += core.stmt(
+      `INSERT INTO persistent_agent_events (id, agent_id, connection_id, remote_event_id, remote_scope,
+         type, summary, payload_json, occurred_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(connection_id, remote_event_id) DO NOTHING`,
+    ).run(
+      core.newId(), agentId, connectionId, ev.remoteEventId, typeof ev.remoteScope === 'string' ? ev.remoteScope : null,
+      isOneOf(ACTIVITY_TYPES, ev.type) ? ev.type : 'unknown',
+      typeof ev.summary === 'string' ? cut(sanitizeInboundBody(ev.summary), MAX_SUMMARY_CHARS) : null,
+      payload, normalizeIso(ev.occurredAt, now), now,
+    ).changes;
+  }
+  return n;
+}
+
+/** A pull's delivery hints (a PR a delivery report or the activity named). Returns how many were valid. */
+function insertDeliveryHints(core: StoreCore, agentId: string, connectionId: string, batch: InboundBatch, now: string): number {
+  let valid = 0;
+  for (const h of batch.deliveryHints ?? []) {
+    if (!isValidLink(h.prUrl) || typeof h.remoteEventId !== 'string' || h.remoteEventId === '') continue;
+    valid += 1;
+    core.stmt(
+      `INSERT INTO persistent_agent_events (id, agent_id, connection_id, remote_event_id, remote_scope,
+         type, summary, payload_json, occurred_at, created_at)
+       VALUES (?, ?, ?, ?, NULL, 'delivery_hint', NULL, ?, ?, ?)
+       ON CONFLICT(connection_id, remote_event_id) DO NOTHING`,
+    ).run(
+      core.newId(), agentId, connectionId, h.remoteEventId,
+      JSON.stringify({ prUrl: h.prUrl, source: h.source === 'activity' ? 'activity' : 'report' }), now, now,
+    );
+  }
+  return valid;
+}
+
+/** A pull's usage snapshots: a cumulative snapshot replaces the row, an older one never overwrites a newer one. */
+function replaceUsage(core: StoreCore, agentId: string, connectionId: string, batch: InboundBatch, now: string): number {
+  let n = 0;
+  for (const u of batch.usage ?? []) {
+    if (typeof u.remoteScope !== 'string' || u.remoteScope === '') continue;
+    n += core.stmt(
+      `INSERT INTO persistent_agent_usage (connection_id, remote_scope, agent_id, input_tokens, output_tokens,
+         cache_read_tokens, cache_creation_tokens, cost_usd, active_seconds, coverage, computed_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(connection_id, remote_scope) DO UPDATE SET
+         input_tokens = excluded.input_tokens, output_tokens = excluded.output_tokens,
+         cache_read_tokens = excluded.cache_read_tokens, cache_creation_tokens = excluded.cache_creation_tokens,
+         cost_usd = excluded.cost_usd, active_seconds = excluded.active_seconds, coverage = excluded.coverage,
+         computed_at = excluded.computed_at
+       WHERE excluded.computed_at >= persistent_agent_usage.computed_at`,
+    ).run(
+      connectionId, u.remoteScope, agentId, finiteOrNull(u.inputTokens), finiteOrNull(u.outputTokens),
+      finiteOrNull(u.cacheReadTokens), finiteOrNull(u.cacheCreationTokens), finiteOrNull(u.costUsd),
+      finiteOrNull(u.activeSeconds), isOneOf(USAGE_COVERAGES, u.coverage) ? u.coverage : 'partial',
+      normalizeIso(u.computedAt, now),
+    ).changes;
+  }
+  return n;
 }
 
 /**

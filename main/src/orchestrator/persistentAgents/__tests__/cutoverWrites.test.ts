@@ -140,6 +140,43 @@ describe('bind state, targets and candidates', () => {
   });
 });
 
+describe('applyLegacyPull: activity, delivery hints and usage', () => {
+  it('stores them as before the cut-over, deduped, and derives the delivery, activity and usage flags', async () => {
+    const { agentId, connectionId } = await seed();
+    raw.prepare(`UPDATE persistent_agent_connections SET state = 'stale', verified_at = ? WHERE id = ?`).run(clock.now().toISOString(), connectionId);
+    const batch = emptyBatch({
+      activity: [{ remoteEventId: 'act-1', remoteScope: 'run-1', type: 'tool_call', summary: 'ran tests', payload: { n: 1 }, occurredAt: '2026-12-02T11:00:00.000Z' }],
+      deliveryHints: [
+        { prUrl: 'https://github.com/o/r/pull/1', source: 'report', remoteEventId: 'hint-1' },
+        { prUrl: 'javascript:alert(1)', source: 'report', remoteEventId: 'hint-bad' },
+      ],
+      usage: [{ remoteScope: 'run-1', inputTokens: 10, outputTokens: 5, coverage: 'complete', computedAt: '2026-12-02T11:00:00.000Z' }],
+    });
+    const res = await store.applyLegacyPull(connectionId, batch);
+    expect(res).toMatchObject({ activityInserted: 1, usageReplaced: 1, evidence: true });
+    // Activity is evidence: a stale connection is verified again.
+    expect(store.getConnectionRow(connectionId)?.state).toBe('verified');
+    const observed = JSON.parse(String(store.getConnectionRow(connectionId)?.capabilities_json)).observed as Record<string, string>;
+    expect(Object.keys(observed).sort()).toEqual(['activity', 'delivery', 'usage']);
+    expect(store.listActivity(agentId, null, 10).map((e) => [e.type, e.remote_event_id]).sort()).toEqual([
+      ['delivery_hint', 'hint-1'], ['tool_call', 'act-1'],
+    ]);
+    expect(store.listUsage(agentId)).toEqual([expect.objectContaining({ remote_scope: 'run-1', input_tokens: 10, output_tokens: 5 })]);
+
+    // A repeat stores nothing twice; an older usage snapshot never overwrites a newer one, a newer one replaces it.
+    expect(await store.applyLegacyPull(connectionId, batch)).toMatchObject({ activityInserted: 0 });
+    await store.applyLegacyPull(connectionId, emptyBatch({
+      usage: [{ remoteScope: 'run-1', inputTokens: 1, coverage: 'complete', computedAt: '2026-12-02T10:00:00.000Z' }],
+    }));
+    expect(store.listUsage(agentId)[0]).toMatchObject({ input_tokens: 10 });
+    await store.applyLegacyPull(connectionId, emptyBatch({
+      usage: [{ remoteScope: 'run-1', inputTokens: 20, coverage: 'complete', computedAt: '2026-12-02T11:30:00.000Z' }],
+    }));
+    expect(store.listUsage(agentId)[0]).toMatchObject({ input_tokens: 20 });
+    expect(raw.prepare('SELECT COUNT(*) AS n FROM persistent_agent_events WHERE connection_id = ?').get(connectionId)).toEqual({ n: 2 });
+  });
+});
+
 describe('settleLegacyAmbiguous', () => {
   it('found → awaiting import; young unresolved → a pending post under its old id; old or unassigned → failed with Resend', async () => {
     const { agentId, connectionId } = await seed({ registered: true });
