@@ -155,12 +155,46 @@ describe('AgentsEnvironmentsView', () => {
     expect(useNavigationStore.getState().agentsEnvThreadId).toBe('th_g');
   });
 
-  it('an agent that exists but whose thread is not in the list is not opened', async () => {
+  it('another account\'s agent still opens its home thread, read-only, saying it belongs to another account', async () => {
+    const other = makeThread({ otherAccount: true });
+    listAgentsQuery.mockResolvedValue([makeAgent()]);
+    listThreadsQuery.mockResolvedValue([other]);
+    seed([makeAgent()], 'ready', [other]);
+    teardown = usePersistentAgentsStore.getState().init();
+    render(<AgentsEnvironmentsView />);
+    fireEvent.click(await screen.findByTestId('agent-open-thread'));
+    expect(await screen.findByTestId('persistent-agent-thread')).toBeInTheDocument();
+    expect(useNavigationStore.getState().agentsEnvThreadId).toBe('a1');
+    expect(screen.getByTestId('thread-notice-other_account')).toHaveTextContent('another cyboflow cloud account');
+    expect(screen.getByTestId('thread-composer-input')).toBeDisabled();
+    expect(screen.getByPlaceholderText('Another account')).toBeInTheDocument();
+  });
+
+  it('an agent whose thread the list has not caught up with yet: reads the list again, then opens it', async () => {
+    listAgentsQuery.mockResolvedValue([makeAgent()]);
+    listThreadsQuery.mockResolvedValue([makeThread()]);
+    teardown = usePersistentAgentsStore.getState().init();
+    // The list held when the agent is selected does not have its thread yet (connected a moment ago).
     seed([makeAgent()], 'ready', []);
     useNavigationStore.setState({ agentsEnvThreadId: 'a1' });
     render(<AgentsEnvironmentsView />);
+    expect(screen.getByLabelText('Loading agent')).toBeInTheDocument();
+    expect(await screen.findByTestId('persistent-agent-thread')).toBeInTheDocument();
+    expect(useNavigationStore.getState().agentsEnvThreadId).toBe('a1');
+  });
+
+  it('an agent whose thread a fresh read of the list still does not have is not opened', async () => {
+    listAgentsQuery.mockResolvedValue([makeAgent()]);
+    listThreadsQuery.mockResolvedValue([]);
+    teardown = usePersistentAgentsStore.getState().init();
+    seed([makeAgent()], 'ready', []);
+    const before = listThreadsQuery.mock.calls.length;
+    useNavigationStore.setState({ agentsEnvThreadId: 'a1' });
+    render(<AgentsEnvironmentsView />);
     await waitFor(() => expect(useNavigationStore.getState().agentsEnvThreadId).toBeNull());
+    expect(listThreadsQuery.mock.calls.length).toBeGreaterThan(before);
     expect(screen.queryByTestId('persistent-agent-thread')).toBeNull();
+    expect(screen.getByTestId('agent-open-thread')).toBeInTheDocument();
   });
 
   it('an unknown selected thread is cleared once the thread list is ready', async () => {

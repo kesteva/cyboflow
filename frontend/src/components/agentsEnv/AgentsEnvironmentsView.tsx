@@ -24,6 +24,8 @@ export function AgentsEnvironmentsView(): React.JSX.Element {
   const selectThread = useNavigationStore((s) => s.selectPersistentThread);
   const threadList = usePersistentAgentsStore((s) => s.threadList);
   const threadListStatus = usePersistentAgentsStore((s) => s.threadListStatus);
+  const refreshThreadList = usePersistentAgentsStore((s) => s.refreshThreadList);
+  const agents = usePersistentAgentsStore((s) => s.agents);
   const hostsStatus = useHostsStore((s) => s.featureStatus);
   const [connectOpen, setConnectOpen] = useState(false);
   const [addEnvOpen, setAddEnvOpen] = useState(false);
@@ -48,10 +50,28 @@ export function AgentsEnvironmentsView(): React.JSX.Element {
   // An open thread owns the whole pane: its own header carries the way back, so the pane chrome hides.
   const threadOpen = tab === 'agents' && threadId !== null && selected !== null;
 
+  // An agent's home thread has the agent's id. Every agent has one, so an agent missing from the list means the list
+  // has not caught up yet (an agent connected a moment ago): read the list again before giving up on it.
+  const missingAgent = missing && agents.some((a) => a.id === threadId);
+  // The selection whose fresh read of the list came back without it.
+  const [recheckedId, setRecheckedId] = useState<string | null>(null);
+
   // A deleted thread or an archived agent: drop the selection once the thread list is authoritative.
   useEffect(() => {
-    if (missing && threadListStatus === 'ready') selectThread(null);
-  }, [missing, threadListStatus, selectThread]);
+    if (!missing || threadListStatus !== 'ready' || threadId === null) return;
+    if (!missingAgent || recheckedId === threadId) {
+      setRecheckedId(null);
+      selectThread(null);
+      return;
+    }
+    let cancelled = false;
+    void refreshThreadList().then(() => {
+      if (!cancelled) setRecheckedId(threadId);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [missing, missingAgent, threadId, threadListStatus, recheckedId, refreshThreadList, selectThread]);
 
   const closeDialog = (): void => {
     setConnectOpen(false);
@@ -141,7 +161,7 @@ export function AgentsEnvironmentsView(): React.JSX.Element {
             onOpenPairing={setResumeAgentId}
             onReconnect={setReconnectAgentId}
           />
-        ) : missing && threadListStatus !== 'ready' ? (
+        ) : missing && (threadListStatus !== 'ready' || missingAgent) ? (
           <div className="flex h-full items-center justify-center text-text-tertiary">
             <Loader2 className="h-5 w-5 animate-spin" aria-label="Loading agent" />
           </div>
