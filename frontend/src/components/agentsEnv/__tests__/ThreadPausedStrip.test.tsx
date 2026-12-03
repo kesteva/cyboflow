@@ -42,12 +42,33 @@ describe('ThreadPausedStrip', () => {
   });
 
   it('says "1 agent turn" and "1 held message" in the singular, and no held line for none', () => {
-    const { unmount } = render(<ThreadPausedStrip thread={group({ limit: 1, heldCount: 1 })} />);
+    const { unmount } = render(<ThreadPausedStrip thread={group({ autoUsed: 1, limit: 1, heldCount: 1 })} />);
     expect(screen.getByTestId('thread-paused-text')).toHaveTextContent('Paused after 1 agent turn');
     expect(screen.getByTestId('thread-paused-held')).toHaveTextContent('1 held message waits for Continue.');
     unmount();
     render(<ThreadPausedStrip thread={group({ heldCount: 0 })} />);
     expect(screen.queryByTestId('thread-paused-held')).toBeNull();
+  });
+
+  it('a limit raised on a paused thread: still paused, the count shows the new usage, and nothing claims the limit was hit', () => {
+    render(<ThreadPausedStrip thread={group({ autoUsed: 8, limit: 10 })} />);
+    expect(screen.getByTestId('thread-paused-text')).toHaveTextContent(/^Paused$/);
+    expect(screen.getByTestId('thread-paused-text')).not.toHaveTextContent('after');
+    expect(screen.getByTestId('thread-paused-round')).toHaveTextContent('Agent turns this round: 8 of 10');
+    expect(screen.getByTestId('thread-paused-held')).toHaveTextContent('2 held messages wait for Continue.');
+    expect(screen.getByTestId('thread-continue')).not.toBeDisabled();
+  });
+
+  it('a limit lowered mid-round: the pause names the turns the round actually used, not the new limit', () => {
+    render(<ThreadPausedStrip thread={group({ autoUsed: 4, limit: 2 })} />);
+    expect(screen.getByTestId('thread-paused-text')).toHaveTextContent('Paused after 4 agent turns');
+    expect(screen.getByTestId('thread-paused-round')).toHaveTextContent('Agent turns this round: 4 of 2');
+  });
+
+  it('a limit of 0 (only free replies go through) pauses without naming a count of 0', () => {
+    render(<ThreadPausedStrip thread={group({ autoUsed: 0, limit: 0, heldCount: 1 })} />);
+    expect(screen.getByTestId('thread-paused-text')).toHaveTextContent(/^Paused$/);
+    expect(screen.getByTestId('thread-paused-round')).toHaveTextContent('Agent turns this round: 0 of 0');
   });
 
   it('Continue calls continueThread once for the thread, and cannot be pressed again while it runs', async () => {

@@ -5,9 +5,17 @@ import { usePersistentAgentsStore } from '../../stores/persistentAgentsStore';
 import { failureCopyAndUnlock } from './agentsVocabulary';
 import type { ThreadSummaryT } from './types';
 
-/** "Paused after 6 agent turns". */
-function pausedCopy(limit: number): string {
-  return `Paused after ${limit} agent ${limit === 1 ? 'turn' : 'turns'}`;
+/**
+ * "Paused after 6 agent turns", counted from the round's actual usage, not the thread's current limit: a costing
+ * message is held only once `autoUsed` reached the limit in force at the time, so while paused `autoUsed` is the
+ * count it stopped at (a limit lowered mid-round pauses above the new limit, e.g. 4 used against a limit of 2). A
+ * limit raised on a paused thread takes effect at once and the thread stays paused, so `autoUsed` can sit below the
+ * limit; then the count it paused at is no longer known and nothing claims the limit was hit. Zero used (a limit of
+ * 0 forwards only free replies) has no count worth naming either.
+ */
+function pausedCopy(autoUsed: number, limit: number): string {
+  if (autoUsed < limit || autoUsed <= 0) return 'Paused';
+  return `Paused after ${autoUsed} agent ${autoUsed === 1 ? 'turn' : 'turns'}`;
 }
 
 /** "3 held messages wait for Continue." */
@@ -62,7 +70,7 @@ export function ThreadPausedStrip({
       <div className="flex flex-wrap items-center gap-2 text-[12px] text-status-warning">
         <Pause className="h-3 w-3 shrink-0" aria-hidden />
         <span data-testid="thread-paused-text" className="min-w-0 break-words font-bold">
-          {pausedCopy(limit)}
+          {pausedCopy(autoUsed, limit)}
         </span>
         <span data-testid="thread-paused-round" className="text-[11px] font-normal text-text-tertiary">
           {`Agent turns this round: ${autoUsed} of ${limit}`}
