@@ -11,7 +11,9 @@ import {
   threadOrderKey,
   type ActivityView,
   type AgentThreadDeliveryView,
+  type AgentThreadDigestView,
   type AgentThreadMemberView,
+  type AgentThreadReceiptView,
   type AgentThreadSenderView,
   type AgentThreadSummaryView,
   type AgentView,
@@ -35,7 +37,7 @@ import {
   type UsageView,
   type VerifyFact,
 } from '../../../../shared/types/persistentAgents';
-import { TURN_LIMIT_DEFAULT, type ThreadDeliveryState } from '../../../../shared/types/relayProtocol';
+import { TURN_LIMIT_DEFAULT, type ThreadDeliveryState, type ThreadSystemView } from '../../../../shared/types/relayProtocol';
 import type { AgentConnector, ConnectionHandle } from '../../services/persistentAgents/connectorContract';
 import type { AgentConnectionsData } from './persistentAgentStore';
 import {
@@ -317,6 +319,9 @@ export function buildThreadMessageView(row: MessageRow): ThreadMessageView {
     postState: null,
     deliveries: [],
     held: false,
+    digested: false,
+    receipt: null,
+    digest: null,
     systemCode: null,
     system: null,
     movedByUser: false,
@@ -410,10 +415,53 @@ function recordMessageKind(kind: ThreadRecordKind): MessageKind {
   return kind === 'message' ? 'text' : kind;
 }
 
+/**
+ * The receipt line of a user message: the members it went to, leaving out the skipped ones, and how many of those
+ * picked it up. Null for a record that is not the user's, or one with no deliveries synced yet.
+ */
+export function buildReceiptView(
+  senderKind: ThreadSenderKind, deliveries: readonly AgentThreadDeliveryView[],
+): AgentThreadReceiptView | null {
+  if (senderKind !== 'user' || deliveries.length === 0) return null;
+  const skipped = deliveries.filter((d) => d.state === 'skipped').length;
+  const counted = deliveries.filter((d) => d.state !== 'skipped');
+  return { pickedUp: counted.filter((d) => PICKED_UP_STATES.includes(d.state)).length, of: counted.length, skipped };
+}
+
+/** Fixed copy of a digest system record. */
+export function digestLabel(reason: AgentThreadDigestView['reason'], count: number, part: number, parts: number): string {
+  const messages = `${count} ${count === 1 ? 'message' : 'messages'}`;
+  const base = reason === 'join'
+    ? `Shared the last ${messages} with a new member`
+    : `${count} held ${count === 1 ? 'message' : 'messages'} released`;
+  return parts > 1 ? `${base} (part ${part} of ${parts})` : base;
+}
+
+/** The record ids a digest system record folds (none for any other record). */
+export function digestRecordIds(system: ThreadSystemView | null): string[] {
+  return system?.code === 'digest' ? [...system.recordIds] : [];
+}
+
+function buildDigestView(system: ThreadSystemView | null, messageIds: ReadonlyMap<string, string>): AgentThreadDigestView | null {
+  if (system?.code !== 'digest') return null;
+  return {
+    reason: system.reason,
+    round: system.round,
+    recordIds: [...system.recordIds],
+    messageIds: system.recordIds.map((id) => messageIds.get(id) ?? null),
+    forAgentId: system.forAgentId,
+    part: system.part,
+    parts: system.parts,
+    label: digestLabel(system.reason, system.recordIds.length, system.part, system.parts),
+  };
+}
+
 export interface ThreadMessageViewContext {
   /** This record's deliveries (any order; deliveries of other records are ignored). */
   deliveries: readonly DeliveryRow[];
   agents: AgentRowLookup;
+  /** Local message ids by record id, for the records digests fold (absent: none known). */
+  messageIdsByRecordId?: ReadonlyMap<string, string>;
   /**
    * The order key the thread read decided for this row (store/threadReads.ts): it alone knows where a post
    * that stopped was frozen. Absent: derived from the band and position.
@@ -491,6 +539,9 @@ export function buildThreadMessageViewFromRecord(row: ThreadMessageRow, ctx: Thr
     postState,
     deliveries,
     held: deliveries.some((d) => d.state === 'held'),
+    digested: deliveries.some((d) => d.state === 'digested') && !deliveries.some((d) => d.state === 'held'),
+    receipt: band === THREAD_BAND_LEGACY ? null : buildReceiptView(senderKind, deliveries),
+    digest: buildDigestView(system, ctx.messageIdsByRecordId ?? new Map()),
     systemCode: system?.code ?? null,
     system,
     movedByUser: row.moved_json !== null,

@@ -265,6 +265,8 @@ interface AgentState {
 
 interface MemberState {
   agentId: string;
+  /** The position of the member_joined record that made it a member (seq 0: a home thread's own agent). */
+  joinedEpoch: number;
   joinedSeq: number;
   leftSeq: number | null;
 }
@@ -273,9 +275,9 @@ interface RoundState {
   round: number;
   autoUsed: number;
   paused: boolean;
-  /** Whom the round's opener addressed (agent ids). */
-  openerAddressed: string[];
-  /** Agents that posted in this round. */
+  /** Whom the round's opener addressed (`all`: every member, whenever it joined). */
+  openerAddressed: ThreadRecordView['addressed'];
+  /** Agents that stored a message in this round (forwarded or held). */
   posted: string[];
 }
 
@@ -1055,6 +1057,8 @@ export class FakeThreadsRelay {
     if (this.s.threads.size >= THREADS_PER_ACCOUNT_MAX) fail(CODE.thread_limit, { max: THREADS_PER_ACCOUNT_MAX });
     const turnLimit = this.turnLimitOf(body.turnLimit) ?? TURN_LIMIT_DEFAULT;
     if (this.storeFull) fail(CODE.store_full);
+    // The service also writes a member_joined record per initial member; this double does not (its threads start
+    // empty, which the delete-bound tests rely on), and records only later joins and removals.
     const t = this.newThread(body.threadId, false, body.title, members, turnLimit);
     this.rememberOp(body.clientOpId, ROUTE.createThread, null, null);
     return this.summaryOf(t);
@@ -1128,8 +1132,7 @@ export class FakeThreadsRelay {
     if (current.includes(body.agentId)) fail(CODE.already_member, { agentId: body.agentId });
     if (current.length >= THREAD_MEMBERS_MAX) fail(CODE.member_limit, { max: THREAD_MEMBERS_MAX });
     if (this.storeFull) fail(CODE.store_full);
-    const rec = this.appendSystem(t, { code: 'member_joined', agentId: body.agentId, shareLast: body.shareLast });
-    t.members.push({ agentId: body.agentId, joinedSeq: rec.seq, leftSeq: null });
+    const rec = this.joinMember(t, body.agentId, body.shareLast);
     if (body.shareLast > 0) this.joinDigest(t, body.agentId, body.shareLast);
     t.changeSeq = this.bump();
     const response: MembershipResponse = { thread: this.summaryOf(t), record: clone(rec), duplicate: false };
@@ -1177,7 +1180,7 @@ export class FakeThreadsRelay {
     this.checkMentions(body.mentions, current);
     if (this.storeFull) fail(CODE.store_full);
     const all = body.mentions.length === 0;
-    this.openRound(t, 'held', all ? current : body.mentions);
+    this.openRound(t, 'held', { all, agentIds: all ? [] : [...body.mentions] });
     const rec = this.appendRecord(t, {
       kind: 'message', sender: { kind: 'user', agentId: null }, addressed: { all, agentIds: all ? [] : [...body.mentions] },
       body: body.body, links, clientOpId: body.clientOpId, delivery: null,
@@ -1270,12 +1273,12 @@ export class FakeThreadsRelay {
     const t = this.threadForRead(threadId);
     if (!isClientOpId(body.clientOpId)) invalid('clientOpId');
     const prior = this.priorOp(body.clientOpId, ROUTE.continueRound);
-    if (prior) return { ...(prior.response as ContinueResponse), duplicate: true };
-    this.admitWrite(t, { allowArchived: true });
+    if (prior) return { ...(prior.response as ContinueResponse), round: this.roundView(t), duplicate: true };
+    this.admitWrite(t);
     this.expect(body);
     if (body.expectRound !== t.round.round) fail(CODE.stale_round, { round: t.round.round });
     if (this.storeFull) fail(CODE.store_full);
-    const digests = this.openRound(t, 'continue', []);
+    const digests = this.openRound(t, 'continue', { all: true, agentIds: [] });
     t.changeSeq = this.bump();
     const response: ContinueResponse = { round: this.roundView(t), digests: clone(digests), duplicate: false };
     this.rememberOp(body.clientOpId, ROUTE.continueRound, digests[0]?.recordId ?? null, response);
@@ -1300,7 +1303,7 @@ export class FakeThreadsRelay {
     if (!current.includes(agentId!)) fail(CODE.not_member, { agentId: agentId! });
     this.checkMentions(body.mentions, current);
     if (this.storeFull) fail(CODE.store_full);
-    this.openRound(t, 'held', body.mentions);
+    this.openRound(t, 'held', { all: false, agentIds: [...body.mentions] });
     const source = src.rec.view;
     const rec = this.appendRecord(t, {
       kind: source.kind, sender: { kind: 'agent', agentId: agentId! }, addressed: { all: false, agentIds: [...body.mentions] },
@@ -1504,9 +1507,9 @@ export class FakeThreadsRelay {
     const t: ThreadState = {
       threadId, isHome, title, archived: false, deleting: false, baseEpoch: this.s.epoch, headSeq: 0, headEpoch: this.s.epoch,
       headAt: null, epochStarts: [], clearedThrough: null,
-      members: members.map((agentId) => ({ agentId, joinedSeq: 0, leftSeq: null })),
+      members: members.map((agentId) => ({ agentId, joinedEpoch: this.s.epoch, joinedSeq: 0, leftSeq: null })),
       readThrough: null, readChangeSeq: 0, turnLimit,
-      round: { round: 0, autoUsed: 0, paused: false, openerAddressed: [], posted: [] },
+      round: { round: 0, autoUsed: 0, paused: false, openerAddressed: { all: false, agentIds: [] }, posted: [] },
       held: [], deliveriesHead: 0, createdAt: this.nowMs, changeSeq: this.bump(), records: new Map(),
     };
     this.s.threads.set(threadId, t);
@@ -1820,12 +1823,16 @@ export class FakeThreadsRelay {
   // ---- rounds and the turn budget ------------------------------------------------------------------
 
   /**
-   * Opens the next round. Held messages are released first as a digest: on Continue it opens the round and
-   * addresses the members the held messages addressed (or everyone); otherwise it is context only.
+   * Opens the next round (auto_used 0, no pause, nobody posted) with whom its opener addressed. Held messages are
+   * released first as a digest: on Continue the digest opens the round and addresses the current members the held
+   * messages addressed (every member when they addressed none); a Continue with nothing held has no opening record
+   * and addresses every member. On a round opened by a user message or a Move the digest is context only.
    */
-  private openRound(t: ThreadState, reason: Extract<DigestReason, 'held' | 'continue'>, openerAddressed: string[]): ThreadRecordView[] {
+  private openRound(
+    t: ThreadState, reason: Extract<DigestReason, 'held' | 'continue'>, openerAddressed: ThreadRecordView['addressed'],
+  ): ThreadRecordView[] {
     const heldIds = t.held.filter((id) => this.findRecord(id) !== null);
-    t.round = { round: t.round.round + 1, autoUsed: 0, paused: false, openerAddressed: [...openerAddressed], posted: [] };
+    t.round = { round: t.round.round + 1, autoUsed: 0, paused: false, openerAddressed: clone(openerAddressed), posted: [] };
     t.held = [];
     if (heldIds.length === 0) return [];
     const current = this.currentMembers(t);
@@ -1833,8 +1840,8 @@ export class FakeThreadsRelay {
     if (reason === 'continue') {
       const named = new Set<string>();
       for (const id of heldIds) for (const a of this.findRecord(id)!.rec.view.addressed.agentIds) if (current.includes(a)) named.add(a);
-      addressed = named.size > 0 ? { all: false, agentIds: [...named] } : { all: true, agentIds: [] };
-      t.round.openerAddressed = addressed.all ? current : addressed.agentIds;
+      addressed = named.size > 0 ? { all: false, agentIds: current.filter((m) => named.has(m)) } : { all: true, agentIds: [] };
+      t.round.openerAddressed = clone(addressed);
     }
     for (const d of this.s.deliveries.values()) {
       if (d.threadId === t.threadId && d.state === 'held') this.moveDelivery(d, 'digested', null);
@@ -1871,12 +1878,29 @@ export class FakeThreadsRelay {
         system: { code: 'digest', reason, round: t.round.round, recordIds: p.map((r) => r.recordId), forAgentId, part: i + 1, parts: parts.length },
       });
       for (const m of recipients) {
-        if (!p.some((r) => r.sender.agentId !== m)) continue;
+        // A recipient reads the folded messages except its own and (held, continue) those written before it joined.
+        const joined = forAgentId !== null ? null : this.joinedAt(t, m);
+        const readable = p.filter((r) => r.sender.agentId !== m
+          && (joined === null || compareWriteOrder({ epoch: r.epoch, seq: r.seq }, joined) > 0));
+        if (readable.length === 0) continue;
         this.createDelivery(rec, m, addressed.all || addressed.agentIds.includes(m), 'queued');
       }
       out.push(rec);
     });
     return out;
+  }
+
+  /** A member joins: its member_joined record, then its member row at that position. */
+  private joinMember(t: ThreadState, agentId: string, shareLast: (typeof SHARE_LAST_OPTIONS)[number]): ThreadRecordView {
+    const rec = this.appendSystem(t, { code: 'member_joined', agentId, shareLast });
+    t.members.push({ agentId, joinedEpoch: rec.epoch, joinedSeq: rec.seq, leftSeq: null });
+    return rec;
+  }
+
+  /** A current member's join position (null when it is not a current member). */
+  private joinedAt(t: ThreadState, agentId: string): ThreadPosition | null {
+    const m = t.members.find((x) => x.agentId === agentId && x.leftSeq === null);
+    return m ? { epoch: m.joinedEpoch, seq: m.joinedSeq } : null;
   }
 
   private joinDigest(t: ThreadState, agentId: string, shareLast: number): void {
@@ -1895,14 +1919,21 @@ export class FakeThreadsRelay {
    * held, until the held cap, where it is refused (thread_paused) and nothing is stored.
    */
   private budgetFor(t: ThreadState, authorId: string, others: number): 'forward' | 'hold' {
-    if (others === 0) return 'forward';
     const r = t.round;
-    const free = r.openerAddressed.includes(authorId) && !r.posted.includes(authorId);
+    const posted = (): void => {
+      if (!r.posted.includes(authorId)) r.posted.push(authorId);
+      t.changeSeq = this.bump();
+    };
+    if (others === 0) {
+      posted();
+      return 'forward';
+    }
+    const addressed = r.openerAddressed.all || r.openerAddressed.agentIds.includes(authorId);
+    const free = addressed && !r.posted.includes(authorId);
     if (!free && r.autoUsed >= t.turnLimit && t.held.length >= heldCap(this.currentMembers(t).length)) {
       fail(CODE.thread_paused, { threadId: t.threadId });
     }
-    r.posted.push(authorId);
-    t.changeSeq = this.bump();
+    posted();
     if (free) return 'forward';
     if (r.autoUsed < t.turnLimit) {
       r.autoUsed += 1;

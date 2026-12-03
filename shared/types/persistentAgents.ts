@@ -19,6 +19,7 @@ import {
   THREAD_SENDER_KINDS,
   THREAD_SKIP_REASONS,
   THREAD_SYSTEM_CODES,
+  type DigestReason,
   type ThreadDeliveryState,
   type ThreadPostState,
   type ThreadRecordKind,
@@ -461,6 +462,38 @@ export interface AgentView {
 
 export interface LinkView { url: string; domain: string }
 
+/**
+ * The receipt line of a user message ("Picked up by 2 of 3"): `of` counts the members the message went to, leaving
+ * out the skipped ones (disconnected, removed, archived, deleted, rejected, unreadable); `pickedUp` counts those whose
+ * vendor picked it up (picked up, accepted or declined).
+ */
+export interface AgentThreadReceiptView {
+  pickedUp: number;
+  of: number;
+  /** Members the message was not handed to (state skipped), left out of `of`. */
+  skipped: number;
+}
+
+/**
+ * A digest system record (held messages released when the next round opened, or the last messages shared with a
+ * member who joined): one part of it, linked to the records it folds.
+ */
+export interface AgentThreadDigestView {
+  reason: DigestReason;
+  /** The round the digest opened (held, continue) or was written in (join). */
+  round: number;
+  /** The records this part folds, in thread order. */
+  recordIds: string[];
+  /** The local message id of each folded record this machine holds (null where it has not fetched it). */
+  messageIds: Array<string | null>;
+  /** Join digest: the member it went to; else null. */
+  forAgentId: string | null;
+  part: number;
+  parts: number;
+  /** "3 held messages released", or for a join digest "Shared the last 3 messages with a new member" (fixed text). */
+  label: string;
+}
+
 /** Who wrote a thread record (sender.kind is authoritative: only 'user' is the user). */
 export interface AgentThreadSenderView {
   kind: ThreadSenderKind;
@@ -571,6 +604,12 @@ export interface ThreadMessageView {
   deliveries: AgentThreadDeliveryView[];
   /** Stored but not forwarded (the thread paused on its turn limit). */
   held: boolean;
+  /** Held, then released in a digest when the next round opened (no member's copy is still held). */
+  digested: boolean;
+  /** The receipt line of a user message with deliveries; null for anything else. */
+  receipt: AgentThreadReceiptView | null;
+  /** Present on a digest system record. */
+  digest: AgentThreadDigestView | null;
   /** Present on system records. */
   systemCode: ThreadSystemCode | null;
   system: ThreadSystemView | null;
@@ -659,14 +698,46 @@ export interface ThreadRef { threadId?: string; agentId?: string }
 export interface GetThreadInput extends ThreadRef { before?: string; limit: number }
 export interface SendInput extends ThreadRef { text: string; links?: string[]; mentions?: string[] }
 export interface MarkReadInput extends ThreadRef { upTo?: string }
-/** Create a thread on cyboflow cloud; threadId (a client-minted `th_` id) repeats an earlier create instead. */
 /**
- * How many agents a thread created from this desktop may have. One until group chat ships: creating or adding to a
- * group must first state what membership means (every message, other agents' replies included, goes to each
- * member's vendor), and that disclosure is not built yet. Raise it together with that disclosure.
+ * The version of the group-membership disclosure the create and add dialogs show (their text lives in the renderer):
+ * every message in a group thread, other agents' replies included, goes to each member's vendor, and agents can be
+ * influenced by each other's text. Creating a thread of several agents, or adding a member, is accepted only with
+ * acknowledgedGroupDisclosureVersion equal to it; raise it whenever what the dialogs disclose changes.
  */
-export const THREAD_CREATE_MEMBERS_MAX = 1;
-export interface AgentThreadCreateInput { memberAgentIds: string[]; title: string; turnLimit?: number; threadId?: string }
+export const GROUP_THREAD_DISCLOSURE_VERSION = 1;
+/**
+ * Create a thread on cyboflow cloud; threadId (a client-minted `th_` id) repeats an earlier create instead. Several
+ * members need acknowledgedGroupDisclosureVersion = GROUP_THREAD_DISCLOSURE_VERSION.
+ */
+export interface AgentThreadCreateInput {
+  memberAgentIds: string[];
+  title: string;
+  turnLimit?: number;
+  threadId?: string;
+  acknowledgedGroupDisclosureVersion?: number;
+}
+/** What a member who joins gets: a digest of the last 20 messages, or nothing. */
+export const THREAD_JOIN_SHARE_OPTIONS = ['last20', 'none'] as const;
+export type ThreadJoinShare = (typeof THREAD_JOIN_SHARE_OPTIONS)[number];
+/** Add a member to a group thread (needs the group disclosure acknowledged). */
+export interface AgentThreadAddMemberInput {
+  threadId: string;
+  agentId: string;
+  share: ThreadJoinShare;
+  acknowledgedGroupDisclosureVersion: number;
+}
+/** Remove a member from a group thread (a thread keeps at least one). */
+export interface AgentThreadRemoveMemberInput { threadId: string; agentId: string }
+/**
+ * Continue a paused thread: opens the next round, releasing what was held as a digest. continued is false (and no
+ * request is made) when this machine shows the thread neither paused nor holding anything.
+ */
+export interface AgentThreadContinueOutcome {
+  continued: boolean;
+  round: AgentThreadRoundView;
+  /** How many held messages the digest released. */
+  released: number;
+}
 /** Rename (not a home thread), archive or restore, or set the turn limit; at least one field. */
 export interface AgentThreadUpdateInput { threadId: string; title?: string; archived?: boolean; turnLimit?: number }
 /**
@@ -739,6 +810,7 @@ export type DisconnectResult = PersistentAgentsResult<{
 export type OkResult = PersistentAgentsResult;
 export type CreateThreadResult = PersistentAgentsResult<{ threadId: string }>;
 export type DeleteThreadResult = PersistentAgentsResult<AgentThreadDeleteOutcome>;
+export type ContinueThreadResult = PersistentAgentsResult<AgentThreadContinueOutcome>;
 export type HistoryResult = PersistentAgentsResult<{ history: AgentThreadsHistoryView }>;
 export type DeleteHistoryResult = PersistentAgentsResult<{ opId: string; state: DeleteLedgerState }>;
 export type CredentialMutationResult = PersistentAgentsResult<{ credential: CredentialView }>;

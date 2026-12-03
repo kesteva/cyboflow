@@ -149,6 +149,17 @@ export function listDeliveryRows(core: StoreCore, recordIds: readonly string[]):
   return out;
 }
 
+/** The local message id of each record id this machine holds (records it has not fetched are left out). */
+export function mapRecordIdsToMessageIds(core: StoreCore, recordIds: readonly string[]): Map<string, string> {
+  const out = new Map<string, string>();
+  const s = core.stmt('SELECT id FROM persistent_agent_thread_messages WHERE record_id = ?');
+  for (const id of new Set(recordIds)) {
+    const r = s.get(id) as { id: string } | undefined;
+    if (r) out.set(id, r.id);
+  }
+  return out;
+}
+
 export function getFeedStateRow(core: StoreCore, identity: ThreadsIdentity): FeedStateRow | null {
   return (core.stmt('SELECT * FROM persistent_agent_feed_state WHERE origin = ? AND account_id = ?')
     .get(identity.origin, identity.accountId) as FeedStateRow | undefined) ?? null;

@@ -891,6 +891,44 @@ describe('fake thread store: group threads', () => {
     expect(acc.relay.summary(G)?.round.autoUsed).toBe(0);
   });
 
+  it('Continue: refused on an archived thread; with nothing held it addresses every member, so each has a free reply', async () => {
+    const acc = await group(0);
+    await post(acc, G, 'go', { mentions: [A] });
+    acc.relay.vendorPost(A, { body: 'free for A', threadId: G });
+    // B was not addressed and the limit is 0: its message is held and the thread pauses.
+    acc.relay.vendorPost(B, { body: 'held for B', threadId: G });
+    expect(acc.relay.summary(G)?.round).toMatchObject({ paused: true, heldCount: 1 });
+    await acc.d1.patchThread(G, { clientOpId: op('pt'), archived: true, ...acc.w() });
+    const round = acc.relay.summary(G)!.round.round;
+    expect((await failure(acc.d1.continueRound(G, { clientOpId: op('k'), expectRound: round, ...acc.w() }))).hasCode(CODE.thread_archived))
+      .toBe(true);
+    await acc.d1.patchThread(G, { clientOpId: op('pt'), archived: false, ...acc.w() });
+    const first = await acc.d1.continueRound(G, { clientOpId: 'op-k1', expectRound: round, ...acc.w() });
+    // The held message addressed nobody: the digest addresses every member.
+    expect(first.digests.map((d) => d.addressed)).toEqual([{ all: true, agentIds: [] }]);
+    // Nothing held now: a Continue opens a round with no record and addresses every member.
+    const second = await acc.d1.continueRound(G, { clientOpId: 'op-k2', expectRound: round + 1, ...acc.w() });
+    expect([second.digests, second.round.round]).toEqual([[], round + 2]);
+    acc.relay.vendorPost(A, { body: 'free a', threadId: G });
+    acc.relay.vendorPost(B, { body: 'free b', threadId: G });
+    expect(acc.relay.summary(G)?.round).toMatchObject({ autoUsed: 0, paused: false, heldCount: 0 });
+    // A repeat answers the round as it is now.
+    expect((await acc.d2.continueRound(G, { clientOpId: 'op-k1', expectRound: round, ...acc.w() })).round.round).toBe(round + 2);
+  });
+
+  it('a digest leaves out what a recipient cannot read: its own messages, and what was written before it joined', async () => {
+    const acc = await group(0);
+    await post(acc, G, 'go', { mentions: [A] });
+    acc.relay.vendorPost(A, { body: 'free', threadId: G });
+    const held = acc.relay.vendorPost(A, { body: 'held, by A', threadId: G }).message_id;
+    // C joins after the held message was written, sharing nothing.
+    await acc.d1.addMember(G, { clientOpId: op('am'), agentId: C, shareLast: 0, ...acc.w() });
+    const cont = await acc.d1.continueRound(G, { clientOpId: op('k'), expectRound: acc.relay.summary(G)!.round.round, ...acc.w() });
+    expect(cont.digests[0].system).toMatchObject({ code: 'digest', reason: 'continue', recordIds: [held] });
+    // A wrote it and C joined after it: only B gets the digest.
+    expect(acc.relay.deliveries(cont.digests[0].recordId).map((d) => d.agentId)).toEqual([B]);
+  });
+
   it('a thread with one member never charges or pauses', async () => {
     const acc = await account();
     await acc.d1.patchThread(A, { clientOpId: op('pt'), turnLimit: 0, ...acc.w() });

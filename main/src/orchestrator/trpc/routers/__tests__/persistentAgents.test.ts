@@ -24,8 +24,12 @@ import {
   DISABLED_PERSISTENT_AGENTS_STATUS,
   HISTORY_DISCLOSURE_VERSION,
   PERSISTENT_AGENT_MAX_THREAD_MESSAGE_BYTES,
+  GROUP_THREAD_DISCLOSURE_VERSION,
   type ActivityView,
+  type AgentThreadAddMemberInput,
+  type AgentThreadContinueOutcome,
   type AgentThreadCreateInput,
+  type AgentThreadRemoveMemberInput,
   type AgentThreadDeleteOutcome,
   type AgentThreadSummaryView,
   type AgentThreadUpdateInput,
@@ -73,6 +77,9 @@ class FakeFacade implements PersistentAgentsFacade {
   async createThread(_input: AgentThreadCreateInput): Promise<{ threadId: string }> { return unexpected(); }
   async updateThread(_input: AgentThreadUpdateInput): Promise<void> { return unexpected(); }
   async deleteThread(_input: { threadId: string }): Promise<AgentThreadDeleteOutcome> { return unexpected(); }
+  async addThreadMember(_input: AgentThreadAddMemberInput): Promise<void> { return unexpected(); }
+  async removeThreadMember(_input: AgentThreadRemoveMemberInput): Promise<void> { return unexpected(); }
+  async continueThread(_input: { threadId: string }): Promise<AgentThreadContinueOutcome> { return unexpected(); }
   historyState(): AgentThreadsHistoryView { return unexpected(); }
   async refreshHistoryState(): Promise<AgentThreadsHistoryView> { return unexpected(); }
   async setHistoryEnabled(_input: SetHistoryInput): Promise<AgentThreadsHistoryView> { return unexpected(); }
@@ -356,8 +363,8 @@ describe('thread actions through the router', () => {
       pa.updateThread({ threadId: TH }),
       pa.createThread({ memberAgentIds: [], title: 'x' }),
       pa.createThread({ memberAgentIds: [AG, AG], title: 'x' }),
-      // Two different agents: a group thread, refused until its membership disclosure exists.
-      pa.createThread({ memberAgentIds: [AG, AG.replace(/5$/, '6')], title: 'x' }),
+      // A group thread with a malformed disclosure acknowledgement (the service checks the version itself).
+      pa.createThread({ memberAgentIds: [AG, AG.replace(/5$/, '6')], title: 'x', acknowledgedGroupDisclosureVersion: 0 }),
       pa.createThread({ memberAgentIds: ['not-an-agent'], title: 'x' }),
       pa.createThread({ memberAgentIds: Array.from({ length: 9 }, (_, i) => AG.replace(/5$/, String(i))), title: 'x' }),
       pa.createThread({ memberAgentIds: [AG], title: 'x'.repeat(201) }),
@@ -386,6 +393,62 @@ describe('thread actions through the router', () => {
     ]);
     facade.updateThread = async () => { throw named('ThreadNotWritableError', 'This thread was deleted.', { reason: 'deleted' }); };
     expect(await pa.updateThread({ threadId: TH, title: 'New' })).toEqual({ ok: false, error: 'thread_deleted', message: 'This thread was deleted.' });
+  });
+});
+
+describe('group thread actions through the router', () => {
+  const AG = '11111111-2222-4333-8444-555555555555';
+  const AG2 = '11111111-2222-4333-8444-555555555556';
+  const TH = `th_${'a'.repeat(26)}`;
+  const nine = Array.from({ length: 9 }, (_, i) => AG.replace(/5$/, String(i)));
+
+  it('zod rejects a ninth member, a home thread as a group, a share outside the choices and a mention that is not an agent id', async () => {
+    setPersistentAgentsFacade(new FakeFacade());
+    const pa = caller();
+    const ack = GROUP_THREAD_DISCLOSURE_VERSION;
+    const bad: Array<Promise<unknown>> = [
+      pa.createThread({ memberAgentIds: nine, title: 'x', acknowledgedGroupDisclosureVersion: ack }),
+      pa.addThreadMember({ threadId: AG, agentId: AG2, share: 'none', acknowledgedGroupDisclosureVersion: ack }),
+      pa.addThreadMember({ threadId: TH, agentId: AG2, share: 'last5' as never, acknowledgedGroupDisclosureVersion: ack }),
+      pa.addThreadMember({ threadId: TH, agentId: AG2, share: 'none' } as never),
+      pa.addThreadMember({ threadId: TH, agentId: 'not-an-agent', share: 'none', acknowledgedGroupDisclosureVersion: ack }),
+      pa.removeThreadMember({ threadId: AG, agentId: AG2 }),
+      pa.continueThread({} as never),
+      pa.send({ threadId: TH, text: 'hi', mentions: ['not-an-agent'] }),
+      pa.send({ threadId: TH, text: 'hi', mentions: [AG, AG] }),
+      pa.send({ threadId: TH, text: 'hi', mentions: nine }),
+    ];
+    for (const c of bad) expect(await codeOf(c)).toBe('BAD_REQUEST');
+  });
+
+  it('create of a group, add, remove and Continue pass through; a conflict maps to its code', async () => {
+    const facade = new FakeFacade();
+    const seen: unknown[] = [];
+    const round = { round: 3, autoUsed: 0, limit: 6, paused: false, heldCount: 0 };
+    facade.createThread = async (input) => { seen.push(input); return { threadId: TH }; };
+    facade.addThreadMember = async (input) => { seen.push(input); };
+    facade.removeThreadMember = async (input) => { seen.push(input); };
+    facade.continueThread = async (input) => { seen.push(input); return { continued: true, round, released: 4 }; };
+    setPersistentAgentsFacade(facade);
+    const pa = caller();
+    const ack = GROUP_THREAD_DISCLOSURE_VERSION;
+    expect(await pa.createThread({ memberAgentIds: [AG, AG2], title: 'Plan', acknowledgedGroupDisclosureVersion: ack }))
+      .toEqual({ ok: true, threadId: TH });
+    expect(await pa.addThreadMember({ threadId: TH, agentId: AG2, share: 'last20', acknowledgedGroupDisclosureVersion: ack })).toEqual({ ok: true });
+    expect(await pa.removeThreadMember({ threadId: TH, agentId: AG2 })).toEqual({ ok: true });
+    expect(await pa.continueThread({ threadId: TH })).toEqual({ ok: true, continued: true, round, released: 4 });
+    expect(seen).toEqual([
+      { memberAgentIds: [AG, AG2], title: 'Plan', acknowledgedGroupDisclosureVersion: ack },
+      { threadId: TH, agentId: AG2, share: 'last20', acknowledgedGroupDisclosureVersion: ack },
+      { threadId: TH, agentId: AG2 },
+      { threadId: TH },
+    ]);
+    facade.removeThreadMember = async () => {
+      throw named('ConnectorError', 'A thread keeps at least one agent.', { kind: 'conflict', code: 'last_member' });
+    };
+    expect(await pa.removeThreadMember({ threadId: TH, agentId: AG })).toEqual({
+      ok: false, error: 'conflict', message: 'A thread keeps at least one agent.', retryAt: null,
+    });
   });
 });
 

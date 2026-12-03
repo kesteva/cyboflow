@@ -24,9 +24,12 @@ import type {
 } from '../../orchestrator/persistentAgentsBridge';
 import type { PersistentAgentStore } from '../../orchestrator/persistentAgents/persistentAgentStore';
 import { isValidLink } from '../../orchestrator/persistentAgents/persistentAgentStore';
-import { isDirectoryAgent, parseRemote, toConnectionHandle, type AgentRow, type ThreadsIdentity } from '../../orchestrator/persistentAgents/rows';
+import {
+  isDirectoryAgent, parseRemote, parseSystemView, toConnectionHandle, type AgentRow, type ThreadsIdentity,
+} from '../../orchestrator/persistentAgents/rows';
 import {
   DISABLED_AVAILABILITY,
+  digestRecordIds,
   buildActivityView,
   buildAgentView,
   buildThreadMessageViewFromRecord,
@@ -45,7 +48,10 @@ import {
   isConnectorCallable,
   type ActivityView,
   type AddCredentialInput,
+  type AgentThreadAddMemberInput,
+  type AgentThreadContinueOutcome,
   type AgentThreadCreateInput,
+  type AgentThreadRemoveMemberInput,
   type AgentThreadDeleteOutcome,
   type AgentThreadStatus,
   type AgentThreadUpdateInput,
@@ -104,7 +110,7 @@ export interface PersistentAgentsThreadsDeps {
   pager: Pick<HistoryPager, 'view' | 'loadOlder'>;
   directory: Pick<DirectorySync, 'registerPending'>;
   lifecycle: Pick<AgentLifecycle, 'disconnect' | 'repair' | 'probe'>;
-  management: Pick<ThreadManagement, 'create' | 'update' | 'remove'>;
+  management: Pick<ThreadManagement, 'create' | 'update' | 'remove' | 'addMember' | 'removeMember' | 'continueRound'>;
   history: Pick<HistorySettings, 'view' | 'refresh' | 'setEnabled' | 'deleteHistory'>;
 }
 
@@ -334,6 +340,24 @@ export class PersistentAgentsService implements PersistentAgentsFacade {
     return { opId: out.opId, action: out.kind === 'clear_thread' ? 'clear' : 'delete', state: out.state };
   }
 
+  /** Add a member to a group thread (the membership disclosure acknowledged). */
+  async addThreadMember(input: AgentThreadAddMemberInput): Promise<void> {
+    this.guard();
+    await this.threadWorkers().management.addMember(input);
+  }
+
+  /** Remove a member from a group thread. */
+  async removeThreadMember(input: AgentThreadRemoveMemberInput): Promise<void> {
+    this.guard();
+    await this.threadWorkers().management.removeMember(input);
+  }
+
+  /** Continue a paused thread (the next round opens; what was held is released as a digest). */
+  async continueThread(input: { threadId: string }): Promise<AgentThreadContinueOutcome> {
+    this.guard();
+    return this.threadWorkers().management.continueRound(input);
+  }
+
   historyState(): AgentThreadsHistoryView {
     const history = this.deps.threads?.history;
     return history ? history.view(this.signedIn()) : { ...UNKNOWN_HISTORY_VIEW };
@@ -376,6 +400,9 @@ export class PersistentAgentsService implements PersistentAgentsFacade {
         if (row) agents.set(sender, row);
       }
     }
+    // A digest links to the records it folds: the local ids of those this machine holds.
+    const folded = page.rows.flatMap((r) => digestRecordIds(parseSystemView(r.row.system_json)));
+    const messageIdsByRecordId = folded.length > 0 ? store.mapRecordIdsToMessageIds(folded) : new Map<string, string>();
     const history = this.deps.threads?.pager.view(threadId) ?? null;
     if (this.deps.threads && thread.opened_at === null && this.status().running) {
       void store.markThreadOpened(threadId).then((marked) => {
@@ -387,7 +414,7 @@ export class PersistentAgentsService implements PersistentAgentsFacade {
     return {
       agentId,
       threadId,
-      messages: page.rows.map((o) => buildThreadMessageViewFromRecord(o.row, { deliveries, agents, orderKey: o.orderKey })),
+      messages: page.rows.map((o) => buildThreadMessageViewFromRecord(o.row, { deliveries, agents, orderKey: o.orderKey, messageIdsByRecordId })),
       hasMore: page.hasMore || (history?.hasMore ?? false),
       earlierNotKept: history?.earlierNotKept ?? false,
       status: this.threadStatus(threadId),
@@ -408,7 +435,14 @@ export class PersistentAgentsService implements PersistentAgentsFacade {
       if (!current) throw new AgentNotSendableError('no_connection');
       if (current.state === 'revoked') throw new AgentNotSendableError('revoked');
     }
-    return this.post(threadId, agent, input.text, input.links ?? [], input.mentions ?? []);
+    const mentions = [...new Set(input.mentions ?? [])];
+    // A message addresses members of its thread by agent id (none = everyone); cyboflow cloud checks it again.
+    const members = new Set(this.deps.store.listThreadMemberRows([threadId]).map((m) => m.agent_id));
+    if (agent) members.add(agent.id);
+    if (!mentions.every((m) => members.has(m))) {
+      throw new InvalidAgentInputError('Mention only agents in this thread.', { field: 'text' });
+    }
+    return this.post(threadId, agent, input.text, input.links ?? [], mentions);
   }
 
   /** A pending post in a thread, under the account the thread (or its agent) belongs to; the outbox sends it. */

@@ -7,7 +7,14 @@
  * Part of the persistent-agents store (storeCore.ts has the write discipline).
  */
 import { THREAD_BAND_LEGACY, THREAD_BAND_SEQUENCED } from '../../../../../shared/types/persistentAgents';
-import { TURN_LIMIT_MAX, TURN_LIMIT_MIN, type MarkReadResponse, type ThreadPosition, type ThreadSummaryView } from '../../../../../shared/types/relayProtocol';
+import {
+  TURN_LIMIT_MAX,
+  TURN_LIMIT_MIN,
+  type MarkReadResponse,
+  type ThreadPosition,
+  type ThreadRoundView,
+  type ThreadSummaryView,
+} from '../../../../../shared/types/relayProtocol';
 import type { ThreadMessageRow, ThreadsIdentity } from '../rows';
 import { THREADS_QUEUE, a, threadEmit, type StoreCore } from './storeCore';
 import { getFeedStateRow, getThreadMessageRow, getThreadRow } from './threadReads';
@@ -195,6 +202,58 @@ export function applyThreadPatched(
       thread.is_home === 1 ? null : typeof summary.title === 'string' ? summary.title : thread.title,
       summary.archived ? 1 : 0, turnLimit, core.iso(), thread.id,
     );
+    const touches = new ThreadTouches();
+    touches.touch(thread);
+    return { result: true, emits: touches.emits() };
+  });
+}
+
+/**
+ * A membership change answered under account epoch `epoch` (POST or DELETE /threads/:id/members): the thread as the
+ * answer has it (members, round, head), on this account's live row. The same condition as applyThreadPatched: nothing
+ * is written when the epoch moved or the feed cursor is no longer `expected.cursor` (an older answer must not undo a
+ * newer change the feed brought meanwhile; the feed then brings the current state). The membership record itself
+ * comes with thread sync, like every record. Returns whether it applied.
+ */
+export function applyThreadMembershipAnswer(
+  core: StoreCore, identity: ThreadsIdentity, epoch: number, summary: ThreadSummaryView, expected: { cursor: string | null },
+): Promise<boolean> {
+  return core.write(THREADS_QUEUE, () => {
+    const fs = getFeedStateRow(core, identity);
+    const thread = getThreadRow(core, summary.threadId);
+    if (!fs || fs.epoch !== epoch || fs.cursor !== expected.cursor || !thread || !stampedFor(thread, identity) || thread.deleted_at !== null) {
+      return { result: false, emits: [] };
+    }
+    const r = applyThreadSummaryInTxn(core, identity, summary, { replaceReadMarker: false, newEpoch: null, accountEpoch: epoch }, core.iso());
+    if (!r) return { result: false, emits: [] };
+    const touches = new ThreadTouches();
+    touches.touch(r.row, r.deletedMessageIds);
+    return { result: true, emits: [...touches.emits(), threadEmit(r.row, 'members', [])] };
+  });
+}
+
+/**
+ * POST /threads/:id/continue answered under account epoch `epoch`: the round it opened (number, turns used, pause,
+ * held count), on the same condition as applyThreadMembershipAnswer. Returns whether it applied.
+ */
+export function applyThreadRoundAnswer(
+  core: StoreCore, identity: ThreadsIdentity, epoch: number, threadId: string, round: ThreadRoundView,
+  expected: { cursor: string | null },
+): Promise<boolean> {
+  return core.write(THREADS_QUEUE, () => {
+    const fs = getFeedStateRow(core, identity);
+    const thread = getThreadRow(core, threadId);
+    if (!fs || fs.epoch !== epoch || fs.cursor !== expected.cursor || !thread || !stampedFor(thread, identity) || thread.deleted_at !== null) {
+      return { result: false, emits: [] };
+    }
+    const count = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
+    if (!count(round.round) || !count(round.autoUsed) || !count(round.heldCount) || round.round < thread.round) {
+      return { result: false, emits: [] };
+    }
+    const limit = count(round.limit) && round.limit >= TURN_LIMIT_MIN && round.limit <= TURN_LIMIT_MAX ? round.limit : thread.turn_limit;
+    core.stmt(
+      'UPDATE persistent_agent_threads SET round = ?, auto_used = ?, turn_limit = ?, paused = ?, held_count = ?, updated_at = ? WHERE id = ?',
+    ).run(round.round, round.autoUsed, limit, round.paused ? 1 : 0, round.heldCount, core.iso(), thread.id);
     const touches = new ThreadTouches();
     touches.touch(thread);
     return { result: true, emits: touches.emits() };

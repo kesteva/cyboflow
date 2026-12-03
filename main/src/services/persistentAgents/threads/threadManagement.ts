@@ -3,11 +3,20 @@
  * it, set its turn limit, and "Delete thread everywhere" ("Clear" for an agent's home thread, which is never
  * deleted).
  *
- * - Create: one agent per thread until group chat ships with its membership disclosure (THREAD_CREATE_MEMBERS_MAX).
- *   The thread id is minted here (`th_` + 26 base32 characters), and the clientOpId is derived from it, so
- *   a retry after a lost answer (or a caller that passes the same id again) creates nothing new: the relay answers
- *   with the existing thread. The answer's summary is stored at once; the feed then brings the same state to every
- *   machine of the account.
+ * - Create: 1 to 8 agents. Several agents make a group thread, which needs the group-membership disclosure
+ *   acknowledged (GROUP_THREAD_DISCLOSURE_VERSION): every message, other agents' replies included, goes to each
+ *   member's vendor. The thread id is minted here (`th_` + 26 base32 characters), and the clientOpId is derived from
+ *   it, so a retry after a lost answer (or a caller that passes the same id again) creates nothing new: the relay
+ *   answers with the existing thread. The answer's summary is stored at once; the feed then brings the same state to
+ *   every machine of the account.
+ * - Group membership (design 6.4): add a member (with the disclosure acknowledged, sharing the last 20 messages as a
+ *   join digest or nothing) and remove one (a thread keeps at least one). A change is a record on cyboflow cloud, so
+ *   every machine orders it by position; this machine stores the answer's members and round when the feed did not
+ *   move meanwhile, and the membership record arrives with thread sync.
+ * - Continue (design 6.3): releases a paused thread by opening the next round, naming the round this machine shows
+ *   so a second machine (or a retry under a new id) cannot open two; a thread shown neither paused nor holding
+ *   anything is left alone. The desktop never computes the turn budget: rounds, turns used, the pause and what is
+ *   held are mirrored from cyboflow cloud.
  * - Rename, archive, turn limit: PATCH with a clientOpId reused by every retry of one action. The answer is stored
  *   only if the feed did not move while the call was out (another computer's newer change may have landed), else
  *   the feed brings the current state.
@@ -27,19 +36,28 @@ import type { LoggerLike } from '../../../orchestrator/types';
 import type { PersistentAgentStore } from '../../../orchestrator/persistentAgents/persistentAgentStore';
 import { toDeleteLedgerState, type ThreadRow, type ThreadsIdentity } from '../../../orchestrator/persistentAgents/rows';
 import {
+  SHARE_LAST_OPTIONS,
   THREAD_MEMBERS_MAX,
   THREAD_TITLE_MAX_CHARS,
+  TURN_LIMIT_DEFAULT,
   TURN_LIMIT_MAX,
   TURN_LIMIT_MIN,
   isAgentId,
   isGroupThreadId,
   isHomeThreadId,
   type PatchThreadRequest,
+  type RemoveMemberQuery,
   type ThreadSummaryView,
   type ThreadsDeleteKind,
   type ThreadsWriteExpectation,
 } from '../../../../../shared/types/relayProtocol';
-import { THREAD_CREATE_MEMBERS_MAX, type DeleteLedgerState } from '../../../../../shared/types/persistentAgents';
+import {
+  GROUP_THREAD_DISCLOSURE_VERSION,
+  THREAD_JOIN_SHARE_OPTIONS,
+  type AgentThreadContinueOutcome,
+  type DeleteLedgerState,
+  type ThreadJoinShare,
+} from '../../../../../shared/types/persistentAgents';
 import { InvalidAgentInputError, ThreadNotWritableError } from '../errors';
 import { ConnectorError } from '../connectorErrors';
 import {
@@ -81,10 +99,14 @@ export function createThreadOpId(threadId: string): string {
   return `ct:${threadId}`;
 }
 
+/** What each join choice shares with the new member (SHARE_LAST_OPTIONS on the wire). */
+const SHARE_LAST: Record<ThreadJoinShare, (typeof SHARE_LAST_OPTIONS)[number]> = { last20: 20, none: 0 };
+
 export type ThreadManagementStore = Pick<
   PersistentAgentStore,
   | 'getThreadsFeedState' | 'getThreadRow' | 'getAgentRow' | 'applyThreadCreated' | 'applyThreadPatched'
-  | 'recordThreadDeleteIssued' | 'listThreadDeleteLedgerRows'
+  | 'recordThreadDeleteIssued' | 'listThreadDeleteLedgerRows' | 'listThreadMemberRows'
+  | 'applyThreadMembershipAnswer' | 'applyThreadRoundAnswer'
 >;
 
 export interface ThreadManagementDeps {
@@ -107,6 +129,15 @@ export interface CreateThreadInput {
   turnLimit?: number;
   /** A thread id minted earlier (a retry of the same create); minted here when absent. */
   threadId?: string;
+  /** Required (= GROUP_THREAD_DISCLOSURE_VERSION) for several members. */
+  acknowledgedGroupDisclosureVersion?: number;
+}
+
+export interface AddMemberInput {
+  threadId: string;
+  agentId: string;
+  share: ThreadJoinShare;
+  acknowledgedGroupDisclosureVersion: number;
 }
 
 export interface UpdateThreadInput {
@@ -132,6 +163,9 @@ interface Pinned {
   identity: ThreadsIdentity;
   call: ThreadsCallOptions;
 }
+
+/** A group change made without the membership disclosure acknowledged (the dialog must show it first). */
+export const GROUP_DISCLOSURE_REQUIRED = 'Confirm what joining a group thread means first.';
 
 function validTurnLimit(v: number | undefined): boolean {
   return v === undefined || (Number.isSafeInteger(v) && v >= TURN_LIMIT_MIN && v <= TURN_LIMIT_MAX);
@@ -225,10 +259,10 @@ export class ThreadManagement {
     if (members.length < 1 || members.length > THREAD_MEMBERS_MAX || new Set(members).size !== members.length || !members.every(isAgentId)) {
       throw new InvalidAgentInputError(`A thread has 1 to ${THREAD_MEMBERS_MAX} different agents.`);
     }
-    // One agent until group chat ships with its membership disclosure (THREAD_CREATE_MEMBERS_MAX): a group sends
-    // every message, other agents' replies included, to each member's vendor, and nothing has said so yet.
-    if (members.length > THREAD_CREATE_MEMBERS_MAX) {
-      throw new InvalidAgentInputError('A thread has one agent for now: group threads are not available yet.');
+    // A group sends every message, other agents' replies included, to each member's vendor: the dialog must have
+    // said so (design 6.4).
+    if (members.length > 1 && input.acknowledgedGroupDisclosureVersion !== GROUP_THREAD_DISCLOSURE_VERSION) {
+      throw new InvalidAgentInputError(GROUP_DISCLOSURE_REQUIRED);
     }
     if (!validTurnLimit(input.turnLimit)) {
       throw new InvalidAgentInputError(`The turn limit is between ${TURN_LIMIT_MIN} and ${TURN_LIMIT_MAX}.`);
@@ -271,6 +305,96 @@ export class ThreadManagement {
     await this.deps.store.applyThreadPatched(identity, expect.expectEpoch, summary, sentAt);
     // Applied or not, the feed reads now: it brings the thread's current state to this machine either way.
     this.deps.onChanged?.();
+  }
+
+  /** A group thread of the signed-in account that takes changes now (not deleting). */
+  private groupThread(threadId: string, identity: ThreadsIdentity): ThreadRow {
+    if (!isGroupThreadId(threadId)) throw new InvalidAgentInputError(THREADS_ACTION_COPY.homeThread);
+    const thread = this.ownThread(threadId, identity);
+    if (thread.deleting === 1) throw new ThreadNotWritableError('deleting');
+    return thread;
+  }
+
+  /** The current members of a thread as this machine holds them. */
+  private members(threadId: string): string[] {
+    return this.deps.store.listThreadMemberRows([threadId]).map((m) => m.agent_id);
+  }
+
+  /**
+   * Add a member to a group thread, sharing the last 20 messages with it (a join digest to it only) or nothing.
+   * Needs the membership disclosure acknowledged. Resolves once cyboflow cloud recorded the join.
+   */
+  async addMember(input: AddMemberInput): Promise<void> {
+    if (!isAgentId(input.agentId)) throw new InvalidAgentInputError('Unknown agent.');
+    if (!(THREAD_JOIN_SHARE_OPTIONS as readonly string[]).includes(input.share)) throw new InvalidAgentInputError('Choose what to share.');
+    if (input.acknowledgedGroupDisclosureVersion !== GROUP_THREAD_DISCLOSURE_VERSION) {
+      throw new InvalidAgentInputError(GROUP_DISCLOSURE_REQUIRED);
+    }
+    const { identity, call } = this.pin(false);
+    const thread = this.groupThread(input.threadId, identity);
+    const members = this.members(thread.id);
+    if (members.includes(input.agentId)) throw new ConnectorError('conflict', THREADS_ACTION_COPY.alreadyMember, { code: CODE.already_member });
+    if (members.length >= THREAD_MEMBERS_MAX) throw new ConnectorError('conflict', THREADS_ACTION_COPY.memberLimit, { code: CODE.member_limit });
+    const expect = this.expectation(identity);
+    const sentAt = { cursor: this.deps.store.getThreadsFeedState(identity)?.cursor ?? null };
+    const clientOpId = this.opId('am');
+    const res = await this.send(expect, (e) => this.deps.transport.addMember(thread.id, {
+      clientOpId, agentId: input.agentId, shareLast: SHARE_LAST[input.share], ...e,
+    }, call));
+    await this.deps.store.applyThreadMembershipAnswer(identity, expect.expectEpoch, res.thread, sentAt);
+    this.deps.onChanged?.();
+  }
+
+  /** Remove a member from a group thread (its undelivered copies are withdrawn on cyboflow cloud). */
+  async removeMember(input: { threadId: string; agentId: string }): Promise<void> {
+    if (!isAgentId(input.agentId)) throw new InvalidAgentInputError('Unknown agent.');
+    const { identity, call } = this.pin(false);
+    const thread = this.groupThread(input.threadId, identity);
+    const members = this.members(thread.id);
+    if (!members.includes(input.agentId)) throw new ConnectorError('conflict', THREADS_ACTION_COPY.notMember, { code: CODE.not_member });
+    if (members.length <= 1) throw new ConnectorError('conflict', THREADS_ACTION_COPY.lastMember, { code: CODE.last_member });
+    const expect = this.expectation(identity);
+    const sentAt = { cursor: this.deps.store.getThreadsFeedState(identity)?.cursor ?? null };
+    const clientOpId = this.opId('rm');
+    const query = (e: ThreadsWriteExpectation): RemoveMemberQuery => ({ agentId: input.agentId, clientOpId, ...e });
+    const res = await this.send(expect, (e) => this.deps.transport.removeMember(thread.id, query(e), call));
+    await this.deps.store.applyThreadMembershipAnswer(identity, expect.expectEpoch, res.thread, sentAt);
+    this.deps.onChanged?.();
+  }
+
+  /**
+   * Continue a paused thread: the next round opens and what the last one held is released as a digest. Names the
+   * round this machine shows; another machine that continued first makes it refuse (the feed then shows the new
+   * round). A thread this machine shows neither paused nor holding anything is left alone (continued: false).
+   */
+  async continueRound(input: { threadId: string }): Promise<AgentThreadContinueOutcome> {
+    const { identity, call } = this.pin(false);
+    const thread = this.ownThread(input.threadId, identity);
+    if (thread.deleting === 1) throw new ThreadNotWritableError('deleting');
+    const shown = {
+      round: thread.round, autoUsed: thread.auto_used, limit: thread.turn_limit ?? TURN_LIMIT_DEFAULT,
+      paused: thread.paused === 1, heldCount: thread.held_count,
+    };
+    if (!shown.paused && shown.heldCount === 0) return { continued: false, round: shown, released: 0 };
+    const expect = this.expectation(identity);
+    const sentAt = { cursor: this.deps.store.getThreadsFeedState(identity)?.cursor ?? null };
+    const clientOpId = this.opId('cont');
+    let res;
+    try {
+      res = await this.send(expect, (e) => this.deps.transport.continueRound(thread.id, { clientOpId, expectRound: shown.round, ...e }, call));
+    } catch (err) {
+      // Another machine continued first: the feed brings the round it opened.
+      if (err instanceof ConnectorError && err.code === CODE.stale_round) this.deps.onChanged?.();
+      throw err;
+    }
+    await this.deps.store.applyThreadRoundAnswer(identity, expect.expectEpoch, thread.id, res.round, sentAt);
+    this.deps.onChanged?.();
+    const released = res.digests.reduce((n, d) => n + (d.system?.code === 'digest' ? d.system.recordIds.length : 0), 0);
+    return {
+      continued: true,
+      round: { round: res.round.round, autoUsed: res.round.autoUsed, limit: res.round.limit, paused: res.round.paused, heldCount: res.round.heldCount },
+      released,
+    };
   }
 
   /**

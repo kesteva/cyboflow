@@ -9,6 +9,8 @@ import {
   buildThreadMessageViewFromRecord,
   buildThreadSummaryView,
   legacySendFields,
+  buildReceiptView,
+  digestLabel,
 } from '../views';
 import {
   parseEpochStarts,
@@ -250,6 +252,45 @@ describe('buildThreadMessageViewFromRecord', () => {
     expect(v.kind).toBe('system');
     expect(v.systemCode).toBe('digest');
     expect(v.system).toEqual(digest);
+  });
+
+  it('a digest links the records it folds to the local messages held here, with fixed copy', () => {
+    const digest = { code: 'digest', reason: 'continue', round: 4, recordIds: ['rec_a', 'rec_b', 'rec_c'], forAgentId: null, part: 2, parts: 3 };
+    const v = buildThreadMessageViewFromRecord(
+      record({ sender_kind: 'system', record_kind: 'system', body: '', post_state: null, system_json: JSON.stringify(digest) }),
+      { deliveries: [], agents, messageIdsByRecordId: new Map([['rec_a', 'm-a'], ['rec_c', 'm-c']]) },
+    );
+    expect(v.digest).toEqual({
+      reason: 'continue', round: 4, recordIds: ['rec_a', 'rec_b', 'rec_c'], messageIds: ['m-a', null, 'm-c'], forAgentId: null,
+      part: 2, parts: 3, label: '3 held messages released (part 2 of 3)',
+    });
+    expect(digestLabel('held', 1, 1, 1)).toBe('1 held message released');
+    expect(digestLabel('join', 20, 1, 1)).toBe('Shared the last 20 messages with a new member');
+    // Any other record has no digest.
+    expect(buildThreadMessageViewFromRecord(record(), { deliveries: [], agents }).digest).toBeNull();
+  });
+
+  it('a user message\'s receipt counts pickups among the members it went to, leaving the skipped ones out', () => {
+    const v = buildThreadMessageViewFromRecord(record({ sender_kind: 'user', post_state: 'posted' }), {
+      deliveries: [
+        delivery('picked_up', { agent_id: AGENT }),
+        delivery('accepted', { agent_id: OTHER }),
+        delivery('on_bridge', { agent_id: '99999999-8888-4777-8666-555555555555' }),
+        delivery('skipped', { agent_id: '99999999-8888-4777-8666-555555555556', reason: 'removed' }),
+      ],
+      agents,
+    });
+    expect(v.receipt).toEqual({ pickedUp: 2, of: 3, skipped: 1 });
+    expect(buildReceiptView('user', [])).toBeNull();
+    expect(buildReceiptView('agent', [dv('picked_up')])).toBeNull();
+    expect(buildReceiptView('user', [dv('expired'), dv('declined', LATER, OTHER)])).toEqual({ pickedUp: 1, of: 2, skipped: 0 });
+  });
+
+  it('digested once released and no copy is still held', () => {
+    const released = buildThreadMessageViewFromRecord(record({ sender_kind: 'agent', sender_agent_id: AGENT, post_state: null }), {
+      deliveries: [delivery('digested', { agent_id: OTHER })], agents,
+    });
+    expect([released.held, released.digested]).toEqual([false, true]);
   });
 
   it('held, moved, expiry and the left-behind marker', () => {

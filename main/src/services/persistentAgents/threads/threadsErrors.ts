@@ -4,6 +4,7 @@
  * as `code`, never a server body.
  */
 import type { ConnectorErrorKind } from '../../../../../shared/types/persistentAgents';
+import { THREAD_MEMBERS_MAX, type ThreadsErrorCode } from '../../../../../shared/types/relayProtocol';
 import { ConnectorError } from '../connectorErrors';
 import {
   THREADS_ERROR_CODES as CODE,
@@ -40,17 +41,37 @@ export const THREADS_ACTION_COPY = {
   signedOut: 'Sign in to cyboflow cloud to do this.',
   notSynced: 'Still syncing with cyboflow cloud. Try again shortly.',
   failed: 'cyboflow cloud could not do this right now. Try again.',
+  alreadyMember: 'This agent is already in the thread.',
+  memberLimit: `A thread has at most ${THREAD_MEMBERS_MAX} agents.`,
+  lastMember: 'A thread keeps at least one agent.',
+  notMember: 'This agent is not in the thread.',
+  agentUnavailable: 'This agent is archived or not in your account yet.',
+  homeThread: "An agent's private thread always has just that agent.",
+  roundMoved: 'This thread was continued on another computer. Check it and try again.',
+  archived: 'This thread is archived.',
 } as const;
+
+/** The fixed copy of the protocol error codes a user action names specifically. */
+const MESSAGE_BY_CODE: ReadonlyArray<readonly [ThreadsErrorCode, string]> = [
+  [CODE.generation_conflict, THREADS_ACTION_COPY.generationConflict],
+  [CODE.operation_in_progress, THREADS_ACTION_COPY.operationInProgress],
+  [CODE.connection_unavailable, THREADS_ACTION_COPY.connectionUnavailable],
+  [CODE.already_member, THREADS_ACTION_COPY.alreadyMember],
+  [CODE.member_limit, THREADS_ACTION_COPY.memberLimit],
+  [CODE.last_member, THREADS_ACTION_COPY.lastMember],
+  [CODE.not_member, THREADS_ACTION_COPY.notMember],
+  [CODE.agent_unavailable, THREADS_ACTION_COPY.agentUnavailable],
+  [CODE.home_thread, THREADS_ACTION_COPY.homeThread],
+  [CODE.stale_round, THREADS_ACTION_COPY.roundMoved],
+  [CODE.thread_archived, THREADS_ACTION_COPY.archived],
+];
 
 export function threadsActionError(err: unknown): ConnectorError {
   if (err instanceof ConnectorError) return err;
   if (!isThreadsTransportError(err)) {
     return new ConnectorError('retryable', THREADS_ACTION_COPY.failed, { maybeDelivered: true, cause: err });
   }
-  const message = err.hasCode(CODE.generation_conflict) ? THREADS_ACTION_COPY.generationConflict
-    : err.hasCode(CODE.operation_in_progress) ? THREADS_ACTION_COPY.operationInProgress
-      : err.hasCode(CODE.connection_unavailable) ? THREADS_ACTION_COPY.connectionUnavailable
-        : THREADS_ACTION_COPY.failed;
+  const message = MESSAGE_BY_CODE.find(([code]) => err.hasCode(code))?.[1] ?? THREADS_ACTION_COPY.failed;
   return new ConnectorError(KIND[err.kind], message, {
     code: err.code, httpStatus: err.httpStatus, retryAfterMs: err.retryAfterMs, maybeDelivered: err.maybeReachedServer,
   });

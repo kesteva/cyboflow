@@ -42,6 +42,7 @@ import type {
   ThreadsFeedPage,
   ThreadsAccountState,
   ThreadsSnapshot,
+  ThreadRoundView,
   ThreadSummaryView,
   ThreadSyncPage,
 } from '../../../../shared/types/relayProtocol';
@@ -453,6 +454,23 @@ export class PersistentAgentStore {
     return threadWrites.applyThreadPatched(this.core, identity, epoch, summary, expected);
   }
 
+  /**
+   * A membership change (POST or DELETE /threads/:id/members) answered under account epoch `epoch`: the thread's
+   * members and round from the answer, when the feed cursor is still the one read before the call was sent.
+   */
+  applyThreadMembershipAnswer(
+    identity: ThreadsIdentity, epoch: number, summary: ThreadSummaryView, expected: { cursor: string | null },
+  ): Promise<boolean> {
+    return threadWrites.applyThreadMembershipAnswer(this.core, identity, epoch, summary, expected);
+  }
+
+  /** POST /threads/:id/continue answered under account epoch `epoch`: the new round, under the same condition. */
+  applyThreadRoundAnswer(
+    identity: ThreadsIdentity, epoch: number, threadId: string, round: ThreadRoundView, expected: { cursor: string | null },
+  ): Promise<boolean> {
+    return threadWrites.applyThreadRoundAnswer(this.core, identity, epoch, threadId, round, expected);
+  }
+
   /** POST /threads/:id/read answered under account epoch `epoch` (nothing written when it moved). */
   applyThreadReadResponse(identity: ThreadsIdentity, threadId: string, epoch: number, res: MarkReadResponse): Promise<boolean> {
     return threadWrites.applyThreadReadResponse(this.core, identity, threadId, epoch, res);
@@ -631,6 +649,11 @@ export class PersistentAgentStore {
 
   listThreadDeliveryRows(recordIds: readonly string[]): DeliveryRow[] {
     return threadReads.listDeliveryRows(this.core, recordIds);
+  }
+
+  /** The local message id of each record id this machine holds (a digest's links to the records it folds). */
+  mapRecordIdsToMessageIds(recordIds: readonly string[]): Map<string, string> {
+    return threadReads.mapRecordIdsToMessageIds(this.core, recordIds);
   }
 
   listThreadRangeRows(threadId: string, epoch: number): ThreadRangeRow[] {

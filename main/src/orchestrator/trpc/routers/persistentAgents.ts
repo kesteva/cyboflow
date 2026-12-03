@@ -14,6 +14,9 @@
  *   createThread          : mutation     -> CreateThreadResult       (idempotent on a passed client-minted threadId)
  *   updateThread          : mutation     -> OkResult                 (rename, archive/restore, turn limit)
  *   deleteThread          : mutation     -> DeleteThreadResult       ("Delete thread everywhere"; a home thread is cleared)
+ *   addThreadMember       : mutation     -> OkResult                 (group thread; needs the group disclosure acknowledged)
+ *   removeThreadMember    : mutation     -> OkResult                 (group thread; keeps at least one member)
+ *   continueThread        : mutation     -> ContinueThreadResult     (release a paused thread; a no-op when not paused)
  *   historyState          : query        -> AgentThreadsHistoryView  (local copy; unset -> unknown)
  *   refreshHistoryState   : mutation     -> HistoryResult            (GET /state; works without the entitlement)
  *   setHistoryEnabled     : mutation     -> HistoryResult            (on needs acknowledgedDisclosureVersion)
@@ -81,7 +84,7 @@ import {
   PERSISTENT_AGENT_MAX_THREAD_MESSAGE_BYTES,
   PERSISTENT_AGENT_VENDORS,
   PERSISTENT_AGENTS_ERROR_NAMES as N,
-  THREAD_CREATE_MEMBERS_MAX,
+  THREAD_JOIN_SHARE_OPTIONS,
   VENDOR_CREDENTIAL_VENDORS,
 } from '../../../../../shared/types/persistentAgents';
 import {
@@ -97,6 +100,7 @@ import type {
   AgentThreadsStatusView,
   AgentView,
   ConnectMutationResult,
+  ContinueThreadResult,
   ConnectorAvailabilityState,
   ConnectorErrorKind,
   ConnectorView,
@@ -160,6 +164,11 @@ const groupThreadId = z.string().regex(new RegExp(`^${THREAD_ID_PATTERN}$`));
 const agentId = z.string().regex(new RegExp(`^${AGENT_ID_PATTERN}$`));
 const threadTitle = z.string().max(THREAD_TITLE_MAX_CHARS).refine(noControlChars, 'Title contains control characters');
 const turnLimit = z.number().int().min(TURN_LIMIT_MIN).max(TURN_LIMIT_MAX);
+/** Agents a message addresses: agent ids, at most one per member, no repeats. */
+const mentions = z.array(agentId).max(PERSISTENT_AGENT_MAX_THREAD_MEMBERS)
+  .refine((ids) => new Set(ids).size === ids.length, 'An agent is mentioned twice');
+/** The group-membership disclosure version the create or add dialog showed (the service checks it is current). */
+const groupDisclosure = z.number().int().min(1);
 
 const connectionInput = z.discriminatedUnion('kind', [
   z.object({
@@ -481,7 +490,7 @@ export const persistentAgentsRouter = router({
       agentId: id.optional(),
       text: threadText,
       links: z.array(link).max(PERSISTENT_AGENT_MAX_LINKS).optional(),
-      mentions: z.array(id).max(PERSISTENT_AGENT_MAX_THREAD_MEMBERS).optional(),
+      mentions: mentions.optional(),
     }).strict().refine(exactlyOneThreadRef, THREAD_REF_MESSAGE))
     .mutation(({ input }): Promise<SendResult> => run((f) => f.send(input))),
 
@@ -494,12 +503,13 @@ export const persistentAgentsRouter = router({
 
   createThread: protectedProcedure
     .input(z.object({
-      // One agent until the group-membership disclosure exists (THREAD_CREATE_MEMBERS_MAX).
-      memberAgentIds: z.array(agentId).min(1).max(THREAD_CREATE_MEMBERS_MAX)
+      memberAgentIds: z.array(agentId).min(1).max(PERSISTENT_AGENT_MAX_THREAD_MEMBERS)
         .refine((ids) => new Set(ids).size === ids.length, 'An agent is listed twice'),
       title: threadTitle,
       turnLimit: turnLimit.optional(),
       threadId: groupThreadId.optional(),
+      // Several members: the group-membership disclosure the dialog showed (the service checks it).
+      acknowledgedGroupDisclosureVersion: groupDisclosure.optional(),
     }).strict())
     .mutation(({ input }): Promise<CreateThreadResult> => run((f) => f.createThread(input))),
 
@@ -518,6 +528,29 @@ export const persistentAgentsRouter = router({
   deleteThread: protectedProcedure
     .input(z.object({ threadId: id }).strict())
     .mutation(({ input }): Promise<DeleteThreadResult> => run((f) => f.deleteThread(input))),
+
+  addThreadMember: protectedProcedure
+    .input(z.object({
+      threadId: groupThreadId,
+      agentId,
+      share: z.enum(THREAD_JOIN_SHARE_OPTIONS),
+      acknowledgedGroupDisclosureVersion: groupDisclosure,
+    }).strict())
+    .mutation(({ input }): Promise<OkResult> => run(async (f) => {
+      await f.addThreadMember(input);
+      return EMPTY;
+    })),
+
+  removeThreadMember: protectedProcedure
+    .input(z.object({ threadId: groupThreadId, agentId }).strict())
+    .mutation(({ input }): Promise<OkResult> => run(async (f) => {
+      await f.removeThreadMember(input);
+      return EMPTY;
+    })),
+
+  continueThread: protectedProcedure
+    .input(z.object({ threadId: id }).strict())
+    .mutation(({ input }): Promise<ContinueThreadResult> => run((f) => f.continueThread(input))),
 
   historyState: protectedProcedure.query((): AgentThreadsHistoryView => {
     const unknown: AgentThreadsHistoryView = {

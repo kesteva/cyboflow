@@ -75,7 +75,7 @@ describe('several threads per agent', () => {
     expect(b.store.listThreadRows(b.identity).map((t) => t.id).sort()).toEqual([AGENT_A, AGENT_B, threadId].sort());
   });
 
-  it('a thread of several agents is refused without a request until group chat has its membership disclosure', async () => {
+  it('a thread of several agents is refused without a request unless the membership disclosure was acknowledged', async () => {
     const from = relay.requests.length;
     await expect(a.management.create({ memberAgentIds: [AGENT_A, AGENT_B], title: 'Group' })).rejects.toBeInstanceOf(InvalidAgentInputError);
     expect(routesSince(relay, a.device.deviceId, from)).toEqual([]);

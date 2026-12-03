@@ -40,6 +40,9 @@ function stubThreads(identity: ThreadsTransportIdentity | null = IDENTITY): Pers
       create: vi.fn(async () => ({ threadId: `th_${'a'.repeat(26)}` })),
       update: vi.fn(async () => undefined),
       remove: vi.fn(async () => ({ opId: 'clr:1', kind: 'clear_thread' as const, state: 'pending' as const })),
+      addMember: vi.fn(async () => undefined),
+      removeMember: vi.fn(async () => undefined),
+      continueRound: vi.fn(async () => ({ continued: false, round: { round: 1, autoUsed: 0, limit: 6, paused: false, heldCount: 0 }, released: 0 })),
     },
     history: {
       view: vi.fn(() => ({ ...UNKNOWN_HISTORY_VIEW, known: true, enabled: true })),
@@ -136,6 +139,25 @@ describe('PersistentAgentsService', () => {
     expect(threads.feed.noteActivity).toHaveBeenCalled();
     const page = svc.getThread({ agentId, limit: 10 });
     expect(page.messages.map((m) => [m.id, m.postState, m.sendState])).toEqual([[messageId, 'pending', 'queued']]);
+    // A message addresses members of its thread only (by agent id); nothing is stored otherwise.
+    await expect(svc.send({ agentId, text: 'hi', mentions: ['99999999-8888-4777-8666-555555555555'] }))
+      .rejects.toMatchObject({ name: 'InvalidAgentInputError', field: 'text' });
+  });
+
+  it('group actions go to the thread workers: add and remove a member, Continue', async () => {
+    h = makeHarness({ connectors: [createFakeConnector()], cutover: true });
+    const threads = stubThreads();
+    const svc = makeService(ON, threads);
+    const TH = `th_${'a'.repeat(26)}`;
+    const add = { threadId: TH, agentId: '99999999-8888-4777-8666-555555555555', share: 'last20' as const, acknowledgedGroupDisclosureVersion: 1 };
+    await svc.addThreadMember(add);
+    await svc.removeThreadMember({ threadId: TH, agentId: add.agentId });
+    expect(await svc.continueThread({ threadId: TH })).toMatchObject({ continued: false });
+    expect(threads.management.addMember).toHaveBeenCalledWith(add);
+    expect(threads.management.removeMember).toHaveBeenCalledWith({ threadId: TH, agentId: add.agentId });
+    expect(threads.management.continueRound).toHaveBeenCalledWith({ threadId: TH });
+    const off = makeService({ ...ON, killed: true }, threads);
+    await expect(off.continueThread({ threadId: TH })).rejects.toBeInstanceOf(PersistentAgentsDisabledError);
   });
 
   it('verify probes a directory agent through the directory only once its connection is bound; before that over protocol 1', async () => {
