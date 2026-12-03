@@ -193,10 +193,10 @@ export interface FakeThreadsDoorbellFrame {
   seq: number;
 }
 
-/** An opaque copy of the restorable state (see restore()). */
+/** An opaque copy of the restorable state, and of the restore fences at that point (see restore()). */
 export class FakeThreadsCheckpoint {
   /** @internal */
-  constructor(readonly state: StoreState) {}
+  constructor(readonly state: StoreState, readonly fences: RestoreFences) {}
 }
 
 // ---- State ------------------------------------------------------------------------------------------
@@ -420,7 +420,7 @@ export class FakeThreadsRelay {
   readonly requests: FakeThreadsRequest[] = [];
 
   private s: StoreState;
-  private readonly fences: RestoreFences;
+  private fences: RestoreFences;
   private readonly faults: Array<{ route?: ThreadsHttpRouteName; deviceId?: string; times: number; fault: FakeThreadsFault }> = [];
   private readonly doorbell = new Set<(f: FakeThreadsDoorbellFrame) => void>();
   private rungAt = 0;
@@ -524,7 +524,7 @@ export class FakeThreadsRelay {
 
   /** A copy of the restorable state now (the point a later restore() rolls back to). */
   checkpoint(): FakeThreadsCheckpoint {
-    return new FakeThreadsCheckpoint(clone(this.s));
+    return new FakeThreadsCheckpoint(clone(this.s), clone(this.fences));
   }
 
   /**
@@ -533,9 +533,15 @@ export class FakeThreadsRelay {
    * adopt off), each agent's generation becomes the higher of the two plus one, the epoch becomes the new
    * recovery generation, every thread gets the boundary (epoch, head + 1), and non-terminal deliveries go back
    * to queued. With `recovering`, every call answers `recovering` until finishRecovery().
+   *
+   * With `fencesLost`, the restore fences are rolled back to the checkpoint as well (the store that keeps them
+   * was itself restored past a delete): recovery re-applies nothing that came after the checkpoint, and only a
+   * desktop re-sending the deletes in its ledger, with their original bounds, erases those records again. The
+   * recovery generation is never rolled back.
    */
-  restore(cp: FakeThreadsCheckpoint, opts: { recovering?: boolean } = {}): void {
+  restore(cp: FakeThreadsCheckpoint, opts: { recovering?: boolean; fencesLost?: boolean } = {}): void {
     this.s = clone(cp.state);
+    if (opts.fencesLost) this.fences = { ...clone(cp.fences), recoveryGeneration: this.fences.recoveryGeneration };
     const f = this.fences;
     f.recoveryGeneration += 1;
     if (f.historyGeneration > this.s.historyGeneration) {

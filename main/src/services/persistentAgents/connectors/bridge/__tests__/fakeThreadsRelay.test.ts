@@ -425,7 +425,7 @@ describe('fake thread store: deletes', () => {
     expect((await acc.d2.deleteHistory({ opId: 'op-hist', historyGeneration: 2 })).repeat).toBe(true);
   });
 
-  it('a delete re-sent after a restore carries its original bound and never erases newer records', async () => {
+  it('a delete re-sent after a restore that kept its fence changes nothing and erases no newer record', async () => {
     const acc = await account();
     await post(acc, A, 'one');
     await post(acc, A, 'two');
@@ -433,13 +433,69 @@ describe('fake thread store: deletes', () => {
     const accepted = await acc.d1.deleteThread(A, { opId: 'op-clear' });
     expect(accepted.bound).toEqual({ kind: 'clear_thread', threadId: A, through: { epoch: 1, seq: 2 } });
     acc.relay.restore(cp);
-    // the restore fence re-applied the clear the checkpoint predates
+    // the restore fence re-applied the clear the checkpoint predates, before any re-send
     expect(acc.relay.records(A)).toEqual([]);
     const newer = await post(acc, A, 'three');
     expect([newer.epoch, newer.seq]).toEqual([2, 3]);
     const resent = await acc.d1.deleteThread(A, { opId: 'op-clear', throughEpoch: 1, throughSeq: 2 });
     expect(resent.bound).toEqual(accepted.bound);
     expect(acc.relay.records(A).map((r) => r.body)).toEqual(['three']);
+  });
+
+  describe('a restore that also lost the fences: only the re-sent ledger erases', () => {
+    it('a clear re-sent with its original bound erases exactly the records at or below it', async () => {
+      const acc = await account();
+      await post(acc, A, 'one');
+      await post(acc, A, 'two');
+      const cp = acc.relay.checkpoint();
+      const accepted = await acc.d1.deleteThread(A, { opId: 'op-clear' });
+      acc.relay.restore(cp, { fencesLost: true });
+      expect(acc.relay.records(A).map((r) => r.body)).toEqual(['one', 'two']);
+      expect(acc.relay.summary(A)?.clearedThrough).toBeNull();
+      const newer = await post(acc, A, 'three');
+      expect([newer.epoch, newer.seq]).toEqual([2, 3]);
+      const resent = await acc.d2.deleteThread(A, { opId: 'op-clear', throughEpoch: 1, throughSeq: 2 });
+      expect([resent.bound, resent.repeat]).toEqual([accepted.bound, false]);
+      expect(acc.relay.records(A).map((r) => r.body)).toEqual(['three']);
+      expect(acc.relay.summary(A)?.clearedThrough).toEqual({ epoch: 1, seq: 2 });
+    });
+
+    it('a thread delete re-sent with a bound below the head erases up to it and keeps the thread', async () => {
+      const acc = await account();
+      await acc.d1.createThread({ threadId: G, clientOpId: op('ct'), title: 'Plan', memberAgentIds: [A], ...acc.w() });
+      await post(acc, G, 'one');
+      const cp = acc.relay.checkpoint();
+      const accepted = await acc.d1.deleteThread(G, { opId: 'op-del' });
+      acc.relay.completeOperations();
+      acc.relay.restore(cp, { fencesLost: true });
+      expect(acc.relay.records(G).map((r) => r.body)).toEqual(['one']);
+      expect((await acc.d1.getSnapshot()).deletedThreadIds).toEqual([]);
+      await post(acc, G, 'written after the restore');
+      const resent = await acc.d2.deleteThread(G, { opId: 'op-del', throughEpoch: 1, throughSeq: 1 });
+      expect(resent.bound).toEqual(accepted.bound);
+      acc.relay.completeOperations();
+      expect(acc.relay.records(G).map((r) => r.body)).toEqual(['written after the restore']);
+      const snap = await acc.d1.getSnapshot();
+      expect(snap.deletedThreadIds).toEqual([]);
+      expect(snap.threads.find((t) => t.threadId === G)).toMatchObject({ deleting: false, clearedThrough: { epoch: 1, seq: 1 } });
+    });
+
+    it('a history delete re-sent with its generation erases what predates the restore and keeps the rest', async () => {
+      const acc = await account([A, B]);
+      await post(acc, A, 'a');
+      await post(acc, B, 'b');
+      const cp = acc.relay.checkpoint();
+      await acc.d1.deleteHistory({ opId: 'op-hist' });
+      acc.relay.restore(cp, { fencesLost: true });
+      expect(acc.relay.accountState().historyGeneration).toBe(1);
+      expect([acc.relay.records(A).length, acc.relay.records(B).length]).toEqual([1, 1]);
+      await post(acc, A, 'written after the restore');
+      const resent = await acc.d2.deleteHistory({ opId: 'op-hist', historyGeneration: 2 });
+      expect(resent.bound).toEqual({ kind: 'delete_history', historyGeneration: 2 });
+      expect(acc.relay.records(A).map((r) => r.body)).toEqual(['written after the restore']);
+      expect(acc.relay.records(B)).toEqual([]);
+      expect(acc.relay.accountState().historyGeneration).toBe(2);
+    });
   });
 
   it('the turn limit and archive can be patched; a home thread takes no title', async () => {
