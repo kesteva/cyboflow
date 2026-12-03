@@ -198,7 +198,7 @@ export function listThreadRangeRows(core: StoreCore, threadId: string, epoch: nu
 
 /**
  * SQL predicate over a thread aliased `t`: a home thread whose agent's current connection is not bound to agent
- * threads yet. Its posts are held until the bind (design 8): the post outbox does not claim them and they do not
+ * threads yet. Its posts are held until the bind: the post outbox does not claim them and they do not
  * keep the feed on its active cadence.
  */
 export const HOME_THREAD_HELD_UNTIL_BOUND_SQL = `EXISTS (SELECT 1 FROM persistent_agent_connections hc

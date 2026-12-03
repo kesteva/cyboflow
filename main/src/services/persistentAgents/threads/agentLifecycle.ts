@@ -1,7 +1,7 @@
 /**
  * AgentLifecycle — replace, repair, disconnect, probe and verify of an agent's connection through the account
- * directory's operations. Not wired in yet: the protocol-1 swap and revoke in ConnectionService keep running
- * until the cut-over routes agents the directory knows here.
+ * directory's operations, for the agents the directory knows (the composition routes them here); an agent the
+ * directory does not know keeps the protocol-1 swap and revoke in ConnectionService.
  *
  * Every operation is addressed by agent id and names the directory generation this machine holds
  * (persistent_agents.relay_generation); the directory refuses a stale one (generation_conflict). Because nothing

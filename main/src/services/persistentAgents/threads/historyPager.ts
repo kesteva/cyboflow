@@ -1,5 +1,5 @@
 /**
- * HistoryPager — a thread's older records, a page at a time, when the user asks for them. Not wired in yet.
+ * HistoryPager — a thread's older records, a page at a time, when the user asks for them.
  *
  * GET /threads/:id/messages pages backward (THREADS_PAGE_DEFAULT_LIMIT records, at most 1 MiB, bounded by the
  * server). Each page is applied in one store transaction that also records which seq ranges this machine holds

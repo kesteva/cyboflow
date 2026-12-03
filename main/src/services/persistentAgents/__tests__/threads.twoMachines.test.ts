@@ -1,5 +1,5 @@
 /**
- * Two-machine parity on the in-memory thread store double (design 8, the D1 activation list): two full
+ * Two-machine parity of the cut-over on the in-memory thread store double: two full
  * persistent-agents compositions, each with its own database and its own device of one account, share one double.
  *
  * Machine A starts from a pre-cut-over database (migrations up to the one before the cut-over, with pre-thread

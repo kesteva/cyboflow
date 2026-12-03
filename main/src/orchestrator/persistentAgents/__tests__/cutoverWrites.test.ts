@@ -240,7 +240,7 @@ describe('activateSwap: the old Bridge connection was never bound, so its revoke
     for (const [id, state] of [['picked', 'on_bridge'], ['imported', 'on_bridge'], ['probe', 'on_bridge'], ['failed', 'failed']]) {
       expect(row(id), id).toMatchObject({ band: 0, legacy_send_state: state });
     }
-    // The re-posts are held until the agent's connection is bound (design 8), then go out under their old ids.
+    // The re-posts are held until the agent's connection is bound, then go out under their old ids.
     expect(await store.claimThreadPost(ID, { epoch: 1, now: clock.now(), leaseMs: 1_000 })).toBeNull();
   });
 

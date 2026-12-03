@@ -28,8 +28,8 @@
 -- uniqueness (it is the cf/<handle>/ branch prefix). persistent_agent_connections gains bind_state (the
 -- connection's cut-over state as the relay reports it; NULL until reported).
 --
--- Safe and inert on a release build and with the feature off: nothing reads or writes these tables until the
--- thread workers are wired in, and the one backfill touches only existing agent rows. Every write goes through
+-- Safe on a release build and with the feature off: only the agent-thread workers read or write these tables,
+-- and they run only while the feature runs; the one backfill touches only existing agent rows. Every write goes through
 -- the persistent-agents store (orchestrator/persistentAgents/store/). Enums are code-validated (protocol
 -- enums in shared/types/relayProtocol.ts): NO CHECK constraints (migration-123 lesson). Timestamps are
 -- ISO-8601 text written by the app (Date#toISOString; relay epoch-ms times are converted on write) — no

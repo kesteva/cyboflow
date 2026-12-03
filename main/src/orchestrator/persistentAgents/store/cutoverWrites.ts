@@ -1,5 +1,5 @@
 /**
- * The per-connection cut-over to agent threads (design 8), as this machine records it:
+ * The per-connection cut-over to agent threads, as this machine records it:
  *
  * - A connection's bind state (unbound → importing → bound, never lowered). The relay's directory reports it in
  *   the connection summary (directoryWrites mirrors it); this machine also records what its own bind call
@@ -394,7 +394,7 @@ export type LegacyAmbiguousOutcome =
 export type LegacyAmbiguousSettle = 'awaiting_import' | 'reposted' | 'failed' | 'stale';
 
 /**
- * Settle one ambiguous pre-thread send before its connection's bind (design 8). An unresolved send younger than
+ * Settle one ambiguous pre-thread send before its connection's bind. An unresolved send younger than
  * the mailbox's retention (LIVE_RETENTION_MS, by its creation time) becomes a pending post with its old id as
  * clientOpId, at the bottom of the home thread (a home-thread post's delivery uses its clientOpId as the envelope
  * id, so the mailbox's dedupe recognises a copy it already holds). An older one is shown failed, frozen just
@@ -427,7 +427,7 @@ export function isYoungerThanRetention(core: StoreCore, createdAt: string): bool
 }
 
 /**
- * The design-8 rule for a pre-thread send whose outcome cannot be confirmed, INSIDE a caller's transaction: younger
+ * The cut-over rule for a pre-thread send whose outcome cannot be confirmed, INSIDE a caller's transaction: younger
  * than the mailbox's retention (LIVE_RETENTION_MS, by its creation time) and stamped with an account, it becomes a
  * pending post with its old id as clientOpId at the bottom of the home thread; otherwise it is shown failed with
  * Resend, frozen just after the pre-cut-over rows, keeping its text.

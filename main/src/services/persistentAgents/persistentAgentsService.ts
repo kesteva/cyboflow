@@ -3,7 +3,7 @@
  * guards, input checks and delegation to the store, the connection service, the credential service and the
  * agent-thread workers.
  *
- * Messages live in threads (design 7): an agent's messages are its home thread (thread id = agent id). A send is
+ * Messages live in threads: an agent's messages are its home thread (thread id = agent id). A send is
  * a pending post in that thread, sent by the post outbox under the account the agent belongs to; a thread read
  * is this machine's copy of the thread (pre-cut-over rows, sequenced records, pending posts, in the order the
  * store decides). Reading a thread marks it opened here, so its records are synced from then on.
@@ -282,7 +282,7 @@ export class PersistentAgentsService implements PersistentAgentsFacade {
     }
     if (!this.status().running || this.deps.isThreadsKilled() || !isConnectorCallable(threads.transport.availability())) return 'paused';
     if (this.deps.store.getThreadsFeedState(identity)?.threads_enabled === 0) return 'paused';
-    // The agent's connection has not moved onto agent threads yet: posts wait for the bind (design 8).
+    // The agent's connection has not moved onto agent threads yet: posts wait for the bind.
     if (this.deps.store.isHomeThreadHeldUntilBound(threadId)) return 'awaiting_cutover';
     return 'ready';
   }

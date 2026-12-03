@@ -359,7 +359,7 @@ export function buildDeliveryView(row: DeliveryRow): AgentThreadDeliveryView {
   };
 }
 
-/** The pre-thread send fields the D1 renderer reads (deriveSendLabel), derived from a post and its deliveries. */
+/** The pre-thread send fields the renderer's send label reads (deriveSendLabel), derived from a post and its deliveries. */
 export interface LegacySendFields {
   sendState: SendState | null;
   pickedUpAt: string | null;
@@ -468,7 +468,7 @@ function buildDigestView(system: ThreadSystemView | null, messageIds: ReadonlyMa
 }
 
 /**
- * Whether the user can move this row out of its thread (design 6.2): an agent's message or delivery report, in that
+ * Whether the user can move this row out of its thread: an agent's message or delivery report, in that
  * agent's own home thread (thread id = agent id), sequenced (the relay holds it under a record id), not left behind
  * by a server restore, and not past its expiry (an expired record is no longer served, so it cannot be moved).
  */

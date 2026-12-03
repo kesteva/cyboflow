@@ -170,7 +170,7 @@ export function failureCopy(f: FailureLike): FailureCopy {
   }
 }
 
-/** Top of a thread whose older history the account does not hold (design 5.1). */
+/** Top of a thread whose older history the account does not hold. */
 export const EARLIER_NOT_KEPT_NOTE =
   'Earlier messages were not kept in your account. They may be on the machine that wrote them.';
 
@@ -194,7 +194,7 @@ export const MEMBER_NOT_HERE_COPY =
   "This agent isn't set up on this computer yet. It appears here once your agents finish syncing.";
 
 /**
- * What membership means, shown by the New thread and Add member dialogs (design 6.4). The wording is pinned by a
+ * What membership means, shown by the New thread and Add member dialogs. The wording is pinned by a
  * test; raise GROUP_THREAD_DISCLOSURE_VERSION in shared/types/persistentAgents.ts whenever it changes.
  */
 export const THREAD_JOIN_CONSENT =

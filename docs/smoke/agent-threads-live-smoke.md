@@ -78,7 +78,7 @@ staging), and know that switching them off again stops every send the same way.
 
 - [ ] Quit B, post 3 messages on A, post 2 vendor replies, relaunch B. -> B catches up in order with no
   duplicate, and A is not disturbed (it still shows every message once; nothing went missing from it).
-- Automated: `threads/__tests__/d2Acceptance.test.ts` (a machine offline for 8 days),
+- Automated: `threads/__tests__/historyAcceptance.test.ts` (a machine offline for 8 days),
   `threads/__tests__/threadFeed.test.ts`.
 
 ### M5. A group thread
@@ -121,7 +121,7 @@ staging), and know that switching them off again stops every send the same way.
   dialog shows the pinned text and the switch flips only after "Keep history". -> a new record has no expiry and
   older ones keep theirs. Turn it off: new records expire again and kept ones stay. B shows the switch state
   within one tick.
-- Automated: `threads/__tests__/historySettings.test.ts`, `threads/__tests__/d2Acceptance.test.ts` (off, on,
+- Automated: `threads/__tests__/historySettings.test.ts`, `threads/__tests__/historyAcceptance.test.ts` (off, on,
   off), `HistorySyncSection.test.tsx`, `historyCopy.test.ts`. **Look** at the dialog on A and the switch on B.
 
 ### M10. Delete a thread everywhere
@@ -138,7 +138,7 @@ staging), and know that switching them off again stops every send the same way.
   option is off only if you turned it off; B drops the cleared messages when its feed next applies the
   account's raised cleared point; a post that B had queued before the delete is refused once as stale, then
   sent under the new history generation, without re-uploading anything B already held.
-- Automated: `threads/__tests__/threadDeletes.test.ts`, `threads/__tests__/d2Acceptance.test.ts` (a history
+- Automated: `threads/__tests__/threadDeletes.test.ts`, `threads/__tests__/historyAcceptance.test.ts` (a history
   delete while B is stale), `threads/__tests__/postOutbox.test.ts`, `HistorySyncSection.test.tsx`. **Look** at
   the confirmation text and at both machines.
 
@@ -148,7 +148,7 @@ staging), and know that switching them off again stops every send the same way.
   private runbook's recovery step). -> both machines take a new snapshot; records they hold that the account no
   longer has stay and are marked "not in your account"; a post attempted before the recovery shows "outcome
   unknown" with Resend and is never re-sent on its own; nothing is duplicated and nothing is re-uploaded.
-- Automated: `threads/__tests__/recovery.test.ts`, `threads/__tests__/d2Acceptance.test.ts` (a simulated
+- Automated: `threads/__tests__/recovery.test.ts`, `threads/__tests__/historyAcceptance.test.ts` (a simulated
   restore).
 
 ### M13. The kept quota
@@ -157,7 +157,7 @@ staging), and know that switching them off again stops every send the same way.
   and A posts 5 KB. -> the message is stored with a 7-day
   expiry, the thread and Settings show "History full", delivery still happens; after the quota is raised the
   next message is kept.
-- Automated: `threads/__tests__/d2Acceptance.test.ts` (the quota fallback), `HistorySyncSection.test.tsx`.
+- Automated: `threads/__tests__/historyAcceptance.test.ts` (the quota fallback), `HistorySyncSection.test.tsx`.
 
 ### M14. An 8-member round
 
@@ -188,7 +188,7 @@ staging), and know that switching them off again stops every send the same way.
   expiry pass with its clock moved 8 days ahead. -> records written with
   the option off, and the deliveries of messages nobody picked up, are gone; an unpicked envelope shows
   "Expired"; kept records stay. B shows the gap for the range it no longer has anywhere.
-- Automated: `threads/__tests__/d2Acceptance.test.ts` (a machine offline for 8 days),
+- Automated: `threads/__tests__/historyAcceptance.test.ts` (a machine offline for 8 days),
   `threads/__tests__/historyPager.test.ts`.
 
 ### M17. Account deleted

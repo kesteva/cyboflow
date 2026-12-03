@@ -1,5 +1,5 @@
 /**
- * DirectorySync — puts this machine's agents in the account directory, and renames them. Not wired in yet.
+ * DirectorySync — puts this machine's agents in the account directory, and renames them.
  *
  * Registration (POST /agents) creates the agent's directory entry and its home thread on cyboflow cloud. It never
  * fails on a handle: when the requested handle is taken in the account, the directory stores the agent under a

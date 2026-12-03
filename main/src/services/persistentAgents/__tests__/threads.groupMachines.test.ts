@@ -1,10 +1,10 @@
 /**
- * Two-machine acceptance for group threads (design 6, the G activation list) on the in-memory thread store double:
+ * Two-machine acceptance for group threads on the in-memory thread store double:
  * two full persistent-agents compositions, each with its own database and its own device of one account, share one
  * double, and everything goes through the service facade the router calls, so what is asserted is what the
  * renderer is given. The agents were created elsewhere; both machines adopt them from the directory.
  *
- * - an 8-member round at the turn limit, every vendor answering everything it reads: at most the design's worst case
+ * - an 8-member round at the turn limit, every vendor answering everything it reads: at most the worst case the turn budget allows
  *   of envelopes, the thread paused with the same count on both machines, the held cap reached, then refused;
  * - held, digest and Continue from the second machine: one digest each member reads, linked to what it folds, then
  *   the new round's free replies;

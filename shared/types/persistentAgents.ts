@@ -787,7 +787,7 @@ export interface AgentThreadAddMemberInput {
 /** Remove a member from a group thread (a thread keeps at least one). */
 export interface AgentThreadRemoveMemberInput { threadId: string; agentId: string }
 /**
- * "Move to thread…" (design 6.2): an agent's message in its home thread (messageId, a local message id) into a group
+ * "Move to thread…": an agent's message in its home thread (messageId, a local message id) into a group
  * thread the agent is a current member of, addressing only `mentions` (agent ids of the target's current members;
  * none = nobody). Cyboflow cloud appends one new record there, sent by the agent and marked moved by the user; the
  * message stays in the home thread. Moving opens a round in the target.

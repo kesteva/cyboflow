@@ -1,5 +1,5 @@
 /**
- * "Move to thread…" (design 6.2) against the in-memory thread store double, two machines of one account: a vendor
+ * "Move to thread…" against the in-memory thread store double, two machines of one account: a vendor
  * reply that names no thread lands in the agent's private home thread (the tool result says so); the view offers the
  * group threads the agent is in; a move from either machine appends one record in the group, sent by the agent,
  * marked moved by the user, addressing only the members named, and opens a round; the message stays in the home

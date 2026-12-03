@@ -342,7 +342,7 @@ export class PersistentAgentStore {
 
   // ---- Agent threads ------------------------------------------------------------------------------
   // Every thread write is ONE transaction on the threads queue, compare-and-set on what the request was
-  // made from (store/feedWrites.ts, store/threadSyncWrites.ts). Nothing here is wired in yet.
+  // made from (store/feedWrites.ts, store/threadSyncWrites.ts).
 
   /** Apply GET /snapshot (expected.cursor = the stored feed cursor when it was requested; null = none). */
   applyThreadsSnapshot(

@@ -6,7 +6,7 @@
  *   and the account and origin it was written under: it is only ever claimed under that account.
  * - Posts of one thread leave in insert order: a later post waits while an earlier one is still pending.
  * - A post to a home thread waits while the agent's current connection is not bound to agent threads yet
- *   (design 8: the user's posts to that agent stay pending until the cut-over of its connection).
+ *   (the user's posts to that agent stay pending until the cut-over of its connection).
  * - A pending post records the account epoch of its FIRST attempt. After an epoch change (a server restore)
  *   an attempted post is never re-sent on its own: it becomes outcome_unknown and waits for Resend.
  * - A post that stops (failed for good, or outcome unknown) keeps its text and its reason and is frozen at

@@ -145,7 +145,7 @@ function NewThreadForm({
 }
 
 /**
- * "New thread": a name, 1 to 8 of the agents that are not archived, and what membership means (design 6.4). The
+ * "New thread": a name, 1 to 8 of the agents that are not archived, and what membership means. The
  * form mounts afresh each time the dialog opens, so it never shows the last use. On success the new thread opens.
  */
 export function NewThreadDialog({

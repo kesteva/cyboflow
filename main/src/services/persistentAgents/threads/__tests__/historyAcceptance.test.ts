@@ -74,7 +74,7 @@ const shown = (m: Machine, threadId: string): Array<[string, number]> =>
 /** The messages the relay holds in a thread (system records, such as a group's join records, left out). */
 const onRelay = (threadId: string): string[] => relay.records(threadId).filter((r) => r.kind !== 'system').map((r) => r.body);
 
-describe('D2 acceptance, two machines', () => {
+describe('several threads, the history option, deletes and restores: two machines', () => {
   it('a machine offline for 8 days comes back: its own copy is kept, what expired meanwhile is a closed gap, the rest syncs', async () => {
     relay.vendorPost(AGENT_A, { body: 'seen by both' });
     await sync(a, b);

@@ -321,7 +321,7 @@ export function applyThreadSummaryInTxn(
   }
   replaceMembersInTxn(core, id, s.members, now);
   const deletedMessageIds = deleteClearedInTxn(core, id, cleared, opts.accountEpoch, now);
-  // Only rows stamped with this account: an unassigned pre-cut-over row was never in it (design 5.3).
+  // Only rows stamped with this account: an unassigned pre-cut-over row was never in it.
   if (clearRaised && s.isHome) deletedMessageIds.push(...deleteUnlinkedLegacyInTxn(core, id, identity));
   const leftBehindMessageIds = markLeftBehindInTxn(core, id, starts, now);
   const row = getThreadRow(core, id);
@@ -389,7 +389,7 @@ export function deleteClearedInTxn(
 /**
  * A clear was first applied here (its bound rose above the one held): delete the thread's pre-cut-over rows no
  * import linked to a record. Every one of them predates any record of the thread, so every bound covers them.
- * `onlyStamped` keeps the rows not stamped with that account (unassigned rows, design 5.3); null deletes them all
+ * `onlyStamped` keeps the rows not stamped with that account (unassigned rows); null deletes them all
  * (this machine's own Clear of a thread it shows). A row a protocol-1 mailbox still holds comes back through the
  * read-only pull or the bind's import.
  */

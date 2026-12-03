@@ -36,7 +36,7 @@ export async function markSwapState(core: StoreCore, n: string, from: SwapState,
  * old Bridge connection that was never bound to agent threads had its protocol-1 mailbox deleted by the revoke that
  * precedes this step, taking with it every pre-thread send it still held for the vendor. Its pre-thread sends that
  * nobody picked up (on the bridge or sent, with no pickup) or whose outcome was unknown (ambiguous) are therefore
- * settled by the design-8 in-flight rule: re-posted to the home thread under their old id when younger than the
+ * settled by the cut-over's in-flight rule: re-posted to the home thread under their old id when younger than the
  * mailbox's retention, else shown failed with Resend (settleUnresolvedLegacySendInTxn). A row a cut-over import
  * already matched (it carries a record id) is the relay's to deliver and is left alone.
  */

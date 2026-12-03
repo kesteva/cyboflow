@@ -1,7 +1,7 @@
 /**
  * In-memory double of the account's thread store on cyboflow cloud, for tests. It implements ThreadsTransport
  * (one method per HTTP route of the protocol-2 thread API) for any number of devices signed in to ONE account,
- * and follows the rules the design gives the real service, as far as a desktop can observe them:
+ * and follows the rules of the real service, as far as a desktop can observe them:
  *
  * - snapshot, and a feed ordered by change_seq that is an index over current state (a row changed twice appears
  *   once, later), with resync below the pruned deletion floor and reset on an epoch change;
@@ -19,7 +19,7 @@
  *   turn budget, and fault injection (a lost response after commit among them);
  * - the mailbox's admission on hand-off and on every vendor read: an expired copy (7 days, or its record's
  *   expiry) or one a member removal fenced is never served, whether or not a sweep has run;
- * - a connection's protocol-1 mailbox (what it held before the cut-over) and the import at the bind (design 8):
+ * - a connection's protocol-1 mailbox (what it held before the cut-over) and the import at the bind:
  *   inbound becomes agent records in the home thread naming the envelope in importedFrom, every outbound envelope
  *   still held becomes a user record whose clientOpId is that envelope id, with its one delivery under that id (so
  *   a re-post of the same id is answered with that record), each expiring 7 days after its envelope was created.
@@ -581,7 +581,7 @@ export class FakeThreadsRelay {
   }
 
   /**
-   * The bind's import (design 8): the connection's protocol-1 inbound becomes agent records in the home thread
+   * The bind's import: the connection's protocol-1 inbound becomes agent records in the home thread
    * (importedFrom = the envelope), every outbound envelope still held becomes a user record whose clientOpId is the
    * envelope id, with one delivery under that envelope id, unless a delivery already holds that envelope id (a
    * re-post of the same send came first). Each expires 7 days after its envelope was created. The imported inbound

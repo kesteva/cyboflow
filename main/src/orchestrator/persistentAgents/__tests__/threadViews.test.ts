@@ -1,6 +1,6 @@
 /**
- * Agent-thread view builders: record rows → ThreadMessageView (with the pre-thread send fields the D1
- * renderer reads), deliveries, members and thread summaries, plus the row mappers' safe defaults.
+ * Agent-thread view builders: record rows → ThreadMessageView (with the pre-thread send fields the renderer's
+ * send label reads), deliveries, members and thread summaries, plus the row mappers' safe defaults.
  */
 import { describe, it, expect } from 'vitest';
 import {

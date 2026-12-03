@@ -9,17 +9,17 @@
  *   it, so a retry after a lost answer (or a caller that passes the same id again) creates nothing new: the relay
  *   answers with the existing thread. The answer's summary is stored at once; the feed then brings the same state to
  *   every machine of the account.
- * - Group membership (design 6.4): add a member (with the disclosure acknowledged, sharing the last 20 messages as a
+ * - Group membership: add a member (with the disclosure acknowledged, sharing the last 20 messages as a
  *   join digest or nothing) and remove one (a thread keeps at least one). A change is a record on cyboflow cloud, so
  *   every machine orders it by position; this machine stores the answer's members and round when the feed did not
  *   move meanwhile, and the membership record arrives with thread sync.
- * - Move to thread (design 6.2): an agent's message in its home thread (a reply that named no thread lands there)
+ * - Move to thread: an agent's message in its home thread (a reply that named no thread lands there)
  *   into a group thread the agent is a current member of, addressing only the members the user names. Cyboflow
  *   cloud appends one new record there, sent by the agent and marked moved by the user, and re-checks the agent's
  *   membership in the same step; the message stays in the home thread. Moving is a user act, so it opens a round.
  *   The clientOpId is derived from the message, the target and the members named, so moving the same message to the
  *   same thread for the same members again (a double click, a click after a lost answer) appends nothing new.
- * - Continue (design 6.3): releases a paused thread by opening the next round, naming the round this machine shows
+ * - Continue: releases a paused thread by opening the next round, naming the round this machine shows
  *   so a second machine (or a retry under a new id) cannot open two; a thread shown neither paused nor holding
  *   anything is left alone. One Continue per thread is out at a time from this machine. The desktop never computes the turn budget: rounds, turns used, the pause and what is
  *   held are mirrored from cyboflow cloud.
@@ -288,7 +288,7 @@ export class ThreadManagement {
       throw new InvalidAgentInputError(`A thread has 1 to ${THREAD_MEMBERS_MAX} different agents.`);
     }
     // A group sends every message, other agents' replies included, to each member's vendor: the dialog must have
-    // said so (design 6.4).
+    // said so.
     if (members.length > 1 && input.acknowledgedGroupDisclosureVersion !== GROUP_THREAD_DISCLOSURE_VERSION) {
       throw new InvalidAgentInputError(GROUP_DISCLOSURE_REQUIRED);
     }

@@ -9,7 +9,7 @@
 -- agent (registration, or the feed). A rename made on another computer is recognised as a change of this value.
 --
 -- Same rules as 154: ALTER ... ADD only (the per-statement runner tolerates "duplicate column name" on a
--- replay), no CHECK constraints, not mirrored into schema.sql. Inert until the thread workers are wired in;
+-- replay), no CHECK constraints, not mirrored into schema.sql. Only the agent-thread workers write them, and
 -- every write goes through the persistent-agents store (orchestrator/persistentAgents/store/).
 
 ALTER TABLE persistent_agents ADD COLUMN relay_handle TEXT;

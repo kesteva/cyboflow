@@ -313,7 +313,7 @@ export class ConnectionService {
   /**
    * Send a verification probe to a connection that is not bound to agent threads yet, through the connector's
    * idempotent protocol-1 outbound path (the reconcile re-post: the probe's id is its envelope id). It is not a
-   * user post (design 8 holds those until the bind): it is the envelope whose pickup, followed by a reply, is the
+   * user post (those are held until the bind): it is the envelope whose pickup, followed by a reply, is the
    * connection's round-trip evidence. Returns whether the relay took it; a failure releases the probe window so
    * the next verify tries again, and a 426 connection_bound records the connection as bound elsewhere.
    */

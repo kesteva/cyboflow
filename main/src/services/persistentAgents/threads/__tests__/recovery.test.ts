@@ -1,5 +1,5 @@
 /**
- * A server restore, seen from one machine (design 4.3 and 4.7): the feed's cursor answers `reset`, the machine
+ * A server restore, seen from one machine: the feed's cursor answers `reset`, the machine
  * takes the new epoch's snapshot, records the restore left behind stay where they are marked "not in your
  * account", an attempted post becomes outcome unknown with an explicit Resend (never re-sent on its own), and
  * the delete ledger is re-sent once with the original bounds, so the replay erases nothing written after the

@@ -1,6 +1,6 @@
 /**
  * LegacyInboundMirror — the read-only protocol-1 pull of every connection that is not bound to agent threads yet
- * (design 8). It reads each such connection's relay mailbox and mirrors what it returns into the agent's home
+ * It reads each such connection's relay mailbox and mirrors what it returns into the agent's home
  * thread as pre-cut-over rows keyed by envelope id (store.applyLegacyPull), so the user still sees replies; it
  * NEVER acknowledges, so nothing is destroyed: the bind's import is the only step that removes protocol-1
  * inbound, and the import is matched to the rows mirrored here. The user's posts to such an agent stay pending

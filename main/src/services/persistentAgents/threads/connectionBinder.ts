@@ -1,5 +1,5 @@
 /**
- * ConnectionBinder — the per-connection cut-over to agent threads (design 8), from this machine's side.
+ * ConnectionBinder — the per-connection cut-over to agent threads, from this machine's side.
  *
  * For every agent of the signed-in account that the directory knows and whose current connection is this
  * machine's own and not bound yet:

@@ -1,5 +1,5 @@
 /**
- * Group threads, main side (design 6), against the in-memory thread store double with two machines of one account:
+ * Group threads, main side, against the in-memory thread store double with two machines of one account:
  * creating a group needs the membership disclosure acknowledged; members are added (sharing the last 20 messages or
  * nothing) and removed; a post names the agents it addresses by id; Continue releases a paused thread with the round
  * this machine shows; and the message views carry held, digested and per-member delivery state, the receipt line

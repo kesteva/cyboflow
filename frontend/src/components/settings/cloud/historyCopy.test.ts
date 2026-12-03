@@ -41,7 +41,7 @@ describe('history disclosure (draft text, pinned)', () => {
     expect(HISTORY_DISCLOSURE_TEXT_VERSION).toBe(HISTORY_DISCLOSURE_VERSION);
   });
 
-  it('covers each point the design lists, so none can be dropped quietly', () => {
+  it('covers each point the disclosure must make, so none can be dropped quietly', () => {
     expect(HISTORY_DISCLOSURE_KEPT).toMatch(/every message and link in every thread, from now on/);
     expect(HISTORY_DISCLOSURE_WHERE).toMatch(/cyboflow's servers.*Cloudflare/);
     expect(HISTORY_DISCLOSURE_ENCRYPTION).toMatch(/encrypted in storage with a key cyboflow's service holds/);
