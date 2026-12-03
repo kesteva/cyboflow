@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { composerLockReason, deriveThreadNotices } from '../threadNotices';
+import { INFORMATIONAL_NOTICE_IDS, composerLockReason, deriveThreadNotices } from '../threadNotices';
 import { makeThread } from './fixtures';
 
 const ids = (t: Partial<ReturnType<typeof makeThread>>, status: Parameters<typeof deriveThreadNotices>[1]): string[] =>
@@ -21,6 +21,30 @@ describe('deriveThreadNotices', () => {
     expect(ids({ archived: true }, 'ready')).toEqual(['archived']);
     expect(ids({ notInAccount: true }, 'ready')).toEqual(['not_in_account']);
     expect(ids({}, 'awaiting_cutover')).toEqual(['awaiting_cutover']);
+  });
+
+  it('a clear or delete issued here that has not finished says so, with why when a try failed; a refused one says nothing was deleted', () => {
+    const notice = (deleteStatus: ReturnType<typeof makeThread>['deleteStatus'], over: Partial<ReturnType<typeof makeThread>> = {}) =>
+      deriveThreadNotices(makeThread({ ...over, deleteStatus }), 'ready');
+    expect(notice({ action: 'clear', state: 'pending', reason: null })).toEqual([
+      { id: 'delete_pending', tone: 'info', text: 'Clearing this thread on every computer…', composerLock: null },
+    ]);
+    expect(notice({ action: 'delete', state: 'pending', reason: 'It has not reached cyboflow cloud yet. It is tried again.' }, { kind: 'group' })).toEqual([
+      {
+        id: 'delete_pending', tone: 'info', composerLock: null,
+        text: 'Deleting this thread everywhere… It has not reached cyboflow cloud yet. It is tried again.',
+      },
+    ]);
+    expect(notice({ action: 'clear', state: 'refused', reason: 'cyboflow cloud refused it. Nothing was deleted.' })).toEqual([
+      { id: 'delete_refused', tone: 'warning', text: 'cyboflow cloud refused the clear. Nothing was cleared.', composerLock: null },
+    ]);
+    expect(notice({ action: 'delete', state: 'refused', reason: null }, { kind: 'group' })[0].text).toBe(
+      'cyboflow cloud refused the delete. Nothing was deleted.',
+    );
+    // Once cyboflow cloud took a delete the thread reads as deleting; when the feed reports it done, nothing is left.
+    expect(notice({ action: 'delete', state: 'pending', reason: null }, { kind: 'group', deleting: true }).map((n) => n.id)).toEqual(['deleting']);
+    expect(notice(null)).toEqual([]);
+    expect(INFORMATIONAL_NOTICE_IDS.has('delete_pending') && INFORMATIONAL_NOTICE_IDS.has('delete_refused')).toBe(true);
   });
 
   it('shows deleted rather than deleting once the delete finished, and another account instead of a paused or signed-out line', () => {

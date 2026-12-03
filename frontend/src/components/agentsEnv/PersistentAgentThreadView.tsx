@@ -15,7 +15,7 @@ import { EARLIER_NOT_KEPT_NOTE, failureCopyAndUnlock, gapRowText } from './agent
 import type { ConnectionState } from '../../../../shared/types/persistentAgents';
 import { buildTimeline, computeRenderWindow, gapSize } from './threadWindow';
 import { isHomeThreadOwnJoin, threadLabel } from './threadDerive';
-import { composerLockReason, deriveThreadNotices } from './threadNotices';
+import { INFORMATIONAL_NOTICE_IDS, composerLockReason, deriveThreadNotices } from './threadNotices';
 import type { AgentViewT, ThreadMessage } from './types';
 
 const NEAR_BOTTOM_PX = 80;
@@ -267,7 +267,7 @@ export function PersistentAgentThreadView({
           )}
         </div>
       ))}
-      <ThreadPausedStrip thread={summary} unavailable={notices.length > 0 && notices.some((n) => n.id !== 'not_in_account')} />
+      <ThreadPausedStrip thread={summary} unavailable={notices.some((n) => !INFORMATIONAL_NOTICE_IDS.has(n.id))} />
       <div
         ref={listRef}
         onScroll={onScroll}

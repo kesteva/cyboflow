@@ -216,4 +216,18 @@ describe('Delete history in my account', () => {
     expect(a.history.current()).toMatchObject({ deletePending: false, deleteRefused: false, historyGeneration: 2 });
     expect(bodies(a, AGENT_A)).toEqual([]);
   });
+
+  it('a history delete that has not reached cyboflow cloud stays pending and says why; once taken, no reason', async () => {
+    relay.inject({ route: ROUTE.deleteHistory, times: 1 }, { kind: 'network' });
+    expect((await a.history.deleteHistory()).state).toBe('unsent');
+    expect(a.history.current()).toMatchObject({
+      deletePending: true, deleteRefused: false, deleteReason: 'It has not reached cyboflow cloud yet. It is tried again.',
+    });
+    clock.advance(60_000);
+    await a.deletes.runNow();
+    expect(a.history.current()).toMatchObject({ deletePending: true, deleteReason: null });
+    relay.completeOperations();
+    await a.feed.runNow();
+    expect(a.history.current()).toMatchObject({ deletePending: false, deleteReason: null, deleteRefused: false });
+  });
 });

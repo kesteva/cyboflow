@@ -233,6 +233,51 @@ describe('HistorySyncSection: kept size and delete', () => {
     expect(screen.getByTestId('history-delete-button')).toBeEnabled();
   });
 
+  it('a running delete whose last try did not reach cyboflow cloud says why', async () => {
+    historyQuery.mockResolvedValue(
+      makeHistoryState({ deletePending: true, deleteReason: 'It has not reached cyboflow cloud yet. It is tried again.' }),
+    );
+    setup();
+    render(<HistorySyncSection />);
+    expect(await screen.findByTestId('history-delete-pending')).toHaveTextContent(
+      'Deleting history in your account. This can take a moment. It has not reached cyboflow cloud yet. It is tried again.',
+    );
+  });
+
+  it('a delete still running when the call returns is acknowledged once a later state shows it finished', async () => {
+    // Accepted, not finished: the state says so.
+    deleteMutate.mockResolvedValue({ ok: true, opId: 'hdel:1', state: 'pending' });
+    historyQuery.mockResolvedValue(makeHistoryState());
+    setup();
+    render(<HistorySyncSection />);
+    await screen.findByTestId('history-kept');
+    historyQuery.mockResolvedValue(makeHistoryState({ deletePending: true }));
+    fireEvent.click(screen.getByTestId('history-delete-button'));
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete history' }));
+    expect(await screen.findByTestId('history-delete-pending')).toBeInTheDocument();
+    expect(screen.queryByTestId('history-delete-done')).toBeNull();
+    // The feed reports it done: the next read of the state no longer says pending.
+    historyQuery.mockResolvedValue(makeHistoryState({ deletePending: false, historyGeneration: 2 }));
+    await useThreadHistoryStore.getState().load();
+    expect(await screen.findByTestId('history-delete-done')).toBeInTheDocument();
+    expect(screen.queryByTestId('history-delete-pending')).toBeNull();
+  });
+
+  it('a delete still running when the call returns that cyboflow cloud then refuses says nothing was deleted, not done', async () => {
+    deleteMutate.mockResolvedValue({ ok: true, opId: 'hdel:1', state: 'pending' });
+    setup();
+    render(<HistorySyncSection />);
+    await screen.findByTestId('history-kept');
+    historyQuery.mockResolvedValue(makeHistoryState({ deletePending: true }));
+    fireEvent.click(screen.getByTestId('history-delete-button'));
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete history' }));
+    await screen.findByTestId('history-delete-pending');
+    historyQuery.mockResolvedValue(makeHistoryState({ deletePending: false, deleteRefused: true }));
+    await useThreadHistoryStore.getState().load();
+    expect(await screen.findByTestId('history-delete-refused')).toHaveTextContent('Nothing was deleted');
+    expect(screen.queryByTestId('history-delete-done')).toBeNull();
+  });
+
   it('a finished delete is acknowledged', async () => {
     deleteMutate.mockResolvedValue({ ok: true, opId: 'hdel:1', state: 'done' });
     setup();

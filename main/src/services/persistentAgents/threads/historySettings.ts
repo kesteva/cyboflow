@@ -22,6 +22,7 @@ import { randomUUID } from 'node:crypto';
 import type { LoggerLike } from '../../../orchestrator/types';
 import type { PersistentAgentStore } from '../../../orchestrator/persistentAgents/persistentAgentStore';
 import { toDeleteLedgerState, type ThreadsIdentity } from '../../../orchestrator/persistentAgents/rows';
+import { deleteLedgerReason } from '../../../orchestrator/persistentAgents/views';
 import {
   HISTORY_DISCLOSURE_VERSION,
   type AgentThreadsHistoryView,
@@ -60,7 +61,7 @@ export interface HistorySettingsDeps {
 /** The view before this machine knows the account's state. */
 export const UNKNOWN_HISTORY_VIEW: AgentThreadsHistoryView = {
   known: false, enabled: false, keptBytes: 0, quotaBytes: 0, historyFull: false, storeFull: false, historyGeneration: null,
-  deletePending: false, deleteRefused: false, disclosureVersion: HISTORY_DISCLOSURE_VERSION,
+  deletePending: false, deleteReason: null, deleteRefused: false, disclosureVersion: HISTORY_DISCLOSURE_VERSION,
 };
 
 export class HistorySettings {
@@ -87,10 +88,13 @@ export class HistorySettings {
     const deletes = this.deps.store.listThreadDeleteLedgerRows(identity).filter((r) => r.kind === 'delete_history');
     const states = deletes.map((r) => toDeleteLedgerState(r.state));
     const deletePending = states.some((s) => s === 'unsent' || s === 'pending');
+    // Why the newest unfinished one has not finished yet (its last try failed), if it says.
+    const unfinished = deletes.filter((r) => { const s = toDeleteLedgerState(r.state); return s === 'unsent' || s === 'pending'; });
+    const deleteReason = unfinished.length > 0 ? deleteLedgerReason(unfinished[unfinished.length - 1]) : null;
     // The newest one decides: a refused delete followed by one that went through is not shown as refused.
     const deleteRefused = states.length > 0 && states[states.length - 1] === 'refused';
     if (!fs || fs.history === null || fs.history_generation === null) {
-      return { ...UNKNOWN_HISTORY_VIEW, deletePending, deleteRefused };
+      return { ...UNKNOWN_HISTORY_VIEW, deletePending, deleteReason, deleteRefused };
     }
     return {
       known: true,
@@ -101,6 +105,7 @@ export class HistorySettings {
       storeFull: fs.store_full === 1,
       historyGeneration: fs.history_generation,
       deletePending,
+      deleteReason,
       deleteRefused,
       disclosureVersion: HISTORY_DISCLOSURE_VERSION,
     };

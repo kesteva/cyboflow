@@ -44,6 +44,8 @@ let refCount = 0;
 let sub: { close: () => void } | null = null;
 let signalTimer: ReturnType<typeof setTimeout> | null = null;
 let loadSeq = 0;
+/** A delete issued here was accepted but had not finished: the next state that shows it finished says so. */
+let awaitingDelete = false;
 
 export const useThreadHistoryStore = create<ThreadHistoryState>((set, get) => {
   const closeSub = (): void => {
@@ -90,6 +92,7 @@ export const useThreadHistoryStore = create<ThreadHistoryState>((set, get) => {
         refCount = Math.max(0, refCount - 1);
         if (refCount === 0) {
           closeSub();
+          awaitingDelete = false;
           set({ state: null, loadError: null, pending: null, actionError: null, deleteDone: false });
           loadSeq++;
         }
@@ -111,6 +114,12 @@ export const useThreadHistoryStore = create<ThreadHistoryState>((set, get) => {
           }
         }
         if (refCount === 0 || mySeq !== loadSeq) return;
+        if (awaitingDelete && !state.deletePending) {
+          // The delete this computer issued finished (or was refused) since it was accepted.
+          awaitingDelete = false;
+          set({ state, loadError: null, deleteDone: !state.deleteRefused });
+          return;
+        }
         set({ state, loadError: null });
       } catch (e) {
         if (refCount === 0 || mySeq !== loadSeq) return;
@@ -120,6 +129,7 @@ export const useThreadHistoryStore = create<ThreadHistoryState>((set, get) => {
 
     setEnabled: async (enabled, acknowledgedDisclosureVersion) => {
       if (get().pending !== null) return false;
+      awaitingDelete = false;
       set({ pending: enabled ? 'enable' : 'disable', actionError: null, deleteDone: false });
       try {
         const res = await trpc.cyboflow.persistentAgents.setHistoryEnabled.mutate(
@@ -151,7 +161,9 @@ export const useThreadHistoryStore = create<ThreadHistoryState>((set, get) => {
           set({ actionError: failureCopyAndUnlock(res).copy });
           return false;
         }
-        // The state's deletePending / deleteRefused say what happened next; read them now.
+        // The state's deletePending / deleteRefused say what happened next; read them now. One still running is
+        // reported done when a later state shows it finished.
+        awaitingDelete = res.state === 'pending' || res.state === 'unsent';
         set({ deleteDone: res.state === 'done' });
         await get().load();
         return true;

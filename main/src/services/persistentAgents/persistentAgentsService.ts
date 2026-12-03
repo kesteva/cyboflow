@@ -25,7 +25,7 @@ import type {
 import type { PersistentAgentStore } from '../../orchestrator/persistentAgents/persistentAgentStore';
 import { isValidLink } from '../../orchestrator/persistentAgents/persistentAgentStore';
 import {
-  isDirectoryAgent, parseSystemView, toConnectionHandle, type AgentRow, type ThreadsIdentity,
+  isDirectoryAgent, parseSystemView, toConnectionHandle, type AgentRow, type DeleteLedgerRow, type ThreadsIdentity,
 } from '../../orchestrator/persistentAgents/rows';
 import {
   DISABLED_AVAILABILITY,
@@ -256,9 +256,15 @@ export class PersistentAgentsService implements PersistentAgentsFacade {
         if (a) agents.set(id, a);
       }
     }
+    // The newest clear or delete issued here for each thread (the ledger lists oldest first).
+    const latestDelete = new Map<string, DeleteLedgerRow>();
+    if (identity !== null) {
+      for (const d of store.listThreadDeleteLedgerRows(identity)) if (d.thread_id !== null) latestDelete.set(d.thread_id, d);
+    }
     return rows.map((row) => {
       const view = buildThreadSummaryView(row, {
         members, agents, identity, earlierNotKept: this.deps.threads?.pager.view(row.id).earlierNotKept ?? false,
+        latestDelete: latestDelete.get(row.id) ?? null,
       });
       // A home thread's unread includes its pre-cut-over rows (their unread stays on this machine).
       return view.kind === 'home' ? { ...view, unreadCount: store.homeThreadUnread(row.id) } : view;

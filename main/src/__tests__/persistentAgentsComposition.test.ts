@@ -283,6 +283,43 @@ describe('composePersistentAgents', () => {
     expect(ctxSeen?.threadsDoorbell?.wanted()).toBe(true);
   });
 
+  it('a clear still running when the call returns shows as pending on the thread until the feed reports it done', async () => {
+    await registerAgents(relay, relay.device({ deviceId: 'dev_other' }), [AGENT_A]);
+    const c = compose();
+    c.start();
+    await vi.waitFor(() => expect(c.service.listThreads().map((t) => t.id)).toEqual([AGENT_A]));
+    const events: PersistentAgentsChangedEvent[] = [];
+    const l = (e: PersistentAgentsChangedEvent): void => { events.push(e); };
+    persistentAgentEvents.on(PERSISTENT_AGENTS_CHANNEL, l);
+    try {
+      const out = await c.service.deleteThread({ threadId: AGENT_A });
+      expect(out).toMatchObject({ action: 'clear', state: 'pending' });
+      expect(c.service.listThreads()[0].deleteStatus).toEqual({ action: 'clear', state: 'pending', reason: null });
+      expect(events.some((e) => e.kind === 'threads')).toBe(true);
+
+      // The relay finishes it and the feed reports that: the pending state goes, and the renderer is told.
+      events.length = 0;
+      relay.completeOperations();
+      await c.threads?.feed.runNow();
+      expect(c.service.listThreads()[0].deleteStatus).toBeNull();
+      expect(events.some((e) => e.kind === 'threads')).toBe(true);
+
+      // A clear that cannot reach cyboflow cloud stays pending with why; one it refuses says nothing was deleted.
+      relay.inject({ route: 'deleteThread', times: 1 }, { kind: 'network' });
+      expect(await c.service.deleteThread({ threadId: AGENT_A })).toMatchObject({ state: 'unsent' });
+      expect(c.service.listThreads()[0].deleteStatus).toEqual({
+        action: 'clear', state: 'pending', reason: 'It has not reached cyboflow cloud yet. It is tried again.',
+      });
+      relay.inject({ route: 'deleteThread', times: 1 }, { kind: 'error', code: THREADS_ERROR_CODES.invalid_request });
+      expect(await c.service.deleteThread({ threadId: AGENT_A })).toMatchObject({ state: 'refused' });
+      expect(c.service.listThreads()[0].deleteStatus).toEqual({
+        action: 'clear', state: 'refused', reason: 'cyboflow cloud refused it. Nothing was deleted.',
+      });
+    } finally {
+      persistentAgentEvents.off(PERSISTENT_AGENTS_CHANNEL, l);
+    }
+  });
+
   it('the doorbell wants the account thread socket while running and signed in', () => {
     compose();
     expect(ctxSeen?.threadsDoorbell?.wanted()).toBe(true);

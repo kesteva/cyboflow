@@ -176,7 +176,7 @@ export function HistorySyncSection(): React.JSX.Element | null {
           </div>
           {state?.deletePending === true && (
             <p data-testid="history-delete-pending" role="status" className="text-[11px] text-text-tertiary">
-              {HISTORY_DELETE_PENDING_NOTE}
+              {state.deleteReason === null ? HISTORY_DELETE_PENDING_NOTE : `${HISTORY_DELETE_PENDING_NOTE} ${state.deleteReason}`}
             </p>
           )}
           {state?.deleteRefused === true && state.deletePending === false && (

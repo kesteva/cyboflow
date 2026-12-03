@@ -755,6 +755,25 @@ describe('PersistentAgentThreadView', () => {
       expect(screen.getByPlaceholderText('Deleting thread')).toBeDisabled();
     });
 
+    it('a clear issued here shows while it runs, leaves the composer on, and goes once the list says it finished', async () => {
+      listThreadsQuery.mockResolvedValue([makeThread({ deleteStatus: { action: 'clear', state: 'pending', reason: null } })]);
+      await mount();
+      expect(await screen.findByTestId('thread-notice-delete_pending')).toHaveTextContent('Clearing this thread on every computer…');
+      expect(screen.getByTestId('thread-composer-input')).toBeEnabled();
+      act(() => usePersistentAgentsStore.setState({ threadList: [makeThread({ deleteStatus: null })] }));
+      await waitFor(() => expect(screen.queryByTestId('thread-notice-delete_pending')).toBeNull());
+    });
+
+    it('a clear cyboflow cloud refused says nothing was cleared', async () => {
+      listThreadsQuery.mockResolvedValue([
+        makeThread({ deleteStatus: { action: 'clear', state: 'refused', reason: 'cyboflow cloud refused it. Nothing was deleted.' } }),
+      ]);
+      await mount();
+      expect(await screen.findByTestId('thread-notice-delete_refused')).toHaveTextContent(
+        'cyboflow cloud refused the clear. Nothing was cleared.',
+      );
+    });
+
     it('a thread deleted everywhere that still holds an unsent post shows it with its reason, and Dismiss drops it', async () => {
       listThreadsQuery.mockResolvedValue([makeThread({ deletedAt: '2026-12-01T10:00:00.000Z' })]);
       getThreadQuery.mockResolvedValue(page([

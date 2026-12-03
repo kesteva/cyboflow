@@ -236,7 +236,11 @@ export function applyFeedPage(
         }
         case 'operation':
           // The state of a delete: fills this machine's delete ledger (bound, done).
-          applyDeleteOperationInTxn(core, identity, row, now, epoch);
+          switch (applyDeleteOperationInTxn(core, identity, row, now, epoch)) {
+            case 'thread': touches.threadsChanged = true; break;
+            case 'history': touches.historyChanged = true; break;
+            default: break;
+          }
           break;
         case 'account':
           if (isAccountState(row.account)) {

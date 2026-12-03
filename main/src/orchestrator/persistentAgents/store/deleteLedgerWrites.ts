@@ -73,6 +73,11 @@ export type DeleteAcceptResult =
   /** The answer does not fit the row (another kind or thread, or a malformed bound). */
   | 'mismatch';
 
+/** A ledger change the renderer shows: a thread's clear or delete on the thread list, a history delete in Settings. */
+function ledgerEmits(kind: string): Emit[] {
+  return [{ t: 'a', ev: { kind: kind === 'delete_history' ? 'history' : 'threads', agentId: null } }];
+}
+
 function getRow(core: StoreCore, identity: ThreadsIdentity, opId: string): DeleteLedgerRow | null {
   return (core.stmt('SELECT * FROM persistent_agent_delete_ledger WHERE op_id = ? AND origin = ? AND account_id = ?')
     .get(opId, identity.origin, identity.accountId) as DeleteLedgerRow | undefined) ?? null;
@@ -170,7 +175,7 @@ export async function recordDeleteIssued(
     ).run(opId, identity.origin, identity.accountId, kind, threadId, now, now);
     const row = getRow(core, identity, opId);
     if (!row) throw new Error('ledger insert produced no row');
-    return { result: row, emits: [] };
+    return { result: row, emits: ledgerEmits(kind) };
   });
 }
 
@@ -224,7 +229,7 @@ export function recordDeleteAccepted(
     if (result === 'mismatch') return { result, emits: [] };
     const after = getRow(core, identity, accepted.opId);
     const bound = after ? ledgerBound(after) : null;
-    return { result, emits: bound ? applyAcceptedBoundLocallyInTxn(core, identity, bound, now) : [] };
+    return { result, emits: [...ledgerEmits(row.kind), ...(bound ? applyAcceptedBoundLocallyInTxn(core, identity, bound, now) : [])] };
   });
 }
 
@@ -244,7 +249,7 @@ export function recordDeleteMoot(
               sent_epoch = CASE WHEN ? IS NULL THEN sent_epoch ELSE MAX(COALESCE(sent_epoch, 0), ?) END, updated_at = ?
         WHERE op_id = ? AND origin = ? AND account_id = ?`,
     ).run(cut(reason, MAX_ERROR_CHARS), e, e, now, opId, identity.origin, identity.accountId);
-    return { result: r.changes === 1, emits: [] };
+    return { result: r.changes === 1, emits: r.changes === 1 ? ledgerEmits(getRow(core, identity, opId)?.kind ?? '') : [] };
   });
 }
 
@@ -264,7 +269,7 @@ export function recordDeleteRefused(
               sent_epoch = CASE WHEN ? IS NULL THEN sent_epoch ELSE MAX(COALESCE(sent_epoch, 0), ?) END, updated_at = ?
         WHERE op_id = ? AND origin = ? AND account_id = ?`,
     ).run(cut(reason, MAX_ERROR_CHARS), e, e, now, opId, identity.origin, identity.accountId);
-    return { result: r.changes === 1, emits: [] };
+    return { result: r.changes === 1, emits: r.changes === 1 ? ledgerEmits(getRow(core, identity, opId)?.kind ?? '') : [] };
   });
 }
 
@@ -276,7 +281,7 @@ export function recordDeleteFailed(core: StoreCore, identity: ThreadsIdentity, o
       `UPDATE persistent_agent_delete_ledger SET attempts = attempts + 1, last_error = ?, updated_at = ?
         WHERE op_id = ? AND origin = ? AND account_id = ?`,
     ).run(cut(error, MAX_ERROR_CHARS), now, opId, identity.origin, identity.accountId);
-    return { result: r.changes === 1, emits: [] };
+    return { result: r.changes === 1, emits: r.changes === 1 ? ledgerEmits(getRow(core, identity, opId)?.kind ?? '') : [] };
   });
 }
 
@@ -287,11 +292,17 @@ export function recordDeleteFailed(core: StoreCore, identity: ThreadsIdentity, o
  */
 export function applyDeleteOperationInTxn(
   core: StoreCore, identity: ThreadsIdentity, op: Extract<ThreadsFeedRow, { type: 'operation' }>, now: string, epoch: number,
-): void {
+): 'thread' | 'history' | null {
   const row = getRow(core, identity, op.opId);
-  if (!row) return;
+  if (!row) return null;
   const result = recordBoundInTxn(core, row, op.bound, op.state === 'done' ? 'done' : 'pending', now, false, epoch);
-  if (result === 'mismatch') core.logger?.warn('[persistent-agents] a feed operation row does not fit its ledger entry');
+  if (result === 'mismatch') {
+    core.logger?.warn('[persistent-agents] a feed operation row does not fit its ledger entry');
+    return null;
+  }
+  // The state moved (finished, or the relay holds a refused one after all): the renderer reads it again.
+  if (getRow(core, identity, op.opId)?.state === row.state) return null;
+  return row.kind === 'delete_history' ? 'history' : 'thread';
 }
 
 /**

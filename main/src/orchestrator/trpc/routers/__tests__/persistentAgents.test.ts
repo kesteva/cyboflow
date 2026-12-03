@@ -485,7 +485,7 @@ describe('Move to thread through the router', () => {
 describe('the history option through the router', () => {
   const VIEW: AgentThreadsHistoryView = {
     known: true, enabled: true, keptBytes: 12, quotaBytes: 100, historyFull: false, storeFull: false, historyGeneration: 3,
-    deletePending: false, deleteRefused: false, disclosureVersion: HISTORY_DISCLOSURE_VERSION,
+    deletePending: false, deleteReason: null, deleteRefused: false, disclosureVersion: HISTORY_DISCLOSURE_VERSION,
   };
 
   it('historyState answers unknown with no facade or a throwing one, else the facade view', async () => {

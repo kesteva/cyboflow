@@ -557,6 +557,18 @@ export interface AgentThreadRoundView {
   heldCount: number;
 }
 
+/**
+ * A clear or delete of a thread issued on this computer that has not finished, or that cyboflow cloud refused (the
+ * newest one issued for the thread decides). Absent (null on the summary) once it finished.
+ */
+export interface AgentThreadDeleteStatusView {
+  action: 'clear' | 'delete';
+  /** pending: issued here and not finished yet (it may not have reached cyboflow cloud); refused: nothing was deleted. */
+  state: 'pending' | 'refused';
+  /** Why it has not finished yet (the last try failed) or why it was refused; fixed text. null while it simply runs. */
+  reason: string | null;
+}
+
 /** One thread as the rail and the header show it (main → renderer). */
 export interface AgentThreadSummaryView {
   id: string;
@@ -573,6 +585,8 @@ export interface AgentThreadSummaryView {
   archived: boolean;
   /** A delete is in progress on the relay; posts are refused. */
   deleting: boolean;
+  /** A clear or delete issued here that has not finished, or was refused (see AgentThreadDeleteStatusView). */
+  deleteStatus: AgentThreadDeleteStatusView | null;
   /** ISO: the thread was deleted everywhere; its row is kept for pending posts that failed with it. */
   deletedAt: string | null;
   /** The thread has history the account does not hold ("Earlier messages were not kept in your account"). */
@@ -820,6 +834,8 @@ export interface AgentThreadsHistoryView {
   historyGeneration: number | null;
   /** A "Delete history in my account" issued here has not finished yet. */
   deletePending: boolean;
+  /** Why that pending delete has not finished yet (its last try failed); fixed text. null while it simply runs. */
+  deleteReason: string | null;
   /**
    * The last "Delete history in my account" issued here was refused by cyboflow cloud: nothing was deleted. The UI
    * says the delete did not happen and offers it again (a new delete).

@@ -1,13 +1,23 @@
 /**
  * What the thread view tells the reader about the thread as a whole, in the user's words: paused, signed out,
- * waiting for the switch to agent threads, another account's, deleted, deleting, archived, or kept after a server
- * restore. Pure; the view renders the result, and the composer is locked while one of them says nothing can be sent.
+ * waiting for the switch to agent threads, another account's, deleted, deleting, a clear or delete issued here that
+ * has not finished or was refused, archived, or kept after a server restore. Pure; the view renders the result, and the composer is locked while one of them says nothing can be sent.
  */
 import type { ThreadStatusT, ThreadSummaryT } from './types';
 
 export interface ThreadNotice {
   /** Stable id (test id suffix). */
-  id: 'deleted' | 'deleting' | 'other_account' | 'not_signed_in' | 'paused' | 'awaiting_cutover' | 'archived' | 'not_in_account';
+  id:
+    | 'deleted'
+    | 'deleting'
+    | 'delete_pending'
+    | 'delete_refused'
+    | 'other_account'
+    | 'not_signed_in'
+    | 'paused'
+    | 'awaiting_cutover'
+    | 'archived'
+    | 'not_in_account';
   tone: 'info' | 'warning';
   text: string;
   /** Set when nothing can be sent while this applies: the composer shows this short reason and is disabled. */
@@ -20,7 +30,7 @@ export interface ThreadNotice {
  */
 export function deriveThreadNotices(
   thread: Pick<ThreadSummaryT, 'archived' | 'deleting' | 'deletedAt' | 'notInAccount' | 'otherAccount'> &
-    Partial<Pick<ThreadSummaryT, 'kind'>>,
+    Partial<Pick<ThreadSummaryT, 'kind' | 'deleteStatus'>>,
   status: ThreadStatusT | null,
 ): ThreadNotice[] {
   const out: ThreadNotice[] = [];
@@ -28,6 +38,20 @@ export function deriveThreadNotices(
     out.push({ id: 'deleted', tone: 'warning', text: 'This thread was deleted everywhere.', composerLock: 'Thread deleted' });
   } else if (thread.deleting) {
     out.push({ id: 'deleting', tone: 'warning', text: 'Deleting this thread everywhere…', composerLock: 'Deleting thread' });
+  } else if (thread.deleteStatus?.state === 'pending') {
+    // Issued here and not finished: until cyboflow cloud takes it, the thread is not marked deleting.
+    const doing = thread.deleteStatus.action === 'clear' ? 'Clearing this thread on every computer…' : 'Deleting this thread everywhere…';
+    const reason = thread.deleteStatus.reason;
+    out.push({ id: 'delete_pending', tone: 'info', text: reason === null ? doing : `${doing} ${reason}`, composerLock: null });
+  } else if (thread.deleteStatus?.state === 'refused') {
+    out.push({
+      id: 'delete_refused',
+      tone: 'warning',
+      text: thread.deleteStatus.action === 'clear'
+        ? 'cyboflow cloud refused the clear. Nothing was cleared.'
+        : 'cyboflow cloud refused the delete. Nothing was deleted.',
+      composerLock: null,
+    });
   }
   if (thread.otherAccount || status === 'other_account') {
     out.push({
@@ -76,6 +100,9 @@ export function deriveThreadNotices(
   }
   return out;
 }
+
+/** Notices that only inform: the thread can still be posted to and synced while they show. */
+export const INFORMATIONAL_NOTICE_IDS: ReadonlySet<ThreadNotice['id']> = new Set(['not_in_account', 'delete_pending', 'delete_refused']);
 
 /** The composer's lock reason: the first notice that blocks sending, else null. */
 export function composerLockReason(notices: readonly ThreadNotice[]): string | null {

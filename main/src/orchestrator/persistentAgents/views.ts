@@ -11,6 +11,7 @@ import {
   THREAD_BAND_SEQUENCED,
   threadOrderKey,
   type ActivityView,
+  type AgentThreadDeleteStatusView,
   type AgentThreadDeliveryView,
   type AgentThreadDigestView,
   type AgentThreadMemberView,
@@ -72,9 +73,11 @@ import {
   agentRegistration,
   toSkipReason,
   toThreadBand,
+  toDeleteLedgerState,
   type AgentRow,
   type ConnectionRow,
   type CredentialRow,
+  type DeleteLedgerRow,
   type DeliveryRow,
   type EventRow,
   type MessageRow,
@@ -593,6 +596,39 @@ export function buildThreadMemberView(row: ThreadMemberRow, agents: AgentRowLook
   };
 }
 
+/** What a clear or delete that has not finished, or was refused, says about why (fixed text, never a server body). */
+export const DELETE_STATUS_COPY = {
+  refused: 'cyboflow cloud refused it. Nothing was deleted.',
+  busy: 'Another delete is still running in your account. This one follows it.',
+  rateLimited: 'Too many requests for now. It is tried again shortly.',
+  notReached: 'It has not reached cyboflow cloud yet. It is tried again.',
+} as const;
+
+/**
+ * Why a delete in the ledger has not finished: null while it simply runs (no try failed yet, or the relay took it
+ * and is working through it). A refusal has its own fixed reason.
+ */
+export function deleteLedgerReason(row: Pick<DeleteLedgerRow, 'state' | 'last_error' | 'attempts'>): string | null {
+  const state = toDeleteLedgerState(row.state);
+  if (state === 'refused') return DELETE_STATUS_COPY.refused;
+  if (state !== 'unsent' || row.last_error === null || row.attempts === 0) return null;
+  if (row.last_error === 'operation_in_progress') return DELETE_STATUS_COPY.busy;
+  if (row.last_error === 'rate_limited') return DELETE_STATUS_COPY.rateLimited;
+  return DELETE_STATUS_COPY.notReached;
+}
+
+/** The thread's clear or delete as the renderer shows it, from the newest ledger row issued for it (null: none open). */
+export function buildThreadDeleteStatus(row: DeleteLedgerRow | null): AgentThreadDeleteStatusView | null {
+  if (row === null || row.kind === 'delete_history') return null;
+  const state = toDeleteLedgerState(row.state);
+  if (state === 'done') return null;
+  return {
+    action: row.kind === 'clear_thread' ? 'clear' : 'delete',
+    state: state === 'refused' ? 'refused' : 'pending',
+    reason: deleteLedgerReason(row),
+  };
+}
+
 export interface ThreadSummaryViewContext {
   /** This thread's member rows (rows of other threads are ignored). */
   members: readonly ThreadMemberRow[];
@@ -601,6 +637,8 @@ export interface ThreadSummaryViewContext {
   identity: { origin: string; accountId: string } | null;
   /** The account no longer holds this thread's older history (derived from the held ranges and gaps). */
   earlierNotKept: boolean;
+  /** The newest clear or delete issued here for this thread (null or absent: none). */
+  latestDelete?: DeleteLedgerRow | null;
 }
 
 export function buildThreadSummaryView(row: ThreadRow, ctx: ThreadSummaryViewContext): AgentThreadSummaryView {
@@ -629,6 +667,7 @@ export function buildThreadSummaryView(row: ThreadRow, ctx: ThreadSummaryViewCon
     },
     archived: row.archived === 1 || homeAgentArchived,
     deleting: row.deleting === 1,
+    deleteStatus: buildThreadDeleteStatus(ctx.latestDelete ?? null),
     deletedAt: row.deleted_at,
     earlierNotKept: ctx.earlierNotKept,
     notInAccount: row.not_in_account === 1,
