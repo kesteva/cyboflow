@@ -15,7 +15,7 @@
  * The real electron-updater module is mocked; `app` and the main window are
  * injected fakes, so no electron override is needed beyond the global setup.
  */
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { EventEmitter } from 'events';
 import type { App, BrowserWindow } from 'electron';
 
@@ -619,5 +619,127 @@ describe('AppUpdater scheduled checks', () => {
     await bootCheck();
 
     expect(lastEvent()).toEqual({ kind: 'error', message: 'HTTP 503' });
+  });
+});
+
+describe('AppUpdater feed-status deprecation', () => {
+  const FEED = { url: 'https://updates.cyboflow.com/stable/feed-status.json', defaultDownloadUrl: 'https://cyboflow.com/download' };
+  const body = (...deprecations: unknown[]) => JSON.stringify({ schemaVersion: 1, deprecations });
+  const notice = { before: '0.5.5', downloadUrl: FEED.defaultDownloadUrl };
+  let nodeRequest: ReturnType<typeof vi.spyOn>;
+
+  function makeFeedHarness(opts: { version?: string; platform?: NodeJS.Platform; withFeed?: boolean } = {}) {
+    mockAutoUpdater.httpExecutor = ELECTRON_EXECUTOR;
+    const app = makeApp(opts.version ?? '0.5.4');
+    const send = vi.fn();
+    const win = { isDestroyed: () => false, webContents: { send } } as unknown as BrowserWindow;
+    const updater = new AppUpdater(
+      app as unknown as App,
+      () => win,
+      undefined,
+      opts.platform ?? 'darwin',
+      opts.withFeed === false ? null : FEED,
+    );
+    updater.init();
+    return { updater, send };
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.clearAllMocks();
+    nodeRequest = vi.spyOn(NodeHttpExecutor.prototype, 'request');
+    mockAutoUpdater.checkForUpdates.mockResolvedValue({ updateInfo: { version: '0.5.4' } });
+    (ELECTRON_EXECUTOR as { request?: unknown }).request = vi.fn();
+  });
+
+  afterEach(() => {
+    nodeRequest.mockRestore();
+    delete (ELECTRON_EXECUTOR as { request?: unknown }).request;
+  });
+
+  it('never fetches the feed status when the feature is off', async () => {
+    const { updater } = makeFeedHarness({ withFeed: false });
+    const result = await updater.check();
+    expect(nodeRequest).not.toHaveBeenCalled();
+    expect(mockAutoUpdater.checkForUpdates).toHaveBeenCalledTimes(1);
+    expect(result).not.toHaveProperty('feedDeprecation');
+  });
+
+  it('skips electron-updater and emits when a notice applies', async () => {
+    nodeRequest.mockResolvedValue(body({ before: '0.5.5' }));
+    const { updater, send } = makeFeedHarness();
+    const result = await updater.check();
+    expect(result).toEqual({
+      supported: true,
+      currentVersion: '0.5.4',
+      updateAvailable: false,
+      feedDeprecation: notice,
+    });
+    expect(mockAutoUpdater.checkForUpdates).not.toHaveBeenCalled();
+    expect(send).toHaveBeenCalledWith('updater:event', { kind: 'feed-deprecated', notice });
+    expect(nodeRequest.mock.calls[0][0]).toMatchObject({
+      hostname: 'updates.cyboflow.com',
+      path: '/stable/feed-status.json',
+    });
+  });
+
+  it('checks normally when the notice does not apply', async () => {
+    nodeRequest.mockResolvedValue(body({ before: '0.5.4' }));
+    const a = makeFeedHarness();
+    expect(await a.updater.check()).not.toHaveProperty('feedDeprecation');
+    expect(mockAutoUpdater.checkForUpdates).toHaveBeenCalledTimes(1);
+
+    nodeRequest.mockResolvedValue(body({ before: '0.9.0', platforms: ['win32'] }));
+    const b = makeFeedHarness({ platform: 'darwin' });
+    expect(await b.updater.check()).not.toHaveProperty('feedDeprecation');
+    expect(mockAutoUpdater.checkForUpdates).toHaveBeenCalledTimes(2);
+  });
+
+  it('treats a 404 as "no notice" and clears a held one', async () => {
+    nodeRequest.mockResolvedValueOnce(body({ before: '0.5.5' }));
+    const { updater } = makeFeedHarness();
+    expect(await updater.check()).toHaveProperty('feedDeprecation');
+    nodeRequest.mockRejectedValueOnce(Object.assign(new Error('404 Not Found'), { statusCode: 404 }));
+    const result = await updater.check();
+    expect(result).not.toHaveProperty('feedDeprecation');
+    expect(mockAutoUpdater.checkForUpdates).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps a held notice across a non-404 failure', async () => {
+    nodeRequest.mockResolvedValueOnce(body({ before: '0.5.5' }));
+    const { updater } = makeFeedHarness();
+    await updater.check();
+    nodeRequest.mockRejectedValueOnce(Object.assign(new Error('503'), { statusCode: 503 }));
+    const result = await updater.check();
+    expect(result.feedDeprecation).toEqual(notice);
+    expect(mockAutoUpdater.checkForUpdates).not.toHaveBeenCalled();
+  });
+
+  it('proceeds normally on a failure when no notice is held', async () => {
+    nodeRequest.mockRejectedValue(Object.assign(new Error('503'), { statusCode: 503 }));
+    const { updater } = makeFeedHarness();
+    const result = await updater.check();
+    expect(result).not.toHaveProperty('feedDeprecation');
+    expect(mockAutoUpdater.checkForUpdates).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not download under a notice, re-emitting it instead', async () => {
+    nodeRequest.mockResolvedValue(body({ before: '0.5.5' }));
+    const { updater, send } = makeFeedHarness();
+    await updater.check();
+    send.mockClear();
+    await updater.download();
+    expect(mockAutoUpdater.downloadUpdate).not.toHaveBeenCalled();
+    expect(send).toHaveBeenCalledWith('updater:event', { kind: 'feed-deprecated', notice });
+  });
+
+  it('falls back to electron.net when the status fetch hits a proxy failure', async () => {
+    nodeRequest.mockRejectedValue(transportError('UNABLE_TO_VERIFY_LEAF_SIGNATURE'));
+    const electronRequest = vi.fn().mockResolvedValue(body({ before: '0.5.5' }));
+    (ELECTRON_EXECUTOR as { request?: unknown }).request = electronRequest;
+    const { updater } = makeFeedHarness();
+    const result = await updater.check();
+    expect(electronRequest).toHaveBeenCalledTimes(1);
+    expect(result.feedDeprecation).toEqual(notice);
   });
 });

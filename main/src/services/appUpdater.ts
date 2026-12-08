@@ -1,9 +1,16 @@
 import { session } from 'electron';
 import type { App, BrowserWindow } from 'electron';
+import type { RequestOptions } from 'http';
+import { CancellationToken, configureRequestOptions, configureRequestUrl } from 'builder-util-runtime';
 import { autoUpdater, type UpdateInfo, type ProgressInfo } from 'electron-updater';
 import type { Logger } from '../utils/logger';
 import { NodeHttpExecutor, isProxyOrCertTransportFailure } from './nodeHttpExecutor';
-import type { UpdaterEvent, UpdateCheckResult } from '../../../shared/types/updater';
+import { resolveFeedDeprecation } from './feedStatus';
+import type {
+  UpdaterEvent,
+  UpdateCheckResult,
+  FeedDeprecationNotice,
+} from '../../../shared/types/updater';
 
 const EVENT_CHANNEL = 'updater:event';
 // Let the window finish loading before the first automatic check so the
@@ -16,6 +23,14 @@ const PERIODIC_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1_000;
 // most any single operation can usefully recover from; past that the failure is
 // not about which stack carries the request.
 const MAX_TRANSPORT_RECOVERIES = 2;
+// The feed-status probe is a tiny JSON file; a hung socket must not stall the
+// update check that waits on it.
+const FEED_STATUS_TIMEOUT_MS = 15_000;
+
+/** The slice of builder-util-runtime's HttpExecutor the feed-status probe uses. */
+type RequestingExecutor = {
+  request?: (options: RequestOptions, token?: CancellationToken) => Promise<string | null>;
+};
 
 /** Parse the leading MAJOR.MINOR.PATCH of a version string; null if absent. */
 function releaseTriple(version: string): [number, number, number] | null {
@@ -109,6 +124,11 @@ export function hasUpdateFeed(platform: NodeJS.Platform): boolean {
  *    install could interrupt one. Downloading is harmless to a running session,
  *    so the scheduled checks (boot + daily) stage the update themselves and the
  *    renderer's CTA flips straight to "Restart to update" once it lands.
+ *  - Every check first reads the optional `<variant>/feed-status.json` (see
+ *    feedStatus.ts). When it declares THIS build unable to auto-update (a signing
+ *    change broke the in-place path), the feed is skipped entirely — offering or
+ *    staging a download that can only fail at install would be worse than
+ *    telling the user to reinstall from the website.
  */
 export class AppUpdater {
   private wired = false;
@@ -148,6 +168,13 @@ export class AppUpdater {
   private downloadedVersion: string | null = null;
   private downloadInFlight = false;
   private periodicTimer: NodeJS.Timeout | null = null;
+  // The feed-status notice that applies to this install, if any. Sticky across
+  // checks: a flaky network must not clear a notice we already know about; only
+  // a successful read (or a 404 = file withdrawn) replaces it.
+  private feedDeprecation: FeedDeprecationNotice | null = null;
+  // `before` of the last notice we logged, so the daily check warns once per
+  // distinct deprecation instead of every time.
+  private loggedFeedDeprecationBefore: string | null = null;
 
   constructor(
     private readonly app: App,
@@ -158,6 +185,11 @@ export class AppUpdater {
      * and Windows only), and tests must be deterministic on every host.
      */
     private readonly platform: NodeJS.Platform = process.platform,
+    /**
+     * Where to read the feed-status file and the variant's download page.
+     * `null` = feature off (dev, tests): the file is never fetched.
+     */
+    private readonly feedStatus: { url: string; defaultDownloadUrl: string } | null = null,
   ) {}
 
   /**
@@ -193,7 +225,8 @@ export class AppUpdater {
    * The unattended check: probe the feed and, if it is ahead of the installed
    * build, stage the download so the only step left for the user is the
    * restart. Fail-soft — check()/download() never throw and already relay
-   * their errors to the renderer as UpdaterEvents.
+   * their errors to the renderer as UpdaterEvents. A deprecated feed makes
+   * check() report `updateAvailable: false`, so this returns before download().
    */
   private async scheduledCheck(): Promise<void> {
     const result = await this.check();
@@ -212,6 +245,16 @@ export class AppUpdater {
       // Mirrors init(): no feed exists for this platform, so an updater
       // verdict there is not "no update" but "not supported".
       return { supported: false, currentVersion, updateAvailable: false };
+    }
+    await this.refreshFeedStatus();
+    if (this.feedDeprecation) {
+      // The feed cannot update this build; skip electron-updater entirely.
+      return {
+        supported: true,
+        currentVersion,
+        updateAvailable: false,
+        feedDeprecation: this.feedDeprecation,
+      };
     }
     try {
       const result = await this.runWithRecovery('check', () =>
@@ -240,6 +283,10 @@ export class AppUpdater {
    */
   async download(): Promise<void> {
     if (!this.app.isPackaged) return;
+    if (this.feedDeprecation) {
+      this.emit({ kind: 'feed-deprecated', notice: this.feedDeprecation });
+      return;
+    }
     if (this.downloadInFlight) return;
     this.downloadInFlight = true;
     try {
@@ -249,6 +296,62 @@ export class AppUpdater {
       this.emit(this.errorEventOf(error));
     } finally {
       this.downloadInFlight = false;
+    }
+  }
+
+  /**
+   * Read `<variant>/feed-status.json` and update `feedDeprecation`. Rides the
+   * updater's own (inherited) HttpExecutor.request so it gets the same
+   * Node -> electron.net proxy fallback as the manifest fetch. Fail-soft: a 404
+   * means "no file published" (clears any notice); any other failure keeps the
+   * previous value. Never throws.
+   */
+  private async refreshFeedStatus(): Promise<void> {
+    const config = this.feedStatus;
+    if (!config) return;
+    try {
+      const body = await this.runWithRecovery('feed status', async () => {
+        // Read the slot inside the closure: a recovery swaps the executor.
+        const executor = (autoUpdater as unknown as { httpExecutor?: RequestingExecutor })
+          .httpExecutor;
+        if (typeof executor?.request !== 'function') {
+          throw new Error('no HTTP executor available for the feed-status request');
+        }
+        const options: RequestOptions = {
+          headers: { accept: 'application/json', 'cache-control': 'no-cache' },
+          timeout: FEED_STATUS_TIMEOUT_MS,
+        };
+        configureRequestUrl(new URL(config.url), options);
+        configureRequestOptions(options);
+        return await executor.request(options, new CancellationToken());
+      });
+      this.feedDeprecation = resolveFeedDeprecation(
+        body ?? '',
+        {
+          currentVersion: this.app.getVersion(),
+          platform: this.platform,
+          defaultDownloadUrl: config.defaultDownloadUrl,
+        },
+        isNewerVersion,
+      );
+    } catch (error) {
+      if ((error as { statusCode?: unknown } | null)?.statusCode === 404) {
+        this.feedDeprecation = null;
+      } else {
+        this.logger?.warn(
+          `[AppUpdater] feed-status read failed (${this.messageOf(error)}) — keeping previous state`,
+        );
+      }
+    }
+    const notice = this.feedDeprecation;
+    if (notice) {
+      this.emit({ kind: 'feed-deprecated', notice });
+      if (this.loggedFeedDeprecationBefore !== notice.before) {
+        this.loggedFeedDeprecationBefore = notice.before;
+        this.logger?.warn(
+          `[AppUpdater] update feed deprecated for versions below ${notice.before} — auto-update disabled, directing to ${notice.downloadUrl}`,
+        );
+      }
     }
   }
 

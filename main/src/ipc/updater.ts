@@ -6,8 +6,9 @@ import { commandExecutor } from '../utils/commandExecutor';
 import { quoteForShellString, resolveGitCommand } from '../utils/gitExeFinder';
 import { getCurrentWorktreeName } from '../utils/worktreeUtils';
 import { resolveHostSessionName } from '../utils/hostSessionName';
-import { getCyboflowDirectory } from '../utils/cyboflowDirectory';
+import { getCyboflowDirectory, resolvePackagedVariant } from '../utils/cyboflowDirectory';
 import { AppUpdater } from '../services/appUpdater';
+import { defaultDownloadUrl, feedStatusUrl } from '../services/feedStatus';
 
 export function registerUpdaterHandlers(ipcMain: IpcMain, services: AppServices): void {
   const { app, getMainWindow, logger } = services;
@@ -17,7 +18,18 @@ export function registerUpdaterHandlers(ipcMain: IpcMain, services: AppServices)
   // at build time per app variant — there is no in-app channel switch. Lifecycle
   // events reach the renderer over the 'updater:event' channel; check/download/
   // install are user-triggered from the UI (Settings → Updates, About dialog).
-  const appUpdater = new AppUpdater(app, getMainWindow, logger);
+  // Packaged builds also read <variant>/feed-status.json (see feedStatus.ts) so a
+  // feed that can no longer update this build can say so.
+  const variant = app.isPackaged ? resolvePackagedVariant() : null;
+  const appUpdater = new AppUpdater(
+    app,
+    getMainWindow,
+    logger,
+    process.platform,
+    variant
+      ? { url: feedStatusUrl(variant), defaultDownloadUrl: defaultDownloadUrl(variant) }
+      : null,
+  );
   appUpdater.init();
 
   ipcMain.handle('updater:check', async () => {

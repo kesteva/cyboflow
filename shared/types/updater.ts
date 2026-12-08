@@ -6,10 +6,33 @@
 // the updater IPC handlers.
 
 /**
+ * The update feed has been declared unable to update THIS build — a signing
+ * identity changed, or something else broke in-place updates for every version
+ * below `before`. Published out-of-band as `<variant>/feed-status.json` next to
+ * the update manifest (see docs/UPDATES.md → "Deprecating the feed"); the main
+ * process resolves it against the installed version and platform, so a notice
+ * reaching the renderer always applies to this install. The only way forward
+ * is a manual download from the website.
+ */
+export interface FeedDeprecationNotice {
+  /** Installed versions strictly below this one cannot auto-update. */
+  before: string;
+  /** Operator-written explanation, plain text. Absent → the UI's default copy. */
+  message?: string;
+  /**
+   * Where to download the current installer. Always present and always an
+   * https URL on cyboflow.com: the main process validates the published value
+   * and substitutes the variant's download page when it is missing or foreign.
+   */
+  downloadUrl: string;
+}
+
+/**
  * Push-events the main process emits to the renderer as the update lifecycle
  * progresses. Discriminated on `kind` so the UI can switch exhaustively.
  */
 export type UpdaterEvent =
+  | { kind: 'feed-deprecated'; notice: FeedDeprecationNotice }
   | { kind: 'checking' }
   | { kind: 'available'; version: string; releaseDate?: string; releaseNotes?: string }
   | { kind: 'not-available'; version: string }
@@ -42,4 +65,10 @@ export interface UpdateCheckResult {
    * download.
    */
   downloadedVersion?: string;
+  /**
+   * Set when the feed is deprecated for this build. The updater then skips the
+   * feed entirely (`updateAvailable` is false, nothing is downloaded) and the
+   * UI must send the user to `feedDeprecation.downloadUrl` instead.
+   */
+  feedDeprecation?: FeedDeprecationNotice;
 }
