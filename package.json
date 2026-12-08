@@ -100,6 +100,7 @@
     "build:win": "node scripts/ensure-sqlite-abi.mjs electron && pnpm run build:frontend && pnpm run build:main && pnpm run inject-build-info && node scripts/configure-build.js --platform win --arch x64 && electron-builder --win --x64 --publish never --config build/electron-builder.generated.json",
     "build:win:dev": "node scripts/ensure-sqlite-abi.mjs electron && pnpm run build:frontend && pnpm run build:main && pnpm run inject-build-info && node scripts/configure-build.js --platform win --arch x64 --variant dev && electron-builder --win --x64 --publish never --config build/electron-builder.generated.json",
     "publish:r2": "node scripts/publish-update.mjs",
+    "feed:status": "node scripts/publish-feed-status.mjs",
     "preview": "pnpm run --filter frontend preview",
     "lint": "pnpm run -r lint",
     "typecheck": "pnpm run -r typecheck",
@@ -117,7 +118,7 @@
     "test:headed": "playwright test --headed",
     "test:build": "node build/afterSign.test.js && node build/verifyArtifact.test.js && node scripts/configure-build.test.js",
     "verify:schema": "node scripts/verify-schema-parity.js",
-    "test:unit": "node scripts/ensure-sqlite-abi.mjs host && pnpm --filter main test && pnpm --filter frontend test && pnpm run verify:schema && node scripts/__tests__/verify-schema-parity.test.js && node scripts/__tests__/release-scripts.test.js && node scripts/__tests__/ensure-sqlite-abi.test.js && node scripts/__tests__/apply-pty-napi-prebuilds.test.js && node scripts/__tests__/install-app-deps.test.js && pnpm run test:build",
+    "test:unit": "node scripts/ensure-sqlite-abi.mjs host && pnpm --filter main test && pnpm --filter frontend test && pnpm run verify:schema && node scripts/__tests__/verify-schema-parity.test.js && node scripts/__tests__/release-scripts.test.js && node scripts/__tests__/publish-feed-status.test.js && node scripts/__tests__/ensure-sqlite-abi.test.js && node scripts/__tests__/apply-pty-napi-prebuilds.test.js && node scripts/__tests__/install-app-deps.test.js && pnpm run test:build",
     "test:gate": "node scripts/ensure-sqlite-abi.mjs host && vitest run --config vitest.config.gate.ts",
     "test:integration": "node scripts/ensure-sqlite-abi.mjs host && vitest run --config vitest.config.integration.ts"
   },
