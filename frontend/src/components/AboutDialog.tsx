@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
-import { X, ExternalLink, Download, RefreshCw, CheckCircle, AlertCircle } from 'lucide-react';
+import { X, ExternalLink, Download, RefreshCw, CheckCircle, AlertCircle, AlertTriangle } from 'lucide-react';
 import cyboflowWordmark from '../assets/cyboflow-wordmark.svg';
-import { useUpdater } from '../hooks/useUpdater';
+import { useUpdater, openFeedDownloadPage } from '../hooks/useUpdater';
 import { pathBasename } from '../utils/pathBasename';
 import { useOcclusion } from '../hooks/useOcclusion';
 
@@ -219,6 +219,14 @@ export function AboutDialog({ isOpen, onClose }: AboutDialogProps) {
                   <RefreshCw className="w-4 h-4" />
                   <span>Restart to update</span>
                 </button>
+              ) : update.status === 'feed-deprecated' ? (
+                <button
+                  onClick={() => openFeedDownloadPage(update.notice)}
+                  className="flex items-center space-x-1.5 px-3 py-1.5 text-sm font-medium rounded-md bg-interactive text-text-on-interactive hover:bg-interactive-hover transition-colors"
+                >
+                  <ExternalLink className="w-4 h-4" />
+                  <span>Download from website</span>
+                </button>
               ) : (
                 <button
                   onClick={checkForUpdates}
@@ -263,6 +271,13 @@ export function AboutDialog({ isOpen, onClose }: AboutDialogProps) {
             {update.status === 'unsupported' && (
               <p className="text-xs text-text-tertiary">
                 Auto-update is available in packaged builds only.
+              </p>
+            )}
+
+            {update.status === 'feed-deprecated' && (
+              <p className="flex items-start space-x-1.5 text-xs text-status-warning whitespace-pre-line">
+                <AlertTriangle className="w-3.5 h-3.5 flex-shrink-0 mt-px" />
+                <span>{update.notice.message ?? 'Automatic updates no longer work for this version. Download the latest version from the Cyboflow website and install it over this one.'}</span>
               </p>
             )}
 

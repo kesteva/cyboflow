@@ -9,13 +9,17 @@
 import { renderHook, act } from '@testing-library/react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import type { UpdaterEvent, UpdateCheckResult } from '../../../../shared/types/updater';
-import { useUpdater } from '../useUpdater';
+import type { FeedDeprecationNotice } from '../../../../shared/types/updater';
+import { useUpdater, openFeedDownloadPage } from '../useUpdater';
 
 let emit: (event: UpdaterEvent) => void = () => undefined;
+const openExternal = vi.fn().mockResolvedValue(undefined);
+const notice: FeedDeprecationNotice = { before: '0.6.0', downloadUrl: 'https://cyboflow.com/download' };
 const check = vi.fn<() => Promise<{ success: boolean; data?: UpdateCheckResult; error?: string }>>();
 
 beforeEach(() => {
   check.mockReset();
+  openExternal.mockClear();
   Object.defineProperty(window, 'electronAPI', {
     writable: true,
     value: {
@@ -28,6 +32,7 @@ beforeEach(() => {
         download: vi.fn().mockResolvedValue({ success: true }),
         install: vi.fn(),
       },
+      openExternal,
     },
   });
 });
@@ -81,5 +86,56 @@ describe('useUpdater', () => {
 
     await act(() => result.current.check());
     expect(result.current.state).toEqual({ status: 'available', version: '0.2.7' });
+  });
+
+  describe('feed deprecation', () => {
+    it('feed-deprecated event overrides any state', () => {
+      const { result } = renderHook(() => useUpdater());
+      act(() => emit({ kind: 'available', version: '0.2.6' }));
+      act(() => emit({ kind: 'feed-deprecated', notice }));
+      expect(result.current.state).toEqual({ status: 'feed-deprecated', notice });
+    });
+
+    it('check() result with feedDeprecation lands in feed-deprecated', async () => {
+      check.mockResolvedValue({
+        success: true,
+        data: { supported: true, currentVersion: '0.5.0', updateAvailable: false, feedDeprecation: notice },
+      });
+      const { result } = renderHook(() => useUpdater());
+      await act(() => result.current.check());
+      expect(result.current.state).toEqual({ status: 'feed-deprecated', notice });
+    });
+
+    it('stays feed-deprecated through error/available/progress/downloaded events', () => {
+      const { result } = renderHook(() => useUpdater());
+      act(() => emit({ kind: 'feed-deprecated', notice }));
+      const expected = { status: 'feed-deprecated', notice };
+      act(() => emit({ kind: 'error', message: 'boom' }));
+      expect(result.current.state).toEqual(expected);
+      act(() => emit({ kind: 'available', version: '0.9.0' }));
+      expect(result.current.state).toEqual(expected);
+      act(() =>
+        emit({ kind: 'download-progress', percent: 10, transferred: 1, total: 2, bytesPerSecond: 1 }),
+      );
+      expect(result.current.state).toEqual(expected);
+      act(() => emit({ kind: 'downloaded', version: '0.9.0' }));
+      expect(result.current.state).toEqual(expected);
+    });
+
+    it('a later check() without feedDeprecation leaves the state', async () => {
+      const { result } = renderHook(() => useUpdater());
+      act(() => emit({ kind: 'feed-deprecated', notice }));
+      check.mockResolvedValue({
+        success: true,
+        data: { supported: true, currentVersion: '0.5.0', updateAvailable: false },
+      });
+      await act(() => result.current.check());
+      expect(result.current.state).toEqual({ status: 'up-to-date' });
+    });
+
+    it('openFeedDownloadPage opens the notice URL externally', () => {
+      openFeedDownloadPage(notice);
+      expect(openExternal).toHaveBeenCalledWith('https://cyboflow.com/download');
+    });
   });
 });

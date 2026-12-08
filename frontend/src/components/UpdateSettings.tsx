@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
-import { Download, RefreshCw, CheckCircle, AlertCircle } from 'lucide-react';
-import { useUpdater } from '../hooks/useUpdater';
+import { Download, RefreshCw, CheckCircle, AlertCircle, AlertTriangle, ExternalLink } from 'lucide-react';
+import { useUpdater, openFeedDownloadPage } from '../hooks/useUpdater';
 import { CollapsibleCard } from './ui/CollapsibleCard';
 import { SettingsSection } from './ui/SettingsSection';
 
@@ -59,6 +59,14 @@ export function UpdateSettings() {
                 <RefreshCw className="w-4 h-4" />
                 <span>Restart to update</span>
               </button>
+            ) : update.status === 'feed-deprecated' ? (
+              <button
+                onClick={() => openFeedDownloadPage(update.notice)}
+                className="flex items-center space-x-1.5 px-3 py-1.5 text-sm font-medium rounded-md bg-interactive text-text-on-interactive hover:bg-interactive-hover transition-colors"
+              >
+                <ExternalLink className="w-4 h-4" />
+                <span>Download from website</span>
+              </button>
             ) : (
               <button
                 onClick={checkForUpdates}
@@ -103,6 +111,13 @@ export function UpdateSettings() {
           {update.status === 'unsupported' && (
             <p className="text-xs text-text-tertiary mt-3">
               Auto-update is available in packaged builds only.
+            </p>
+          )}
+
+          {update.status === 'feed-deprecated' && (
+            <p className="flex items-start space-x-1.5 text-xs text-status-warning mt-3 whitespace-pre-line">
+              <AlertTriangle className="w-3.5 h-3.5 flex-shrink-0 mt-px" />
+              <span>{update.notice.message ?? 'Automatic updates no longer work for this version. Download the latest version from the Cyboflow website and install it over this one.'}</span>
             </p>
           )}
 

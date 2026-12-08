@@ -44,6 +44,15 @@ vi.mock('../ui/Modal', () => ({
   ModalBody: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
 }));
 
+vi.mock('../FeedDeprecatedDialog', () => ({
+  FeedDeprecatedDialog: ({ isOpen, onClose }: { isOpen: boolean; onClose: () => void }) =>
+    isOpen ? (
+      <div data-testid="feed-dialog">
+        <button onClick={onClose}>close-feed-dialog</button>
+      </div>
+    ) : null,
+}));
+
 vi.mock('../ui/Button', () => ({
   IconButton: ({ onClick, children, 'aria-label': label }: {
     onClick?: () => void;
@@ -90,6 +99,7 @@ beforeEach(() => {
   checkSpy.mockReset().mockResolvedValue(undefined);
   resetSpy.mockReset();
   mockUpdateState = { status: 'idle' };
+  _resetFeedDeprecatedPromptForTesting();
 
   mockInvoke.mockReset();
   mockInvoke.mockResolvedValue({ success: false });
@@ -112,6 +122,7 @@ beforeEach(() => {
 // Import Sidebar after mocks are set up
 import React from 'react';
 import { Sidebar } from '../Sidebar';
+import { _resetFeedDeprecatedPromptForTesting } from '../feedDeprecatedPrompt';
 
 // ---------------------------------------------------------------------------
 // Helper
@@ -302,5 +313,39 @@ describe('Sidebar — bug report button', () => {
     fireEvent.click(await screen.findByText('Report a bug'));
 
     expect(await screen.findByText('Report a bug', { selector: 'h2' })).toBeInTheDocument();
+  });
+});
+
+describe('Sidebar — feed-deprecated pill', () => {
+  const notice = { before: '0.6.0', downloadUrl: 'https://cyboflow.com/download' };
+
+  it('renders the warning pill instead of the version line and auto-opens the dialog once', async () => {
+    setUpdaterState({ status: 'feed-deprecated', notice });
+    const { unmount } = renderSidebar();
+
+    const pill = await screen.findByText('Update manually →');
+    expect(pill).toHaveAttribute('title', 'Automatic updates no longer work for this version — click for details');
+    expect(screen.queryByTitle('Click to view version details')).not.toBeInTheDocument();
+    expect(await screen.findByTestId('feed-dialog')).toBeInTheDocument();
+
+    // Dismiss: the pill stays and re-opens it on click.
+    fireEvent.click(screen.getByText('close-feed-dialog'));
+    expect(screen.queryByTestId('feed-dialog')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByText('Update manually →'));
+    expect(screen.getByTestId('feed-dialog')).toBeInTheDocument();
+
+    // A remount in the same app launch does not auto-open again.
+    unmount();
+    renderSidebar();
+    await screen.findByText('Update manually →');
+    expect(screen.queryByTestId('feed-dialog')).not.toBeInTheDocument();
+  });
+
+  it('does not show the pill or dialog in other states', async () => {
+    setUpdaterState({ status: 'idle' });
+    renderSidebar();
+    await screen.findByTitle('Click to view version details');
+    expect(screen.queryByText('Update manually →')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('feed-dialog')).not.toBeInTheDocument();
   });
 });

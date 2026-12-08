@@ -9,6 +9,8 @@ import { IconButton } from './ui/Button';
 import { Modal, ModalHeader, ModalBody } from './ui/Modal';
 import { useConfigStore } from '../stores/configStore';
 import { useUpdater } from '../hooks/useUpdater';
+import { FeedDeprecatedDialog } from './FeedDeprecatedDialog';
+import { claimFeedDeprecatedPrompt } from './feedDeprecatedPrompt';
 import { trackEvent } from '../utils/telemetry';
 import { skippedStepSet, useOnboardingStore } from '../stores/onboardingStore';
 import { useNavigationStore } from '../stores/navigationStore';
@@ -159,6 +161,12 @@ export const Sidebar = memo(function Sidebar({
   const [sessionName, setSessionName] = useState<string>('');
   const [isDev, setIsDev] = useState<boolean>(false);
   const { state: updateState, download: downloadUpdate, install: installUpdate, check: checkForUpdate } = useUpdater();
+  const [showFeedDeprecated, setShowFeedDeprecated] = useState(false);
+  const feedDeprecated = updateState.status === 'feed-deprecated';
+  useEffect(() => {
+    // Once per launch; afterwards the pill below is the way back in.
+    if (feedDeprecated && claimFeedDeprecatedPrompt()) setShowFeedDeprecated(true);
+  }, [feedDeprecated]);
   // The footer's middle segment: a renamed session reads far better than the
   // `hidden-comet-20260901` worktree slug it was generated as, so it wins when
   // present. The worktree name remains the label for an unrenamed session (the
@@ -637,6 +645,14 @@ export const Sidebar = memo(function Sidebar({
                 >
                   Restart to update
                 </div>
+              ) : updateState.status === 'feed-deprecated' ? (
+                <div
+                  className="text-xs text-center rounded px-2 py-1 cursor-pointer w-full truncate border border-status-warning/40 bg-status-warning/10 text-status-warning hover:bg-status-warning/20 transition-colors"
+                  onClick={() => setShowFeedDeprecated(true)}
+                  title="Automatic updates no longer work for this version — click for details"
+                >
+                  Update manually →
+                </div>
               ) : (
                 <div
                   className="text-xs text-text-tertiary text-center cursor-pointer hover:text-text-secondary transition-colors truncate"
@@ -651,6 +667,15 @@ export const Sidebar = memo(function Sidebar({
     </div>
 
       <Settings isOpen={isSettingsOpen} onClose={closeSettings} initialTab={settingsInitialTab} />
+
+      {updateState.status === 'feed-deprecated' && (
+        <FeedDeprecatedDialog
+          isOpen={showFeedDeprecated}
+          onClose={() => setShowFeedDeprecated(false)}
+          notice={updateState.notice}
+          currentVersion={version}
+        />
+      )}
 
       <BugReportDialog isOpen={showBugReport} onClose={() => setShowBugReport(false)} />
       

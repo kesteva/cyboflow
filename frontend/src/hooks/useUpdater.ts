@@ -1,7 +1,13 @@
 import { useEffect, useState } from 'react';
+import type { FeedDeprecationNotice } from '../../../shared/types/updater';
 
 // Mirrors the lifecycle of the in-app auto-updater (see shared/types/updater).
 // 'unsupported' = dev / unpackaged build where the updater is a no-op.
+// 'feed-deprecated' = the update feed can no longer update THIS install (e.g.
+// a signing change); the only way forward is a manual download. It is sticky:
+// once set, later error/available/download/downloaded events cannot knock the
+// state out of it — only a check() that comes back without a deprecation
+// notice (the notice was withdrawn) does.
 export type UpdateUiState =
   | { status: 'idle' }
   | { status: 'checking' }
@@ -10,7 +16,13 @@ export type UpdateUiState =
   | { status: 'downloaded'; version: string }
   | { status: 'up-to-date' }
   | { status: 'unsupported' }
-  | { status: 'error'; message: string };
+  | { status: 'error'; message: string }
+  | { status: 'feed-deprecated'; notice: FeedDeprecationNotice };
+
+/** Open the website download page named by a feed-deprecation notice. */
+export function openFeedDownloadPage(notice: FeedDeprecationNotice): void {
+  void window.electronAPI.openExternal(notice.downloadUrl);
+}
 
 export interface Updater {
   state: UpdateUiState;
@@ -44,14 +56,22 @@ export function useUpdater(): Updater {
   useEffect(() => {
     return window.electronAPI.updater.onEvent((event) => {
       switch (event.kind) {
+        case 'feed-deprecated':
+          // Overrides any other state: nothing the feed offers can install.
+          setState({ status: 'feed-deprecated', notice: event.notice });
+          break;
         case 'download-progress':
-          setState({ status: 'downloading', percent: Math.round(event.percent) });
+          setState((prev) =>
+            prev.status === 'feed-deprecated' ? prev : { status: 'downloading', percent: Math.round(event.percent) },
+          );
           break;
         case 'downloaded':
-          setState({ status: 'downloaded', version: event.version });
+          setState((prev) =>
+            prev.status === 'feed-deprecated' ? prev : { status: 'downloaded', version: event.version },
+          );
           break;
         case 'error':
-          setState({ status: 'error', message: event.message });
+          setState((prev) => (prev.status === 'feed-deprecated' ? prev : { status: 'error', message: event.message }));
           break;
         case 'available':
           setState((prev) => (prev.status === 'idle' ? { status: 'available', version: event.version } : prev));
@@ -73,6 +93,8 @@ export function useUpdater(): Updater {
       }
       if (!result.data.supported) {
         setState({ status: 'unsupported' });
+      } else if (result.data.feedDeprecation) {
+        setState({ status: 'feed-deprecated', notice: result.data.feedDeprecation });
       } else if (result.data.updateAvailable && result.data.latestVersion) {
         // A scheduled check may already have staged this version; then the
         // only step left is the restart.
