@@ -26,7 +26,7 @@ function reset(): void {
     verifyQueueOpen: false,
     projectOverviewOpen: false,
     agentsEnvOpen: false,
-    agentsEnvAgentId: null,
+    agentsEnvThreadId: null,
   });
 }
 

@@ -17,6 +17,7 @@ import { SettingsSection } from '../ui/SettingsSection';
 import { Toggle } from '../ui/Toggle';
 import { TrackerIntegrationSection } from './tracker/TrackerIntegrationSection';
 import { CloudAccountSection } from './cloud/CloudAccountSection';
+import { HistorySyncSection } from './cloud/HistorySyncSection';
 import { VendorCredentialsSection } from './agents/VendorCredentialsSection';
 import { RemoteSyncSection } from './sync/RemoteSyncSection';
 
@@ -498,6 +499,7 @@ export function IntegrationsSettings(): React.JSX.Element {
   return (
     <div className="space-y-6">
       <CloudAccountSection />
+      <HistorySyncSection />
       <VendorCredentialsSection />
       <SettingsSection
         title="Agent providers"

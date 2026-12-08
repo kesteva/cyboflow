@@ -8,9 +8,12 @@ import { useNavigationStore } from '../../stores/navigationStore';
 import { usePersistentAgentsStore } from '../../stores/persistentAgentsStore';
 import { useCloudAccountStore } from '../../stores/cloudAccountStore';
 import { CapabilityChips } from './CapabilityChips';
+import { RenameToUseForm } from './RenameToUseForm';
+import { requestedHandle } from './agentsEnvFormat';
 import { HealthDot } from './HealthDot';
 import { VendorAvatar } from './VendorAvatar';
 import { failureCopyAndUnlock, kindChipLabel } from './agentsVocabulary';
+import { unreadBadgeText } from './threadDerive';
 import type { AgentViewT, ConnectionViewT, RetiredConnectionViewT } from './types';
 
 /** Health for a connection row (card, rail, thread header). */
@@ -91,22 +94,40 @@ export const DISCONNECT_MESSAGE =
   "cyboflow revokes this agent's Bridge connection. Its thread stays here; use Reconnect to pair it again.";
 const ARCHIVE_MESSAGE =
   'It leaves your agents list and the rail, and is disconnected first if it is still connected. Its thread is kept.';
+/** An agent in the cloud account: its disconnect is the account's, so it reaches every computer and the vendor. */
+export const ARCHIVE_ACCOUNT_MESSAGE =
+  'Archiving disconnects this agent on every computer signed in to your cyboflow account: its vendor stops ' +
+  'receiving messages until someone reconnects it. It then leaves this computer\'s agents list and the rail. ' +
+  'Its thread is kept.';
+
+/** The archive confirmation: an agent in the account with a live connection is disconnected account-wide first. */
+export function archiveMessage(agent: AgentViewT): string {
+  const inAccount = agent.adopted || agent.accountHandle !== null;
+  const connected = agent.connection !== null && agent.connection.state !== 'revoked';
+  return inAccount && connected ? ARCHIVE_ACCOUNT_MESSAGE : ARCHIVE_MESSAGE;
+}
 
 export function AgentCard({
   agent,
   onOpen,
   onOpenPairing,
   onReconnect,
+  onNewThread,
 }: {
   agent: AgentViewT;
   onOpen: (id: string) => void;
   onOpenPairing: (id: string) => void;
   onReconnect: (id: string) => void;
+  /** Opens the New thread dialog with this agent checked; without it the card has no New thread button. */
+  onNewThread?: (agentId: string) => void;
 }): React.JSX.Element {
   const now = useNow(30_000);
   const disconnect = usePersistentAgentsStore((s) => s.disconnect);
   const archiveAgent = usePersistentAgentsStore((s) => s.archiveAgent);
+  // The thread list is the single source of unread: a home thread's id is its agent's id.
+  const unread = usePersistentAgentsStore((s) => s.threadList.find((t) => t.id === agent.id)?.unreadCount ?? 0);
   const [confirm, setConfirm] = useState<'disconnect' | 'archive' | null>(null);
+  const [renaming, setRenaming] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -131,7 +152,7 @@ export function AgentCard({
       setError(failureCopyAndUnlock(res).copy);
       return;
     }
-    if (useNavigationStore.getState().agentsEnvAgentId === agent.id) {
+    if (useNavigationStore.getState().agentsEnvThreadId === agent.id) {
       useNavigationStore.getState().selectPersistentAgent(null);
     }
   };
@@ -149,12 +170,13 @@ export function AgentCard({
         >
           {agent.displayName}
         </span>
-        {agent.unreadCount > 0 && (
+        {unreadBadgeText(unread) !== null && (
           <span
-            aria-label={`${agent.unreadCount} unread`}
+            data-testid="agent-card-unread"
+            aria-label={`${unread} unread`}
             className="shrink-0 rounded-full bg-interactive px-1.5 text-[10px] font-bold leading-4 text-text-on-interactive"
           >
-            {agent.unreadCount > 99 ? '99+' : agent.unreadCount}
+            {unreadBadgeText(unread)}
           </span>
         )}
       </div>
@@ -173,6 +195,29 @@ export function AgentCard({
         </span>
       </div>
 
+      {agent.registration !== 'ok' && (
+        <div role="status" data-testid="agent-handle-conflict" className="flex flex-col gap-1.5 text-[11px] text-status-warning">
+          <span className="break-words">
+            {agent.registration === 'local_placeholder'
+              ? `Another agent on this computer already uses cf/${agent.accountHandle ?? requestedHandle(agent.handle)}/. Here this agent works as cf/${agent.handle}/ until you rename it. The new name is for this computer only.`
+              : `Another agent in your account already uses cf/${requestedHandle(agent.handle)}/. This agent works as cf/${agent.handle}/ until you rename it.`}
+          </span>
+          {renaming ? (
+            <RenameToUseForm
+              agent={agent}
+              scope={agent.registration === 'local_placeholder' ? 'this_computer' : 'account'}
+              onClose={() => setRenaming(false)}
+            />
+          ) : (
+            <span>
+              <Button size="sm" variant="secondary" data-testid="agent-rename-to-use" onClick={() => setRenaming(true)}>
+                Rename to use
+              </Button>
+            </span>
+          )}
+        </div>
+      )}
+
       <RetiredRevokeWarnings retired={agent.retiredConnections} />
 
       {c !== null && c.availability.state !== 'locked' && (
@@ -183,6 +228,11 @@ export function AgentCard({
         <Button size="sm" variant="secondary" data-testid="agent-open-thread" onClick={() => onOpen(agent.id)}>
           Open thread
         </Button>
+        {onNewThread !== undefined && (
+          <Button size="sm" variant="ghost" data-testid="agent-new-thread" onClick={() => onNewThread(agent.id)}>
+            New thread
+          </Button>
+        )}
         {hasPairingDetails(agent) && (
           <Button size="sm" variant="ghost" data-testid="agent-pairing-details" onClick={() => onOpenPairing(agent.id)}>
             Pairing details
@@ -227,7 +277,7 @@ export function AgentCard({
         onClose={() => setConfirm(null)}
         onConfirm={() => void doArchive()}
         title={`Archive ${agent.displayName}?`}
-        message={ARCHIVE_MESSAGE}
+        message={archiveMessage(agent)}
         confirmText="Archive"
       />
     </div>

@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import { Button } from '../ui/Button';
 import { parseTimestamp } from '../../utils/timestampUtils';
 import { useNow } from '../../hooks/useNow';
@@ -118,24 +119,61 @@ const TONE_CLASS: Record<ThreadBanner['tone'], string> = {
   error: 'border-status-error/40 bg-status-error/10 text-status-error',
 };
 
-export function ThreadBanner({
+export interface MemberBanner {
+  agent: AgentViewT;
+  banner: ThreadBanner;
+}
+
+/** The members whose connection shows a banner, in the order given. Pure. */
+export function selectMemberBanners(args: {
+  members: readonly AgentViewT[];
+  bridgeDisabled: boolean;
+  now: number;
+}): MemberBanner[] {
+  const out: MemberBanner[] = [];
+  for (const agent of args.members) {
+    const banner = selectThreadBanner({ agent, bridgeDisabled: args.bridgeDisabled, now: args.now });
+    if (banner !== null) out.push({ agent, banner });
+  }
+  return out;
+}
+
+/** A member needs attention while it shows a banner, a reconnect in flight, or an old connection that will not revoke. */
+function needsAttention(agent: AgentViewT, banner: ThreadBanner | null): boolean {
+  return banner !== null || agent.pendingSwitch?.connection.kind === 'bridge' || agent.retiredConnections.length > 0;
+}
+
+/** The worst tone among the banners (error, else warning, else neutral); a revoke that keeps failing is a warning. */
+export function worstTone(entries: ReadonlyArray<{ banner: ThreadBanner | null; agent: AgentViewT }>): ThreadBanner['tone'] {
+  let tone: ThreadBanner['tone'] = 'neutral';
+  for (const { banner, agent } of entries) {
+    if (banner?.tone === 'error') return 'error';
+    if (banner?.tone === 'warning' || agent.retiredConnections.length > 0) tone = 'warning';
+  }
+  return tone;
+}
+
+/** One agent's banner, reconnect strip and revoke warnings; `prefix` names the member in a thread of several. */
+function AgentBanner({
   agent,
+  banner,
+  prefix,
   onOpenPairing,
   onReconnect,
 }: {
   agent: AgentViewT;
+  banner: ThreadBanner | null;
+  prefix?: string;
   onOpenPairing: (agentId: string) => void;
   onReconnect: (agentId: string) => void;
 }): React.JSX.Element | null {
-  const now = useNow(30_000);
-  const bridgeDisabled = usePersistentAgentsStore((s) => s.featureStatus?.bridgeDisabled === true);
-  const banner = selectThreadBanner({ agent, bridgeDisabled, now });
   const switching = agent.pendingSwitch?.connection.kind === 'bridge';
   const retired = agent.retiredConnections;
   if (banner === null && !switching && retired.length === 0) return null;
+  const who = prefix !== undefined ? <span className="font-bold">{`${prefix}: `}</span> : null;
 
   return (
-    <div className="flex flex-col gap-1">
+    <div className="flex flex-col gap-1" data-testid={prefix !== undefined ? `thread-banner-member-${agent.id}` : undefined}>
       {banner !== null && (
         <div
           role="status"
@@ -144,7 +182,13 @@ export function ThreadBanner({
           className={`flex flex-wrap items-center gap-x-3 gap-y-1 border-b px-7 py-2 text-[12px] ${TONE_CLASS[banner.tone]}`}
         >
           {/* A locked sign-in: the header's connection line already says why, so only the remedy shows here. */}
-          {banner.kind !== 'cloud_locked' && <span className="min-w-0 break-words">{banner.copy}</span>}
+          {banner.kind !== 'cloud_locked' && (
+            <span className="min-w-0 break-words">
+              {who}
+              {banner.copy}
+            </span>
+          )}
+          {banner.kind === 'cloud_locked' && who}
           {banner.action === 'sign_in' && <CloudSignInPrompt compact />}
           {banner.action === 'pairing' && (
             <Button variant="ghost" size="sm" onClick={() => onOpenPairing(agent.id)}>
@@ -164,7 +208,10 @@ export function ThreadBanner({
           data-testid="thread-banner-switching"
           className={`flex flex-wrap items-center gap-x-3 gap-y-1 border-b px-7 py-2 text-[12px] ${TONE_CLASS.neutral}`}
         >
-          <span>Reconnecting · waiting for the new connection to verify.</span>
+          <span>
+            {who}
+            {agent.pendingSwitch?.waiting ?? 'Reconnecting · waiting for the new connection to verify.'}
+          </span>
           <Button variant="ghost" size="sm" onClick={() => onOpenPairing(agent.id)}>
             Pairing details
           </Button>
@@ -175,6 +222,75 @@ export function ThreadBanner({
           <RetiredRevokeWarnings retired={retired} />
         </div>
       )}
+    </div>
+  );
+}
+
+/**
+ * What needs attention in a thread's connections. One agent: its banner, as always. Several: a single summary line
+ * ("2 members need attention", the worst tone) that expands into each member's own banner, named.
+ */
+export function ThreadBanner({
+  members,
+  onOpenPairing,
+  onReconnect,
+}: {
+  members: readonly AgentViewT[];
+  onOpenPairing: (agentId: string) => void;
+  onReconnect: (agentId: string) => void;
+}): React.JSX.Element | null {
+  const now = useNow(30_000);
+  const bridgeDisabled = usePersistentAgentsStore((s) => s.featureStatus?.bridgeDisabled === true);
+  const [expanded, setExpanded] = useState(false);
+
+  if (members.length === 1) {
+    const agent = members[0];
+    return (
+      <AgentBanner
+        agent={agent}
+        banner={selectThreadBanner({ agent, bridgeDisabled, now })}
+        onOpenPairing={onOpenPairing}
+        onReconnect={onReconnect}
+      />
+    );
+  }
+
+  const entries = members.map((agent) => ({ agent, banner: selectThreadBanner({ agent, bridgeDisabled, now }) }));
+  const attention = entries.filter((e) => needsAttention(e.agent, e.banner));
+  if (attention.length === 0) return null;
+  const tone = worstTone(attention);
+  const text = attention.length === 1 ? '1 member needs attention' : `${attention.length} members need attention`;
+
+  return (
+    <div className="flex flex-col gap-1">
+      <div
+        role="status"
+        data-testid="thread-banner-summary"
+        data-tone={tone}
+        className={`flex flex-wrap items-center gap-x-3 gap-y-1 border-b px-7 py-2 text-[12px] ${TONE_CLASS[tone]}`}
+      >
+        <span>{text}</span>
+        <Button
+          variant="ghost"
+          size="sm"
+          data-testid="thread-banner-toggle"
+          aria-expanded={expanded}
+          onClick={() => setExpanded((v) => !v)}
+        >
+          {expanded ? 'Hide' : 'Show'}
+        </Button>
+      </div>
+      {expanded &&
+        attention.map(({ agent, banner }) => (
+          <AgentBanner
+            key={agent.id}
+            agent={agent}
+            banner={banner}
+            prefix={agent.displayName}
+            onOpenPairing={onOpenPairing}
+            onReconnect={onReconnect}
+          />
+        ))}
     </div>
   );
 }

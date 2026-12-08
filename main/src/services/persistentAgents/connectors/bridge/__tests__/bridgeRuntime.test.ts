@@ -156,8 +156,10 @@ describe('BridgeRuntime', () => {
     h = setupBridge();
     h.relay.injectAlways({}, { kind: 'network' });
     await swallow(h.bridge.relay.listConnections());
+    // Past the start delay first: its end announces that thread calls are callable, once.
+    await vi.advanceTimersByTimeAsync(15_000);
     const notices = h.core.availabilityNotices.length;
-    await vi.advanceTimersByTimeAsync(119_000);
+    await vi.advanceTimersByTimeAsync(104_000);
     await swallow(h.bridge.relay.listConnections());
     expect(h.bridge.runtime.status().state).toBe('ready');
     expect(h.core.availabilityNotices.length).toBe(notices);
@@ -288,9 +290,9 @@ describe('BridgeRuntime', () => {
     await vi.advanceTimersByTimeAsync(20_000);
     const handle = h.core.handle(row.connectionId);
     await expect(h.connector.pull(handle, null, opts())).rejects.toMatchObject({ kind: 'paused', code: 'locked' });
-    await expect(h.connector.send(handle, {
-      id: 'm1', kind: 'text', body: 'x', links: [], contentHash: 'h', isProbe: false, createdAt: new Date().toISOString(),
-    }, opts())).rejects.toMatchObject({ kind: 'paused', code: 'locked' });
+    await expect(h.connector.reconcile(handle, [
+      { messageId: 'm1', kind: 'text', body: 'x', links: [], contentHash: 'h', createdAt: new Date().toISOString() },
+    ], new Date().toISOString(), opts())).rejects.toMatchObject({ kind: 'paused', code: 'locked' });
     await h.core.drain(h.connector, row.connectionId);
     expect(relay.requests).toHaveLength(0);
     expect(cloud.tokenCalls).toBe(0);

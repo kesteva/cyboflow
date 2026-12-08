@@ -1,5 +1,5 @@
 /** Typed fixtures for the Agents & Environments tests (a contract drift fails tsc, not the runtime). */
-import type { ConnectorCapabilities } from '../../../../../shared/types/persistentAgents';
+import { HISTORY_DISCLOSURE_VERSION, type ConnectorCapabilities } from '../../../../../shared/types/persistentAgents';
 import type {
   CloudDisplayState,
   CloudSignInFailure,
@@ -11,12 +11,17 @@ import type {
   PreflightCheckResult,
   PreflightResult,
 } from '../../../../../shared/types/hosts';
+import { THREAD_BAND_SEQUENCED, threadOrderKey } from '../../../../../shared/types/persistentAgents';
 import type {
   AgentViewT,
   AgentsFeatureStatus,
   ConnectionViewT,
   ConnectorViewT,
+  DeliveryT,
+  HistoryStateT,
+  ThreadMemberT,
   ThreadMessage,
+  ThreadSummaryT,
 } from '../types';
 
 export const bridgeDescriptor: ConnectorCapabilities = {
@@ -49,6 +54,7 @@ export function makeStatus(over: Partial<AgentsFeatureStatus> = {}): AgentsFeatu
     killed: false,
     running: true,
     bridgeDisabled: false,
+    threadsDisabled: false,
     ...over,
   };
 }
@@ -72,6 +78,7 @@ export function makeConnection(over: Partial<ConnectionViewT> = {}): ConnectionV
     availability: { state: 'ok', message: null, retryAt: null },
     credential: null,
     endpoints: { mcpUrl: 'https://relay.example/mcp/c1', httpBase: 'https://relay.example/c/c1' },
+    mirrored: false,
     pairedClient: null,
     verifyFacts: [],
     remoteRevoke: null,
@@ -95,6 +102,9 @@ export function makeAgent(over: Partial<AgentViewT> = {}): AgentViewT {
     pendingSwitch: null,
     lastSwitchError: null,
     retiredConnections: [],
+    registration: 'ok',
+    accountHandle: null,
+    adopted: false,
     ...over,
   };
 }
@@ -120,6 +130,107 @@ export function makeMessage(over: Partial<ThreadMessage> = {}): ThreadMessage {
     pickedUpAt: null,
     remoteAck: null,
     readAt: null,
+    threadId: 'a1',
+    recordId: null,
+    band: 0,
+    orderKey: '0:0000000000000001:0000000000000000',
+    epoch: null,
+    seq: null,
+    sender: { kind: 'agent', agentId: 'a1', handle: null, displayName: null },
+    addressed: { all: false, agentIds: [] },
+    postState: null,
+    deliveries: [],
+    held: false,
+    digested: false,
+    receipt: null,
+    digest: null,
+    moveTargetThreadIds: [],
+    systemCode: null,
+    system: null,
+    movedByUser: false,
+    expiresAt: null,
+    notInAccount: false,
+    ...over,
+  };
+}
+
+/** A member of the home thread of {@link makeAgent}. */
+export function makeMember(over: Partial<ThreadMemberT> = {}): ThreadMemberT {
+  return {
+    agentId: 'a1',
+    handle: 'my-dot',
+    displayName: 'My dot',
+    vendor: 'openai-dots',
+    joinedSeq: 0,
+    ...over,
+  };
+}
+
+/** The home thread of {@link makeAgent}: id 'a1' (a home thread's id is its agent's id), one member, nothing unread. */
+export function makeThread(over: Partial<ThreadSummaryT> = {}): ThreadSummaryT {
+  return {
+    id: 'a1',
+    kind: 'home',
+    title: null,
+    homeAgentId: 'a1',
+    members: [makeMember()],
+    unreadCount: 0,
+    lastRecordAt: null,
+    round: { round: 0, autoUsed: 0, limit: 6, paused: false, heldCount: 0 },
+    archived: false,
+    deleting: false,
+    deleteStatus: null,
+    deletedAt: null,
+    earlierNotKept: false,
+    notInAccount: false,
+    otherAccount: false,
+    ...over,
+  };
+}
+
+/** One delivery of a record to the agent of {@link makeAgent}. */
+export function makeDelivery(over: Partial<DeliveryT> = {}): DeliveryT {
+  return { agentId: 'a1', state: 'queued', reason: null, addressed: true, at: null, ...over };
+}
+
+/**
+ * A record the user posted that the relay sequenced (band 1, order key from `seq`), with one delivery to the agent
+ * unless `deliveries` says otherwise. Override `postState` / `deliveries` for the other states.
+ */
+export function makeUserPost(over: Partial<ThreadMessage> = {}): ThreadMessage {
+  const seq = over.seq ?? 1;
+  return makeMessage({
+    id: `u${seq}`,
+    direction: 'out',
+    author: 'user',
+    sendState: 'on_bridge',
+    sender: { kind: 'user', agentId: null, handle: null, displayName: null },
+    addressed: { all: true, agentIds: [] },
+    band: THREAD_BAND_SEQUENCED,
+    epoch: 1,
+    seq,
+    recordId: `rec_${seq}`,
+    orderKey: threadOrderKey(THREAD_BAND_SEQUENCED, seq, 1),
+    postState: 'posted',
+    deliveries: [makeDelivery()],
+    ...over,
+  });
+}
+
+/** Account history state: known, off, nothing kept. */
+export function makeHistoryState(over: Partial<HistoryStateT> = {}): HistoryStateT {
+  return {
+    known: true,
+    enabled: false,
+    keptBytes: 0,
+    quotaBytes: 1_000_000_000,
+    historyFull: false,
+    storeFull: false,
+    historyGeneration: 0,
+    deletePending: false,
+    deleteReason: null,
+    deleteRefused: false,
+    disclosureVersion: HISTORY_DISCLOSURE_VERSION,
     ...over,
   };
 }

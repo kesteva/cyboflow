@@ -577,7 +577,7 @@ describe('ConnectAgentDialog: reconnect', () => {
       makeAgent({
         connection: makeConnection({ state: 'revoked' }),
         pendingSwitch: {
-          connectionId: 'conn-2', swapState: 'awaiting_verify', startedAt: '2026-10-07T10:00:00.000Z',
+          connectionId: 'conn-2', swapState: 'awaiting_verify', startedAt: '2026-10-07T10:00:00.000Z', waiting: null,
           connection: makeConnection({ id: 'conn-2', state: 'pending' }),
         },
       }),
@@ -604,7 +604,7 @@ describe('ConnectAgentDialog: reconnect', () => {
       makeAgent({
         connection: makeConnection({ state: 'revoked' }),
         pendingSwitch: {
-          connectionId: 'conn-2', swapState: 'awaiting_verify', startedAt: '2026-10-07T10:00:00.000Z',
+          connectionId: 'conn-2', swapState: 'awaiting_verify', startedAt: '2026-10-07T10:00:00.000Z', waiting: null,
           connection: makeConnection({ id: 'conn-2', state: 'pending' }),
         },
       }),
@@ -623,7 +623,7 @@ describe('ConnectAgentDialog: reconnect', () => {
     const pendingAgent = makeAgent({
       connection: makeConnection({ state: 'revoked' }),
       pendingSwitch: {
-        connectionId: 'conn-2', swapState: 'awaiting_verify', startedAt: '2026-10-07T10:00:00.000Z',
+        connectionId: 'conn-2', swapState: 'awaiting_verify', startedAt: '2026-10-07T10:00:00.000Z', waiting: null,
         connection: makeConnection({ id: 'conn-2', state: 'pending' }),
       },
     });
@@ -644,7 +644,7 @@ describe('ConnectAgentDialog: reconnect', () => {
     const agent = makeAgent({
       connection: makeConnection({ state: 'revoked' }),
       pendingSwitch: {
-        connectionId: 'conn-2', swapState: 'awaiting_verify', startedAt: '2026-10-07T10:00:00.000Z',
+        connectionId: 'conn-2', swapState: 'awaiting_verify', startedAt: '2026-10-07T10:00:00.000Z', waiting: null,
         connection: makeConnection({ id: 'conn-2', state: 'pending' }),
       },
     });

@@ -3,6 +3,7 @@ import { afterEach, vi } from 'vitest';
 import { cleanup, configure } from '@testing-library/react';
 
 import { startOrphanWatchdog } from '../../../vitestOrphanWatchdog';
+import { HISTORY_DISCLOSURE_VERSION } from '../../../shared/types/persistentAgents';
 
 // Exit if our vitest root dies — see main/src/test/setup.ts for the why. jsdom
 // still runs inside a real forked node process, so this suite leaks orphans too.
@@ -170,8 +171,20 @@ vi.mock('../trpc/client', () => ({
         reopenSignInPage: { mutate: vi.fn().mockResolvedValue({ opened: false }) },
       },
       persistentAgents: {
-        status: { query: vi.fn().mockResolvedValue({ devBuild: false, configEnabled: false, enabled: false, killed: false, running: false, bridgeDisabled: false }) },
+        status: { query: vi.fn().mockResolvedValue({ devBuild: false, configEnabled: false, enabled: false, killed: false, running: false, bridgeDisabled: false, threadsDisabled: false }) },
         listAgents: { query: vi.fn().mockResolvedValue([]) },
+        // Inert thread surfaces: unrelated mounting tests stay network-free.
+        listThreads: { query: vi.fn().mockResolvedValue([]) },
+        threadsStatus: { query: vi.fn().mockResolvedValue({ state: 'off', account: null }) },
+        historyState: {
+          query: vi.fn().mockResolvedValue({
+            known: false, enabled: false, keptBytes: 0, quotaBytes: 0, historyFull: false, storeFull: false,
+            historyGeneration: null, deletePending: false, deleteReason: null, deleteRefused: false, disclosureVersion: HISTORY_DISCLOSURE_VERSION,
+          }),
+        },
+        refreshHistoryState: { mutate: vi.fn().mockResolvedValue({ ok: false, error: 'not_signed_in', message: '' }) },
+        setHistoryEnabled: { mutate: vi.fn() },
+        deleteHistory: { mutate: vi.fn() },
         listConnectors: { query: vi.fn().mockResolvedValue([]) },
         listCredentials: { query: vi.fn().mockResolvedValue([]) },
         onAgentsChanged: { subscribe: vi.fn().mockReturnValue({ unsubscribe: vi.fn() }) },

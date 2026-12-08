@@ -3,6 +3,20 @@
  * the source of truth; a ring only kicks the pump early, and every (re)open sweeps all connections so
  * rings missed while disconnected cost nothing. Absent or failing, the Bridge keeps working by polling.
  *
+ * Two sockets, one at a time. The connection socket (/bridge/v1/doorbell) runs while this device has a Bridge
+ * connection of the signed-in account. The account-wide thread socket (/bridge/v2/doorbell) runs instead while
+ * the thread wiring wants it (DoorbellDeps.threads), whether or not this machine has a connection: its frames
+ * ({v: 2, epoch, seq}, seq = the account's change counter) and every (re)open go to the thread feed, which
+ * reads the feed every THREADS_DOORBELL_POLL_MS while this socket is open and at its usual rate otherwise.
+ * Either socket accepts both frame kinds of the protocol's union: a connection frame still kicks that
+ * connection, a thread frame still reaches the feed.
+ *
+ * A failed upgrade is classified per socket kind, and each kind has its own pull-only window, so trouble with
+ * the thread socket never takes the connection socket away. The thread socket is probed with the thread API's
+ * GET /state (it answers while threads are switched off): threads off on the server, or a relay without the
+ * thread API, close the thread socket for a while and the connection socket stands in when this device has a
+ * connection; an upgrade that keeps failing while GET /state answers closes it for DOORBELL_DISABLE_MS.
+ *
  * Lifecycle: pause()/resume() are reversible (Bridge stop/start); stop() is terminal (quit only).
  * Every teardown nulls the socket's handlers and clears every timer synchronously.
  */
@@ -22,9 +36,19 @@ import {
   DOORBELL_PING_INTERVAL_MS,
   DOORBELL_STABLE_MS,
   DOORBELL_SWEEP_STAGGER_MS,
+  DOORBELL_THREADS_OFF_RECHECK_MS,
   RELAY_BASE_PATH,
 } from './constants';
-import { DOORBELL_CLOSE_DEVICE_REVOKED, RELAY_PROTOCOL_HEADER, RELAY_PROTOCOL_VERSION } from '../../../../../../shared/types/relayProtocol';
+import { isThreadsTransportError, type ThreadsTransport } from '../../threadsContract';
+import {
+  DOORBELL_CLOSE_DEVICE_REVOKED,
+  RELAY_PROTOCOL_HEADER,
+  RELAY_PROTOCOL_VERSION,
+  RELAY_THREADS_PROTOCOL_VERSION,
+  isThreadsDoorbellFrame,
+  threadsPath,
+  type RelayThreadsDoorbellFrame,
+} from '../../../../../../shared/types/relayProtocol';
 import type { DoorbellSocket, DoorbellSocketFactory } from './doorbellSocket';
 import type { RelayClient } from './relayClient';
 import { isSafeRelayOrigin } from './relayClient';
@@ -41,6 +65,37 @@ export interface DoorbellRuntime {
   readonly signal: AbortSignal;
 }
 
+/**
+ * Why a thread socket upgrade failed, as far as an HTTP probe can tell: 'reachable' (the thread API answers
+ * and threads are on: the failure is unexplained), 'threads_disabled' (switched off on the server), or
+ * 'unsupported' (the relay has no thread API, or not this protocol). A probe that cannot tell rejects.
+ */
+export type ThreadsSocketProbe = 'reachable' | 'threads_disabled' | 'unsupported';
+
+/** The thread wiring's side of the account-wide socket. */
+export interface ThreadsDoorbellHooks {
+  /** Open the account-wide thread socket instead of the connection socket. Read on every reconcile. */
+  wanted(): boolean;
+  /** A thread frame, or null when the socket (re)opened (a sweep: read the feed). Must not throw. */
+  onRing(frame: RelayThreadsDoorbellFrame | null): void;
+  /** Classifies a failed thread socket upgrade (see probeThreadsSocket); absent = the connection probe. */
+  probe?(): Promise<ThreadsSocketProbe>;
+}
+
+/** The thread socket's probe over the thread API: GET /state answers while threads are switched off. */
+export async function probeThreadsSocket(transport: Pick<ThreadsTransport, 'getState'>): Promise<ThreadsSocketProbe> {
+  try {
+    const state = await transport.getState();
+    return state.threadsEnabled ? 'reachable' : 'threads_disabled';
+  } catch (e) {
+    if (isThreadsTransportError(e)) {
+      if (e.kind === 'threads_disabled') return 'threads_disabled';
+      if (e.kind === 'not_found' || e.kind === 'update_required') return 'unsupported';
+    }
+    throw e;
+  }
+}
+
 export interface DoorbellDeps {
   createSocket: DoorbellSocketFactory | null;
   cloud: Pick<CloudAccountHandle, 'getDevice' | 'getToken' | 'markRevoked'>;
@@ -53,6 +108,8 @@ export interface DoorbellDeps {
   reportConnectionGone(connectionId: string, reason: 'account_deleted'): void;
   /** Extra precondition (the Bridge start delay). */
   canRun?: () => boolean;
+  /** The account-wide thread socket; absent = the connection socket only. */
+  threads?: ThreadsDoorbellHooks;
   appVersion: string;
   logger: LoggerLike;
   now?: () => number;
@@ -60,6 +117,7 @@ export interface DoorbellDeps {
 }
 
 type Timer = ReturnType<typeof setTimeout>;
+type SocketKind = 'connections' | 'threads';
 
 function unrefTimer<T extends Timer>(t: T): T {
   (t as { unref?: () => void }).unref?.();
@@ -68,13 +126,23 @@ function unrefTimer<T extends Timer>(t: T): T {
 
 /** wss://<origin host>/bridge/v1/doorbell (ws:// only for a loopback http origin). */
 export function doorbellUrl(origin: string): string | null {
+  return socketUrl(origin, `${RELAY_BASE_PATH}/doorbell`);
+}
+
+/** The account-wide thread socket: wss://<origin host>/bridge/v2/doorbell (ws:// only for a loopback http origin). */
+export function threadsDoorbellUrl(origin: string): string | null {
+  return socketUrl(origin, threadsPath('doorbell'));
+}
+
+function socketUrl(origin: string, path: string): string | null {
   if (!isSafeRelayOrigin(origin)) return null;
-  const u = new URL(`${RELAY_BASE_PATH}/doorbell`, origin);
+  const u = new URL(path, origin);
   u.protocol = u.protocol === 'https:' ? 'wss:' : 'ws:';
   return u.toString();
 }
 
 const OPERATIONAL: ReadonlySet<BridgeStatus['state']> = new Set(['ready', 'degraded']);
+const SOCKET_KINDS: readonly SocketKind[] = ['connections', 'threads'];
 const MAX_FRAME_ID = 128;
 
 export class Doorbell {
@@ -82,17 +150,18 @@ export class Doorbell {
   private socket: DoorbellSocket | null = null;
   private gen = 0;
   private attempt = 0;
-  private unexplained = 0;
-  private disabledUntil = 0;
+  /** Per socket kind: unexplained upgrade failures, and the pull-only window. */
+  private readonly unexplained: Record<SocketKind, number> = { connections: 0, threads: 0 };
+  private readonly disabledUntil: Record<SocketKind, number> = { connections: 0, threads: 0 };
+  private readonly disableTimers: Record<SocketKind, Timer | null> = { connections: null, threads: null };
   private openedAt = 0;
-  private atConnect: { deviceId: string; accountId: string; origin: string } | null = null;
+  private atConnect: { deviceId: string; accountId: string; origin: string; threads: boolean } | null = null;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
   private livenessTimer: Timer | null = null;
   private backoffTimer: Timer | null = null;
-  private disableTimer: Timer | null = null;
   private readonly sweepTimers = new Set<Timer>();
   private reconciling = false;
-  private warnedUnavailable = false;
+  private readonly warnedUnavailable = new Set<SocketKind>();
   private readonly now: () => number;
   private readonly random: () => number;
 
@@ -109,6 +178,11 @@ export class Doorbell {
     return this.st === 'open';
   }
 
+  /** The account-wide thread socket is open (the thread feed then only needs its slow head check). */
+  threadsOpen(): boolean {
+    return this.st === 'open' && this.atConnect?.threads === true;
+  }
+
   /** Re-evaluates whether a socket should exist; opens/closes accordingly. Idempotent, never throws. */
   reconcile(): void {
     if (this.st === 'stopped' || this.st === 'paused' || this.reconciling) return;
@@ -118,7 +192,7 @@ export class Doorbell {
         this.setState('unavailable');
         return;
       }
-      if (this.disabledUntil > this.now()) {
+      if (this.disabled(this.kindNow())) {
         if (this.st !== 'unavailable') {
           this.teardown(DOORBELL_CLOSE_NORMAL, 'not needed');
           this.setState('unavailable');
@@ -126,10 +200,19 @@ export class Doorbell {
         return;
       }
       if (this.shouldRun()) {
+        if (this.socketKindStale()) {
+          // The thread wiring changed its mind, or the thread socket's window opened or closed: swap sockets.
+          this.teardown(DOORBELL_CLOSE_NORMAL, 'socket changed');
+          this.setState('off');
+        }
         if (this.st === 'off' || this.st === 'unavailable') void this.connect();
-      } else if (this.st !== 'off') {
-        this.teardown(DOORBELL_CLOSE_NORMAL, 'not needed');
-        this.setState('off');
+      } else {
+        // The thread socket is wanted but in its pull-only window, with no connection to stand in for it.
+        const idle: DoorbellState = this.threadsRequested() && this.disabled('threads') ? 'unavailable' : 'off';
+        if (this.st !== idle) {
+          this.teardown(DOORBELL_CLOSE_NORMAL, 'not needed');
+          this.setState(idle);
+        }
       }
     } catch (e) {
       this.deps.logger.warn('[bridge] doorbell reconcile failed', { error: e instanceof Error ? e.name : 'unknown' });
@@ -142,10 +225,12 @@ export class Doorbell {
   pause(): void {
     if (this.st === 'stopped' || this.st === 'paused') return;
     this.teardown(DOORBELL_CLOSE_NORMAL, 'paused');
-    this.clearDisable();
-    // The disable window's timer is gone, so drop the window too: resume() starts fresh.
-    this.disabledUntil = 0;
-    this.unexplained = 0;
+    // The disable windows' timers are gone, so drop the windows too: resume() starts fresh.
+    for (const kind of SOCKET_KINDS) {
+      this.clearDisable(kind);
+      this.disabledUntil[kind] = 0;
+      this.unexplained[kind] = 0;
+    }
     this.attempt = 0;
     this.setState('paused');
   }
@@ -160,7 +245,7 @@ export class Doorbell {
   stop(): void {
     if (this.st === 'stopped') return;
     this.teardown(DOORBELL_CLOSE_NORMAL, 'app quitting');
-    this.clearDisable();
+    for (const kind of SOCKET_KINDS) this.clearDisable(kind);
     this.setState('stopped');
   }
 
@@ -180,11 +265,42 @@ export class Doorbell {
     });
   }
 
+  /** The thread wiring asks for the thread socket. */
+  private threadsRequested(): boolean {
+    try {
+      return this.deps.threads?.wanted() === true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** The thread socket is the one to run now: asked for, and not in its pull-only window. */
+  private threadsWanted(): boolean {
+    return this.threadsRequested() && !this.disabled('threads');
+  }
+
+  private kindNow(): SocketKind {
+    return this.threadsWanted() ? 'threads' : 'connections';
+  }
+
+  private disabled(kind: SocketKind): boolean {
+    return this.disabledUntil[kind] > this.now();
+  }
+
+  /** A socket is open or opening for the kind the thread wiring no longer wants. */
+  private socketKindStale(): boolean {
+    if (this.st !== 'open' && this.st !== 'connecting') return false;
+    return this.atConnect !== null && this.atConnect.threads !== this.threadsWanted();
+  }
+
   private shouldRun(): boolean {
     if (this.deps.createSocket === null) return false;
     if (this.deps.canRun && !this.deps.canRun()) return false;
-    if (this.disabledUntil > this.now()) return false;
+    const kind = this.kindNow();
+    if (this.disabled(kind)) return false;
     if (!OPERATIONAL.has(this.deps.runtime.status().state)) return false;
+    // The account-wide socket needs a signed-in device only; the connection socket needs a connection.
+    if (kind === 'threads') return this.deps.cloud.getDevice() !== null;
     return this.matchingHandles().length > 0;
   }
 
@@ -210,17 +326,18 @@ export class Doorbell {
       this.setState('off');
       return;
     }
-    const url = doorbellUrl(dev.origin);
+    const threads = this.threadsWanted();
+    const url = threads ? threadsDoorbellUrl(dev.origin) : doorbellUrl(dev.origin);
     if (url === null) {
       this.setState('unavailable');
       return;
     }
-    this.atConnect = { deviceId: dev.deviceId, accountId: dev.accountId, origin: dev.origin };
+    this.atConnect = { deviceId: dev.deviceId, accountId: dev.accountId, origin: dev.origin, threads };
     let s: DoorbellSocket;
     try {
       s = factory(url, {
         Authorization: `Bearer ${tok}`,
-        [RELAY_PROTOCOL_HEADER]: String(RELAY_PROTOCOL_VERSION),
+        [RELAY_PROTOCOL_HEADER]: String(threads ? RELAY_THREADS_PROTOCOL_VERSION : RELAY_PROTOCOL_VERSION),
         'Cyboflow-App-Version': this.deps.appVersion,
       });
     } catch {
@@ -250,8 +367,8 @@ export class Doorbell {
   private onOpen(): void {
     this.setState('open');
     this.openedAt = this.now();
-    this.unexplained = 0;
-    this.deps.logger.info('[bridge] doorbell open');
+    this.unexplained[this.atConnect?.threads ? 'threads' : 'connections'] = 0;
+    this.deps.logger.info('[bridge] doorbell open', { socket: this.atConnect?.threads ? 'threads' : 'connections' });
     if (this.pingTimer) clearInterval(this.pingTimer);
     this.pingTimer = unrefTimer(setInterval(() => {
       try {
@@ -286,6 +403,13 @@ export class Doorbell {
       return;
     }
     if (frame === null || typeof frame !== 'object') return;
+    if (isThreadsDoorbellFrame(frame)) {
+      if (frame.epoch < 1 || frame.seq < 0) return;
+      this.deps.logger.debug('[bridge] doorbell thread frame');
+      this.ringThreads({ v: 2, epoch: frame.epoch, seq: frame.seq });
+      return;
+    }
+    if ('v' in frame) return;
     const f = frame as { connectionId?: unknown; head?: unknown };
     if (typeof f.connectionId !== 'string' || f.connectionId.length === 0 || f.connectionId.length > MAX_FRAME_ID) return;
     if (typeof f.head !== 'number' || !Number.isSafeInteger(f.head) || f.head < 0) return;
@@ -295,7 +419,16 @@ export class Doorbell {
     this.deps.kick(localId);
   }
 
+  private ringThreads(frame: RelayThreadsDoorbellFrame | null): void {
+    try {
+      this.deps.threads?.onRing(frame);
+    } catch (e) {
+      this.deps.logger.warn('[bridge] doorbell thread ring failed', { error: e instanceof Error ? e.name : 'unknown' });
+    }
+  }
+
   private sweep(): void {
+    if (this.atConnect?.threads) this.ringThreads(null);
     this.matchingHandles().forEach((h, i) => {
       const t = unrefTimer(setTimeout(() => {
         this.sweepTimers.delete(t);
@@ -346,33 +479,22 @@ export class Doorbell {
     void this.classify(gen);
   }
 
-  /** A failed upgrade hides its HTTP status: probe over HTTP to learn why. */
+  /**
+   * A failed upgrade hides its HTTP status: probe over HTTP to learn why. The thread socket is probed with the
+   * thread API (when the wiring gives a probe), the connection socket with the connection list. Each kind
+   * counts its own unexplained failures and has its own pull-only window.
+   */
   private async classify(gen: number): Promise<void> {
+    const kind: SocketKind = this.atConnect?.threads ? 'threads' : 'connections';
+    const probe = kind === 'threads' ? this.deps.threads?.probe : undefined;
+    let verdict: ThreadsSocketProbe;
     try {
-      await this.deps.relay.listConnections({ probe: true });
-      if (gen !== this.gen) return;
-      this.unexplained += 1;
-      if (this.unexplained >= DOORBELL_MAX_UNEXPLAINED_FAILURES) {
-        this.disabledUntil = this.now() + DOORBELL_DISABLE_MS;
-        if (!this.warnedUnavailable) {
-          this.warnedUnavailable = true;
-          this.deps.logger.warn('[bridge] doorbell upgrade fails while HTTP works; pull-only for now');
-        }
-        this.setState('unavailable');
-        this.clearDisable();
-        this.disableTimer = unrefTimer(setTimeout(() => {
-          this.disableTimer = null;
-          this.disabledUntil = 0;
-          this.unexplained = 0;
-          if (this.st === 'unavailable') {
-            this.setState('off');
-            this.reconcile();
-          }
-        }, DOORBELL_DISABLE_MS));
-        return;
+      if (probe) {
+        verdict = await probe();
+      } else {
+        await this.deps.relay.listConnections({ probe: true });
+        verdict = 'reachable';
       }
-      this.attempt += 1;
-      this.scheduleBackoff();
     } catch {
       if (gen !== this.gen) return;
       if (!OPERATIONAL.has(this.deps.runtime.status().state)) {
@@ -381,7 +503,59 @@ export class Doorbell {
       }
       this.attempt += 1;
       this.scheduleBackoff();
+      return;
     }
+    if (gen !== this.gen) return;
+    if (verdict === 'threads_disabled' || verdict === 'unsupported') {
+      // Not a socket fault: no thread socket for a while; the connection socket stands in when it can.
+      this.deps.logger.info('[bridge] thread doorbell not available; connection doorbell stands in', { reason: verdict });
+      this.disable('threads', verdict === 'threads_disabled' ? DOORBELL_THREADS_OFF_RECHECK_MS : DOORBELL_DISABLE_MS);
+      this.attempt = 0;
+      this.fallBack();
+      return;
+    }
+    this.unexplained[kind] += 1;
+    if (this.unexplained[kind] >= DOORBELL_MAX_UNEXPLAINED_FAILURES) {
+      if (!this.warnedUnavailable.has(kind)) {
+        this.warnedUnavailable.add(kind);
+        this.deps.logger.warn(kind === 'threads'
+          ? '[bridge] thread doorbell upgrade fails while HTTP works; connection doorbell or pull-only for now'
+          : '[bridge] doorbell upgrade fails while HTTP works; pull-only for now');
+      }
+      this.disable(kind, DOORBELL_DISABLE_MS);
+      if (kind === 'threads') {
+        this.attempt = 0;
+        this.fallBack();
+      } else {
+        this.setState('unavailable');
+      }
+      return;
+    }
+    this.attempt += 1;
+    this.scheduleBackoff();
+  }
+
+  /** The thread socket was just closed for a while: open the connection socket instead, or rest. */
+  private fallBack(): void {
+    this.setState('off');
+    this.reconcile();
+  }
+
+  /** A pull-only window for one socket kind; when it ends, reconcile (the thread socket takes over again). */
+  private disable(kind: SocketKind, ms: number): void {
+    this.disabledUntil[kind] = this.now() + ms;
+    this.clearDisable(kind);
+    this.disableTimers[kind] = unrefTimer(setTimeout(() => {
+      this.disableTimers[kind] = null;
+      this.disabledUntil[kind] = 0;
+      this.unexplained[kind] = 0;
+      if (this.st === 'unavailable') {
+        this.setState('off');
+        this.reconcile();
+      } else if (kind === 'threads') {
+        this.reconcile();
+      }
+    }, ms));
   }
 
   private scheduleBackoff(): void {
@@ -408,9 +582,10 @@ export class Doorbell {
     this.sweepTimers.clear();
   }
 
-  private clearDisable(): void {
-    if (this.disableTimer) clearTimeout(this.disableTimer);
-    this.disableTimer = null;
+  private clearDisable(kind: SocketKind): void {
+    const t = this.disableTimers[kind];
+    if (t) clearTimeout(t);
+    this.disableTimers[kind] = null;
   }
 
   /** Invalidates pending async work, clears socket/backoff timers, closes the socket with handlers nulled. */

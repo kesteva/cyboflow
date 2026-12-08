@@ -1,13 +1,14 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { ConnectorError } from '../connectorErrors';
-import { REVOKE_BACKOFF_MS, REVOKE_MAX_ATTEMPTS } from '../connectionService';
+import { ConnectionService, REVOKE_BACKOFF_MS, REVOKE_MAX_ATTEMPTS } from '../connectionService';
 import {
   ConnectorUnavailableError,
   ControlNotSupportedError,
   CredentialUndecryptableError,
   NoSwapInProgressError,
 } from '../errors';
-import type { ConnectRequest, InboundBatch, ReconcileResult, SendReceipt } from '../connectorContract';
+import type { ConnectRequest, InboundBatch, ReconcileItem } from '../connectorContract';
+import { THREADS_ERROR_CODES } from '../threadsContract';
 import { buildConnectionView } from '../../../orchestrator/persistentAgents/views';
 import type { SwapState } from '../../../../../shared/types/persistentAgents';
 import { createFakeConnector, emptyBatch, makeHarness, type Harness } from './fakeConnector';
@@ -32,8 +33,6 @@ async function connectNative(name = 'Cma', credentialId?: string) {
 }
 const conn = (id: string): Record<string, unknown> | undefined =>
   h.raw.prepare('SELECT * FROM persistent_agent_connections WHERE id = ?').get(id) as Record<string, unknown> | undefined;
-const msg = (id: string): Record<string, unknown> =>
-  h.raw.prepare('SELECT * FROM persistent_agent_messages WHERE id = ?').get(id) as Record<string, unknown>;
 const setConn = (id: string, cols: Record<string, unknown>): void => {
   const keys = Object.keys(cols);
   h.raw.prepare(`UPDATE persistent_agent_connections SET ${keys.map((k) => `${k} = ?`).join(', ')} WHERE id = ?`).run(...keys.map((k) => cols[k]), id);
@@ -165,42 +164,33 @@ describe('swap', () => {
     expect(conn(o)).toMatchObject({ is_current: 1, swap_error: 'Interrupted while connecting' });
   });
 
-  it('a send in flight during swap settles late and is never re-sent through the new connection', async () => {
+  it('a swap reconciles nothing on the old connection (posts belong to the home thread)', async () => {
     const fake = createFakeConnector({ kind: 'native' });
-    h = makeHarness({ connectors: [fake] });
+    h = makeHarness({ connectors: [fake], cutover: true });
     const { agentId, connectionId: o } = await connectNative();
-    const { messageId } = await h.store.enqueueOutbound(agentId, { kind: 'text', body: 'held', links: [] });
-    let release: () => void = () => undefined;
-    fake.script.pushSend(() => new Promise<SendReceipt>((r) => { release = () => r({ state: 'sent', acceptedAt: h.clock.now().toISOString() }); }));
-    fake.script.setDefaultReconcile('unknown');
-    const sendRun = h.outbox._runForTest(agentId);
-    await vi.waitFor(() => expect(msg(messageId).send_state).toBe('in_flight'));
     const n = await startSwitch(agentId, 'native', credOf(o));
     setConn(n, { state: 'verified' });
     await h.connections.onConnectionVerified(n);
-    expect(conn(n)?.is_current).toBe(1);
-    release();
-    await sendRun;
-    await h.outbox._runForTest(agentId);
-    const sendsOnN = fake.calls.filter((c) => c.method === 'send' && c.handle?.connectionId === n
-      && (c.args[0] as { id: string }).id === messageId);
-    expect(sendsOnN).toHaveLength(0);
-    expect(msg(messageId).connection_id).toBe(o);
+    expect(fake.calls.some((c) => c.method === 'reconcile')).toBe(false);
+    expect(conn(n)).toMatchObject({ is_current: 1, swap_state: null });
+    expect(conn(o)).toMatchObject({ is_current: 0, state: 'revoked' });
   });
 
-  it('in-flight older than 60 s becomes ambiguous and is reconciled on the old connector', async () => {
-    const fake = createFakeConnector({ kind: 'native' });
-    h = makeHarness({ connectors: [fake] });
-    const { agentId, connectionId: o } = await connectNative();
-    const { messageId } = await h.store.enqueueOutbound(agentId, { kind: 'text', body: 'stuck', links: [] });
-    await h.store.claimOutbound(agentId, h.clock.now()); // never settles
-    fake.script.setDefaultReconcile('found');
-    const n = await startSwitch(agentId, 'native', credOf(o));
+  it('a directory-managed agent\'s swap is left to the directory: neither verification nor boot recovery advances it', async () => {
+    const fake = createFakeConnector();
+    h = makeHarness({ connectors: [fake], cutover: true });
+    const { agentId } = await connectBridge();
+    const n = await startSwitch(agentId);
     setConn(n, { state: 'verified' });
-    await h.connections.onConnectionVerified(n);
-    const rec = fake.calls.find((c) => c.method === 'reconcile');
-    expect(rec?.handle?.connectionId).toBe(o);
-    expect(msg(messageId)).toMatchObject({ send_state: 'sent', connection_id: o });
+    const managed = new ConnectionService({
+      store: h.store, registry: h.registry, credentials: h.credentials, buildHandle: h.buildHandle, budget: h.budget,
+      pump: { kick: () => undefined, noteActive: () => undefined, drainNow: async () => ({ pages: 0, complete: true }) },
+      outbox: { kick: () => undefined }, now: h.clock.now, sleep: async () => undefined, logger: h.logger,
+      captureSeamError: () => undefined, directoryManaged: (id) => id === agentId,
+    });
+    await managed.onConnectionVerified(n);
+    await managed.recoverOnBoot();
+    expect(conn(n)).toMatchObject({ is_current: 0, swap_state: 'awaiting_verify' });
   });
 
   it('a remote revoke that keeps failing does not block activation and is retried', async () => {
@@ -279,20 +269,20 @@ describe('swap', () => {
     expect(conn(n)).toMatchObject({ is_current: 1, swap_state: null });
   });
 
-  it('swap drains o before revoke (inbound posted after the last poll is stored)', async () => {
+  it('swap reads o read-only before revoke (inbound posted after the last read is stored)', async () => {
     const fake = createFakeConnector();
     h = makeHarness({ connectors: [fake] });
     const { agentId, connectionId: o } = await connectBridge();
     const n = await startSwitch(agentId);
     const late: InboundBatch = emptyBatch({
       messages: [{ remoteEventId: 'late-reply', author: 'agent', kind: 'text', body: 'last words', links: [], remoteCreatedAt: null }],
-      hasMore: false, ackToken: 'a1',
+      hasMore: false,
     });
     fake.script.pushPull(async () => late);
     let storedAtDisconnect = -1;
     const disconnect = fake.connector.disconnect.bind(fake.connector);
     fake.connector.disconnect = async (hh, opts) => {
-      storedAtDisconnect = (h.raw.prepare(`SELECT COUNT(*) AS n FROM persistent_agent_messages WHERE remote_event_id = 'late-reply'`).get() as { n: number }).n;
+      storedAtDisconnect = (h.raw.prepare(`SELECT COUNT(*) AS n FROM persistent_agent_thread_messages WHERE legacy_remote_event_id = 'late-reply'`).get() as { n: number }).n;
       return disconnect(hh, opts);
     };
     setConn(n, { state: 'verified' });
@@ -302,9 +292,10 @@ describe('swap', () => {
     expect(order.indexOf('pull:o')).toBeLessThan(order.indexOf('disconnect:o'));
     expect(storedAtDisconnect).toBe(1);
     expect(conn(o)?.remote_revoke_state).toBe('done');
+    expect(fake.calls.some((c) => c.method === 'acknowledge')).toBe(false);
   });
 
-  it('failed revoke keeps pulling o until revoke done', async () => {
+  it('a failed revoke stays pending and is retried; the revoked connection is no longer read', async () => {
     const fake = createFakeConnector();
     h = makeHarness({ connectors: [fake] });
     const { agentId, connectionId: o } = await connectBridge();
@@ -313,30 +304,26 @@ describe('swap', () => {
     setConn(n, { state: 'verified' });
     await h.connections.onConnectionVerified(n);
     expect(conn(o)).toMatchObject({ state: 'revoked', remote_revoke_state: 'pending' });
-    expect(h.store.listPumpTargets().map((t) => t.id)).toContain(o);
-    await h.store.recordRemoteRevoke(o, { ok: true });
-    expect(h.store.listPumpTargets().map((t) => t.id)).not.toContain(o);
+    expect(h.store.listRevokeDue(new Date(h.clock.now().getTime() + 60_000).toISOString()).map((r) => r.id)).toContain(o);
+    expect(h.store.listLegacyPullTargets().map((t) => t.id)).not.toContain(o);
   });
 
   it('swap chain stops when a CAS fails', async () => {
     const fake = createFakeConnector();
-    h = makeHarness({ connectors: [fake] });
+    h = makeHarness({ connectors: [fake], cutover: true });
     const { agentId, connectionId: o } = await connectBridge();
-    const { messageId } = await h.store.enqueueOutbound(agentId, { kind: 'text', body: 'amb', links: [] });
-    h.raw.prepare(`UPDATE persistent_agent_messages SET send_state = 'ambiguous' WHERE id = ?`).run(messageId);
     const n = await startSwitch(agentId);
     let release: () => void = () => undefined;
-    fake.script.pushReconcile(() => new Promise<ReconcileResult[]>((r) => { release = () => r([{ messageId, outcome: 'unknown' }]); }));
+    fake.script.pushDisconnect(() => new Promise<void>((r) => { release = r; }));
     setConn(n, { state: 'verified' });
     const chain = h.connections.onConnectionVerified(n);
-    await vi.waitFor(() => expect(fake.calls.some((c) => c.method === 'reconcile')).toBe(true));
+    await vi.waitFor(() => expect(fake.calls.some((c) => c.method === 'disconnect' && c.handle?.connectionId === o)).toBe(true));
     // the swap is failed underneath the chain (e.g. a disconnect)
-    expect(await h.store.failSwap(n, 'Disconnected', { revokeNew: true, fromStates: ['reconciling'] })).toBe(true);
+    expect(await h.store.failSwap(n, 'Disconnected', { revokeNew: true, fromStates: ['revoking_remote'] })).toBe(true);
     release();
     await chain;
     expect(conn(n)).toMatchObject({ is_current: 0, swap_state: null });
-    expect(conn(o)).toMatchObject({ is_current: 1, remote_revoke_state: null });
-    expect(fake.calls.some((c) => c.method === 'disconnect' && c.handle?.connectionId === o)).toBe(false);
+    expect(conn(o)).toMatchObject({ is_current: 1 });
   });
 });
 
@@ -387,5 +374,75 @@ describe('disconnect / control / repair', () => {
     expect(JSON.parse(String(conn(connectionId)?.remote_json)).pairedClient).toBeNull();
     expect(h.connections.getPairing(connectionId)?.pairingCode).toBe('NEW-CODE-9999');
     expect(kick).toHaveBeenCalledWith(connectionId);
+  });
+});
+
+describe('verify: the protocol-1 probe of a connection not bound yet', () => {
+  const probes = (fake: ReturnType<typeof createFakeConnector>): ReconcileItem[] => fake.calls
+    .filter((c) => c.method === 'reconcile')
+    .flatMap((c) => c.args[0] as ReconcileItem[])
+    .filter((i) => i.messageId.startsWith('probe:'));
+
+  it('sends the probe over the idempotent protocol-1 path, at most once per 10 minutes', async () => {
+    const fake = createFakeConnector({ now: () => h.clock.now() });
+    h = makeHarness({ connectors: [fake] });
+    fake.script.setDefaultReconcile('found');
+    const { connectionId } = await connectBridge();
+    fake.script.pushVerify({ facts: [], probe: { body: 'Reply with lantern.' } });
+    expect((await h.connections.verify(connectionId)).probeQueued).toBe(true);
+    expect(probes(fake)).toEqual([expect.objectContaining({ body: 'Reply with lantern.', kind: 'text', links: [] })]);
+    // Not a thread post and not a row: nothing is added to the home thread.
+    expect((h.raw.prepare('SELECT COUNT(*) AS n FROM persistent_agent_thread_messages').get() as { n: number }).n).toBe(0);
+
+    h.clock.advance(5 * 60_000);
+    fake.script.pushVerify({ facts: [], probe: { body: 'Reply with lantern.' } });
+    expect((await h.connections.verify(connectionId)).probeQueued).toBe(false);
+    expect(probes(fake)).toHaveLength(1);
+
+    h.clock.advance(5 * 60_000);
+    fake.script.pushVerify({ facts: [], probe: { body: 'Reply with lantern.' } });
+    expect((await h.connections.verify(connectionId)).probeQueued).toBe(true);
+    const sent = probes(fake);
+    expect(sent).toHaveLength(2);
+    expect(sent[0].messageId).not.toBe(sent[1].messageId);
+  });
+
+  it('a probe the relay did not take releases the window: the next verify sends one at once', async () => {
+    const fake = createFakeConnector({ now: () => h.clock.now() });
+    h = makeHarness({ connectors: [fake] });
+    const { connectionId } = await connectBridge();
+    fake.script.pushReconcile(new ConnectorError('retryable', 'relay down'));
+    fake.script.pushVerify({ facts: [], probe: { body: 'ping' } });
+    expect((await h.connections.verify(connectionId)).probeQueued).toBe(false);
+    fake.script.pushReconcile(async () => {
+      const items = fake.calls.filter((c) => c.method === 'reconcile').at(-1)?.args[0] as ReconcileItem[];
+      return items.map((i) => ({ messageId: i.messageId, outcome: 'found' as const, receipt: { state: 'on_bridge' as const, acceptedAt: h.clock.now().toISOString() } }));
+    });
+    fake.script.pushVerify({ facts: [], probe: { body: 'ping' } });
+    expect((await h.connections.verify(connectionId)).probeQueued).toBe(true);
+    expect(probes(fake)).toHaveLength(2);
+  });
+
+  it('a 426 connection_bound on the probe records the connection as bound elsewhere', async () => {
+    const fake = createFakeConnector({ now: () => h.clock.now() });
+    h = makeHarness({ connectors: [fake] });
+    const { connectionId } = await connectBridge();
+    fake.script.pushReconcile(new ConnectorError('upgrade_required', 'bound', { code: THREADS_ERROR_CODES.connection_bound }));
+    fake.script.pushVerify({ facts: [], probe: { body: 'ping' } });
+    expect((await h.connections.verify(connectionId)).probeQueued).toBe(false);
+    expect(conn(connectionId)?.bind_state).toBe('importing');
+  });
+
+  it('a connection that is bound (or binding) gets no protocol-1 probe: the directory probes it', async () => {
+    const fake = createFakeConnector({ now: () => h.clock.now() });
+    h = makeHarness({ connectors: [fake] });
+    fake.script.setDefaultReconcile('found');
+    const { connectionId } = await connectBridge();
+    for (const state of ['importing', 'bound']) {
+      setConn(connectionId, { bind_state: state });
+      fake.script.pushVerify({ facts: [], probe: { body: 'ping' } });
+      expect((await h.connections.verify(connectionId)).probeQueued).toBe(false);
+    }
+    expect(probes(fake)).toHaveLength(0);
   });
 });

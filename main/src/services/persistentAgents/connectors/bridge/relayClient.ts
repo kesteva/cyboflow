@@ -1,5 +1,6 @@
 /**
- * Typed HTTP client for the relay's desktop API (`<cloud origin>/bridge/v1/*`).
+ * Typed HTTP client for the relay's desktop API (`<cloud origin>/bridge/v1/*`), plus the shared request
+ * pipeline the thread API client (threadsClient.ts, `<cloud origin>/bridge/v2/*`) runs on.
  *
  * Every request: gate (no network when paused) → device + token (never cached here) → safe origin →
  * request budget → fetch with one AbortSignal (caller deadline + per-request timeout + runtime stop) →
@@ -10,8 +11,11 @@ import {
   MAX_INBOUND_PAGE,
   RELAY_PROTOCOL_HEADER,
   RELAY_PROTOCOL_VERSION,
-  type AckRequest,
-  type AckResponse,
+  RELAY_THREADS_PROTOCOL_VERSION,
+  THREADS_API_BASE,
+  THREADS_ROUTES,
+  threadsPath,
+  type ThreadsRouteName,
   type CreateConnectionRequest,
   type CreateConnectionResponse,
   type InboundPage,
@@ -20,12 +24,16 @@ import {
   type OutboundResponse,
   type RepairResponse,
   type RevokeResponse,
-  type WithdrawResponse,
 } from '../../../../../../shared/types/relayProtocol';
 import type { LoggerLike } from '../../../../orchestrator/types';
 import { computeBackoffMs } from '../../../cloud/backoff';
 import type { CloudAccountHandle } from '../../../cloud/cloudAccountHandle';
 import type { FetchLike } from '../../../cloud/fetchLike';
+import {
+  THREADS_IDENTITY_CHANGED_CODE,
+  sameThreadsIdentity,
+  type ThreadsTransportIdentity,
+} from '../../threadsContract';
 import {
   BACKOFF_TRANSIENT,
   CAPTURE_THROTTLE_MS,
@@ -37,6 +45,7 @@ import {
 } from './constants';
 import {
   classifyRelayResponse,
+  classifyThreadsResponse,
   RelayHttpError,
   type BackoffClass,
   type RelayErrorKind,
@@ -44,9 +53,17 @@ import {
 import { BudgetAbortError, BudgetWaitTimeoutError, type BudgetPriority, type RequestBudget } from './requestBudget';
 import type { BridgeSeam, CaptureSeamErrorFn } from './types';
 
+/**
+ * What a request is, for the runtime's gate: `normal` protocol-1 calls; `probe` (bypasses a relay-level
+ * pause, used to leave it); `threads` (thread API calls: the protocol-1 update gate does not apply to them);
+ * `lifecycle` (thread API calls admitted without the entitlement: reading the state, switching the history
+ * option off, deletes; they also pass a closed entitlement gate).
+ */
+export type RelayGateKind = 'normal' | 'probe' | 'threads' | 'lifecycle';
+
 export interface RelayClientHooks {
-  /** Before every request: may refuse (paused) without network. `probe` requests bypass a relay-level pause. */
-  gate(kind: 'normal' | 'probe'): { ok: true } | { ok: false; error: RelayHttpError };
+  /** Before every request: may refuse (paused) without network. */
+  gate(kind: RelayGateKind): { ok: true } | { ok: false; error: RelayHttpError };
   onSuccess(): void;
   onUpdateRequired(min: number, max: number): void;
   onUnauthorized(code: 'device_revoked' | 'unauthorized', requestDeviceId: string): void;
@@ -90,9 +107,6 @@ export function isInboundPage(v: unknown): v is InboundPage {
   if (v.gap !== undefined && v.gap !== null && !isObj(v.gap)) return false;
   return true;
 }
-export function isAckResponse(v: unknown): v is AckResponse {
-  return isObj(v) && isNonNegInt(v.acked);
-}
 export function isOutboundResponse(v: unknown): v is OutboundResponse {
   return isObj(v) && isNonNegInt(v.relaySeq) && typeof v.duplicate === 'boolean';
 }
@@ -114,10 +128,6 @@ export function isRepairResponse(v: unknown): v is RepairResponse {
 export function isRevokeResponse(v: unknown): v is RevokeResponse {
   return isObj(v) && v.revoked === true;
 }
-export function isWithdrawResponse(v: unknown): v is WithdrawResponse {
-  return isObj(v) && typeof v.withdrawn === 'boolean';
-}
-
 // ---- Helpers ----------------------------------------------------------------------------------------
 
 const NEVER_ABORTS: AbortSignal = new AbortController().signal;
@@ -166,21 +176,49 @@ export function isSafeRelayOrigin(origin: string): boolean {
 }
 
 function seamForRoute(route: string): BridgeSeam {
+  if (route.startsWith(`${THREADS_API_BASE}/`)) return 'bridge-threads';
   if (route.includes('/inbound') || route.endsWith('/ack')) return 'relay-drain';
   if (route.includes('/outbound')) return 'connector-send';
   return 'connector-verify';
 }
 
+type RelayApi = 'v1' | 'threads';
+
 interface RequestSpec<T> {
-  method: 'GET' | 'POST' | 'DELETE';
+  method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
   /** Template, e.g. /connections/:id/inbound — the only route form that is ever logged. */
   route: string;
+  /** v1: relative to /bridge/v1. threads: the full path (threadsPath), query included. */
   path: string;
+  /** Default 'v1'. */
+  api?: RelayApi;
+  /** Default: 'probe' when opts.probe, else 'normal'. */
+  gate?: RelayGateKind;
   relayId?: string;
   body?: unknown;
   priority: BudgetPriority;
   validate: (v: unknown) => v is T;
   opts?: RelayCallOptions;
+  /** Refuse (paused, sent: false) unless the device read for this request is exactly this one. */
+  expectIdentity?: ThreadsTransportIdentity;
+}
+
+/** One thread API request: the route by name, its path parameters and query, and its body. */
+export interface ThreadsRequestSpec<T> {
+  name: ThreadsRouteName;
+  params?: Record<string, string>;
+  /** Encoded in insertion order; undefined values are left out. */
+  query?: Record<string, string | number | undefined>;
+  body?: unknown;
+  priority: BudgetPriority;
+  gate: Extract<RelayGateKind, 'threads' | 'lifecycle'>;
+  validate: (v: unknown) => v is T;
+  opts?: RelayCallOptions;
+  /**
+   * The identity the caller applies the result under: compared with the device read for this request (the
+   * one whose token is sent), and the request is refused without network when they differ.
+   */
+  expectIdentity?: ThreadsTransportIdentity;
 }
 
 export class RelayClient {
@@ -188,7 +226,8 @@ export class RelayClient {
   private readonly random: () => number;
   private readonly timeoutMs: number;
   private readonly maxResponseBytes: number;
-  private readonly failureCounts = new Map<BackoffClass, number>();
+  /** Consecutive failures per back-off class, kept apart per API so thread traffic never shifts v1 delays. */
+  private readonly failureCountsByApi: Record<RelayApi, Map<BackoffClass, number>> = { v1: new Map(), threads: new Map() };
   private readonly captureLast = new Map<string, number>();
 
   constructor(private readonly opts: RelayClientOptions) {
@@ -240,15 +279,6 @@ export class RelayClient {
     return r.data;
   }
 
-  async ack(relayId: string, req: AckRequest, opts?: RelayCallOptions): Promise<AckResponse> {
-    const id = this.idSegment(relayId);
-    const r = await this.request({
-      method: 'POST', route: '/connections/:id/ack', relayId, path: `/connections/${id}/ack`,
-      body: { epoch: req.epoch, upTo: req.upTo }, priority: 'high', validate: isAckResponse, opts,
-    });
-    return r.data;
-  }
-
   async postOutbound(
     relayId: string,
     req: OutboundRequest,
@@ -260,16 +290,6 @@ export class RelayClient {
       body: req, priority: 'high', validate: isOutboundResponse, opts,
     });
     return { relaySeq: r.data.relaySeq, duplicate: r.data.duplicate, status: r.status === 201 ? 201 : 200 };
-  }
-
-  async withdrawOutbound(relayId: string, envelopeId: string, opts?: RelayCallOptions): Promise<WithdrawResponse> {
-    const id = this.idSegment(relayId);
-    const r = await this.request({
-      method: 'DELETE', route: '/connections/:id/outbound/:envelopeId', relayId,
-      path: `/connections/${id}/outbound/${encodeURIComponent(envelopeId)}`, priority: 'high',
-      validate: isWithdrawResponse, opts,
-    });
-    return r.data;
   }
 
   async revoke(relayId: string, opts?: RelayCallOptions): Promise<RevokeResponse> {
@@ -288,6 +308,43 @@ export class RelayClient {
       priority: 'high', validate: isRepairResponse, opts,
     });
     return r.data;
+  }
+
+  /**
+   * A thread API request on the shared pipeline (gate, device token, safe origin, request budget, one abort
+   * signal, size cap, classification). It sends protocol 2, and its outcome never moves the protocol-1 gate,
+   * the offline clock or the budget block: thread failures are the thread services' to handle. Only device
+   * authorization failures and a refused entitlement (both account-wide) reach the runtime.
+   */
+  async requestThreads<T>(spec: ThreadsRequestSpec<T>): Promise<{ status: number; data: T }> {
+    const route = THREADS_ROUTES[spec.name];
+    let path: string;
+    try {
+      path = threadsPath(spec.name, spec.params ?? {});
+    } catch {
+      throw new RelayHttpError({ status: 0, code: 'invalid_path', kind: 'invalid_request', sent: false });
+    }
+    const qs = new URLSearchParams();
+    for (const [k, v] of Object.entries(spec.query ?? {})) {
+      if (v === undefined) continue;
+      if (typeof v === 'number' && (!Number.isSafeInteger(v) || v < 0 || v > QUERY_INT_MAX)) {
+        throw new RelayHttpError({ status: 0, code: 'invalid_query', kind: 'invalid_request', sent: false });
+      }
+      qs.append(k, String(v));
+    }
+    const query = qs.toString();
+    return this.request({
+      method: route.method,
+      route: `${THREADS_API_BASE}${route.path}`,
+      path: query === '' ? path : `${path}?${query}`,
+      api: 'threads',
+      gate: spec.gate,
+      body: spec.body,
+      priority: spec.priority,
+      validate: spec.validate,
+      opts: spec.opts,
+      expectIdentity: spec.expectIdentity,
+    });
   }
 
   // ---- internals -------------------------------------------------------------------------------
@@ -313,17 +370,18 @@ export class RelayClient {
     });
   }
 
-  private nextAttempt(c: BackoffClass): number {
-    return this.failureCounts.get(c) ?? 0;
+  private nextAttempt(c: BackoffClass, api: RelayApi = 'v1'): number {
+    return this.failureCountsByApi[api].get(c) ?? 0;
   }
 
-  private bumpAttempt(c: BackoffClass | null): void {
+  private bumpAttempt(c: BackoffClass | null, api: RelayApi = 'v1'): void {
     if (c === null) return;
-    this.failureCounts.set(c, (this.failureCounts.get(c) ?? 0) + 1);
+    const counts = this.failureCountsByApi[api];
+    counts.set(c, (counts.get(c) ?? 0) + 1);
   }
 
-  private transientDelay(): number {
-    const attempt = this.nextAttempt('transient');
+  private transientDelay(api: RelayApi = 'v1'): number {
+    const attempt = this.nextAttempt('transient', api);
     return Math.round(computeBackoffMs({
       attempt, baseMs: BACKOFF_TRANSIENT.baseMs, capMs: BACKOFF_TRANSIENT.capMs, random: this.random,
     }));
@@ -343,15 +401,20 @@ export class RelayClient {
   private async request<T>(spec: RequestSpec<T>): Promise<{ status: number; data: T }> {
     const { hooks, cloud } = this.opts;
     const callerSignal = spec.opts?.signal;
+    const api: RelayApi = spec.api ?? 'v1';
+    const isV1 = api === 'v1';
 
     // 1. gate (no network)
-    const g = hooks.gate(spec.opts?.probe ? 'probe' : 'normal');
+    const g = hooks.gate(spec.gate ?? (spec.opts?.probe ? 'probe' : 'normal'));
     if (!g.ok) throw g.error;
 
     // 2. device + token (read per request; never cached)
     const dev = cloud.getDevice();
     const tok = dev ? cloud.getToken() : null;
     if (!dev || !tok) throw new RelayHttpError({ status: 0, code: 'signed_out', kind: 'signed_out', sent: false });
+    if (spec.expectIdentity && !sameThreadsIdentity(spec.expectIdentity, dev)) {
+      throw new RelayHttpError({ status: 0, code: THREADS_IDENTITY_CHANGED_CODE, kind: 'paused', sent: false });
+    }
     const requestDeviceId = dev.deviceId;
 
     // 3. origin
@@ -360,7 +423,7 @@ export class RelayClient {
       this.capture(e, spec.route);
       throw e;
     }
-    const url = `${dev.origin.replace(/\/+$/, '')}${RELAY_BASE_PATH}${spec.path}`;
+    const url = `${dev.origin.replace(/\/+$/, '')}${isV1 ? RELAY_BASE_PATH : ''}${spec.path}`;
 
     // 4. one signal for the budget wait AND the fetch
     const runtimeSignal = this.opts.abortSignal();
@@ -388,7 +451,7 @@ export class RelayClient {
     // 5. headers
     const headers: Record<string, string> = {
       Authorization: `Bearer ${tok}`,
-      [RELAY_PROTOCOL_HEADER]: String(RELAY_PROTOCOL_VERSION),
+      [RELAY_PROTOCOL_HEADER]: String(isV1 ? RELAY_PROTOCOL_VERSION : RELAY_THREADS_PROTOCOL_VERSION),
       'Cyboflow-App-Version': this.opts.appVersion,
       Accept: 'application/json',
     };
@@ -410,7 +473,7 @@ export class RelayClient {
       const declared = Number(res.headers.get('content-length'));
       if (Number.isFinite(declared) && declared > this.maxResponseBytes) {
         res.body?.cancel().catch(() => undefined);
-        throw this.badResponse(spec, startedAt, res.status, 'response_too_large');
+        throw this.badResponse(spec, startedAt, res.status, 'response_too_large', api);
       }
       text = await raceAbort(res.text(), signal);
     } catch (err) {
@@ -421,16 +484,16 @@ export class RelayClient {
       else if (timeoutSignal.aborted || errorName(err) === 'TimeoutError') code = 'timeout';
       else code = 'network';
       const ownFailure = !runtimeSignal.aborted && !callerSignal?.aborted;
-      const retryAfterMs = this.transientDelay();
+      const retryAfterMs = this.transientDelay(api);
       if (ownFailure) {
-        this.bumpAttempt('transient');
-        hooks.onTransientFailure('network', retryAfterMs);
+        this.bumpAttempt('transient', api);
+        if (isV1) hooks.onTransientFailure('network', retryAfterMs);
       }
       this.log(spec, startedAt, 'none', 'network');
       throw new RelayHttpError({ status: 0, code, kind: 'network', sent: true, retryAfterMs });
     }
     if (Buffer.byteLength(text, 'utf8') > this.maxResponseBytes) {
-      throw this.badResponse(spec, startedAt, res.status, 'response_too_large');
+      throw this.badResponse(spec, startedAt, res.status, 'response_too_large', api);
     }
 
     // 8. parse
@@ -446,12 +509,14 @@ export class RelayClient {
 
     // 9. failure
     if (!res.ok) {
-      const { error, backoffClass } = classifyRelayResponse({
+      const classify = isV1 ? classifyRelayResponse : classifyThreadsResponse;
+      const { error, backoffClass } = classify({
         status: res.status, body: parseFailed ? undefined : parsed, headers: res.headers, nowMs: this.now(),
-        random: this.random, attemptFor: (c) => this.nextAttempt(c),
+        random: this.random, attemptFor: (c) => this.nextAttempt(c, api),
       });
-      this.bumpAttempt(backoffClass);
-      this.applySideEffects(error, requestDeviceId);
+      this.bumpAttempt(backoffClass, api);
+      if (isV1) this.applySideEffects(error, requestDeviceId);
+      else this.applyThreadsSideEffects(error, requestDeviceId);
       if (error.kind === 'unexpected' || error.kind === 'invalid_request' || error.code === 'misconfigured'
         || (error.kind === 'not_found' && spec.route === '/connections')) {
         this.capture(error, spec.route);
@@ -461,22 +526,42 @@ export class RelayClient {
     }
 
     // 10. success
-    if (parseFailed) throw this.badResponse(spec, startedAt, res.status, 'invalid_json');
-    if (!spec.validate(parsed)) throw this.badResponse(spec, startedAt, res.status, 'invalid_shape');
-    this.failureCounts.clear();
-    hooks.onSuccess();
+    if (parseFailed) throw this.badResponse(spec, startedAt, res.status, 'invalid_json', api);
+    if (!spec.validate(parsed)) throw this.badResponse(spec, startedAt, res.status, 'invalid_shape', api);
+    this.failureCountsByApi[api].clear();
+    if (isV1) hooks.onSuccess();
     this.log(spec, startedAt, res.status);
     return { status: res.status, data: parsed };
   }
 
-  private badResponse(spec: RequestSpec<unknown>, startedAt: number, status: number, code: string): RelayHttpError {
-    const retryAfterMs = this.transientDelay();
-    this.bumpAttempt('transient');
+  private badResponse(
+    spec: RequestSpec<unknown>, startedAt: number, status: number, code: string, api: RelayApi = 'v1',
+  ): RelayHttpError {
+    const retryAfterMs = this.transientDelay(api);
+    this.bumpAttempt('transient', api);
     const e = new RelayHttpError({ status, code, kind: 'bad_response', sent: true, retryAfterMs });
-    this.opts.hooks.onTransientFailure('bad_response', retryAfterMs);
+    if (api === 'v1') this.opts.hooks.onTransientFailure('bad_response', retryAfterMs);
     this.capture(e, spec.route);
     this.log(spec, startedAt, status, 'bad_response');
     return e;
+  }
+
+  /** Thread API failures: only the account-wide facts (device authorization, entitlement) reach the runtime. */
+  private applyThreadsSideEffects(e: RelayHttpError, requestDeviceId: string): void {
+    const { hooks } = this.opts;
+    switch (e.kind) {
+      case 'device_revoked':
+        hooks.onUnauthorized('device_revoked', requestDeviceId);
+        return;
+      case 'unauthorized':
+        hooks.onUnauthorized('unauthorized', requestDeviceId);
+        return;
+      case 'not_entitled':
+        hooks.onNotEntitled();
+        return;
+      default:
+        return;
+    }
   }
 
   private applySideEffects(e: RelayHttpError, requestDeviceId: string): void {

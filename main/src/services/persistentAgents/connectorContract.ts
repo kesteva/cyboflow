@@ -1,5 +1,7 @@
 import type { LoggerLike } from '../../orchestrator/types';
 import type { CloudAccountHandle } from '../cloud/cloudAccountHandle';
+import type { ThreadsTransport } from './threadsContract';
+import type { RelayThreadsDoorbellFrame } from '../../../../shared/types/relayProtocol';
 import type {
   ActivityType, ConnectionInput, ConnectionState, ConnectorAvailability, ConnectorDefinition, ConnectorKind,
   ControlVerb, MessageKind, NativeRemoteSelection, PairingPayload, PersistentAgentTransport, PersistentAgentVendor,
@@ -78,19 +80,19 @@ export interface VerifyOutcome {
   /** Shallow-merged into remote_json (null stores null). Non-secret. */
   remotePatch?: Record<string, unknown>;
   observed?: VerifiedFlag[];
-  /** When set and no probe was queued on this connection in the last 10 min, the core enqueues it (is_probe=1, author 'local'). */
+  /**
+   * When set, the connection is not bound to agent threads yet and no probe went to it in the last 10 min, the
+   * core sends this text over protocol 1 (through reconcile, under a probe envelope id; it is not a thread post).
+   */
   probe?: { body: string };
 }
 
+/** A pre-thread outbound message as the protocol-1 reconcile re-posts it (idempotent on id: the envelope id). */
 export interface OutboundMessage {
-  /** Local message id = the idempotency key the connector MUST reuse (Bridge: the envelope id). */
   id: string;
   kind: Extract<MessageKind, 'text' | 'brief'>;
   body: string;
   links: string[];
-  contentHash: string;
-  isProbe: boolean;
-  createdAt: string;
 }
 
 export interface SendReceipt {
@@ -134,7 +136,10 @@ export interface InboundReceipt {
   at: string;
 }
 
-/** Connectors never write rows; they return batches. */
+/**
+ * Connectors never write rows; they return batches. Since the cut-over to agent threads a batch is only read
+ * (the read-only pull of a connection not bound yet): nothing is acknowledged.
+ */
 export interface InboundBatch {
   messages: InboundMessage[];
   activity: ActivityEvent[];
@@ -149,8 +154,6 @@ export interface InboundBatch {
   observed: VerifiedFlag[];
   /** true → the pump re-pulls this connection on the next tick (one page per pull). */
   hasMore: boolean;
-  /** Opaque; passed to acknowledge() AFTER applyInboundBatch commits. Never persisted. */
-  ackToken?: string;
   /** Shallow-merged into remote_json in the SAME transaction (null stores null; absent keys untouched). */
   remotePatch?: Record<string, unknown>;
   /** Max agent-evidence time in this batch (ISO). When set, last_seen_at = max(last_seen_at, this); else now on evidence. */
@@ -173,8 +176,6 @@ export interface RepairOutcome {
   inboundCursor?: string;
 }
 
-export type InboundSink = (batch: InboundBatch) => void;
-
 export interface AgentConnector {
   readonly definition: ConnectorDefinition;
   /** Synchronous, cheap, no network; consulted before EVERY call. With a handle: may add connection-level gates (other_account). */
@@ -189,19 +190,26 @@ export interface AgentConnector {
   /** Best-effort remote cleanup when the core could not persist a successful connect. Never throws. */
   rollbackConnect?(req: ConnectRequest, outcome: ConnectOutcome, o: ConnectorCallOptions): Promise<void>;
   verify(h: ConnectionHandle, o: ConnectorCallOptions): Promise<VerifyOutcome>;
-  /** MUST be idempotent on msg.id. */
-  send(h: ConnectionHandle, msg: OutboundMessage, o: ConnectorCallOptions): Promise<SendReceipt>;
-  /** At most ONE page. */
+  /**
+   * At most ONE page, read-only (nothing is acknowledged). Used for a connection not bound to agent threads yet;
+   * a bound connection answers with ConnectorError('conflict', code connection_bound).
+   */
   pull(h: ConnectionHandle, cursor: string | null, o: ConnectorCallOptions): Promise<InboundBatch>;
-  /** Called only after the batch committed. Must never throw. */
-  acknowledge?(h: ConnectionHandle, ackToken: string, o: ConnectorCallOptions): Promise<void>;
+  /**
+   * The protocol-1 reconcile of pre-thread sends whose outcome is unknown, run before a connection's bind:
+   * idempotent on each item's id; 'found' means the mailbox holds it (it is then imported at the bind).
+   */
   reconcile(h: ConnectionHandle, items: ReconcileItem[], sinceIso: string, o: ConnectorCallOptions): Promise<ReconcileResult[]>;
   /** Remote revoke. Idempotent. Throw ConnectorError('retryable') to be retried; resolve when already gone. */
   disconnect(h: ConnectionHandle, o: ConnectorCallOptions): Promise<void>;
   control?(h: ConnectionHandle, verb: ControlVerb, o: ConnectorCallOptions): Promise<void>;
   repairPairing?(h: ConnectionHandle, o: ConnectorCallOptions): Promise<RepairOutcome>;
-  /** Live stream while the app runs (native connectors). Not used by the Bridge. */
-  subscribe?(h: ConnectionHandle, sink: InboundSink): () => void;
+  /**
+   * Sync, no network: the pairing payload for a re-pairing the account directory performed on this connection
+   * (its new pairing code, and token when the transport uses one). Null when the connection is not this
+   * connector's shape.
+   */
+  pairingFor?(h: ConnectionHandle, p: { pairingCode: string; token: string | null; issuedAtMs: number }): PairingPayload | null;
   /** Terminal synchronous teardown (sockets, timers). Quit drain only (registry.disposeAll). */
   dispose?(): void;
 }
@@ -232,7 +240,28 @@ export interface ConnectorWiringContext {
   isRunning(): boolean;
   logger: LoggerLike;
   captureSeamError(seam: string, err: unknown, tags?: Record<string, string>): void;
+  /**
+   * The account-wide thread doorbell. Absent (as today): the doorbell keeps to the connection socket. When
+   * wanted() returns true the doorbell opens the account's thread socket instead and hands each thread frame,
+   * and null on every (re)open, to onRing (the thread feed's cue). Read on every reconcile.
+   */
+  threadsDoorbell?: {
+    wanted(): boolean;
+    onRing(frame: RelayThreadsDoorbellFrame | null): void;
+  };
 }
 
 /** start()/stop() idempotent AND restartable; stop() synchronous (quit drain). */
-export interface ConnectorWiring { start(): void; stop(): void }
+export interface ConnectorWiring {
+  start(): void;
+  stop(): void;
+  /** The thread API transport, when this wiring provides one (the Bridge, when a cloud account handle exists). */
+  threads?: ThreadsTransport;
+  /** The account-wide thread doorbell's controls, when this wiring has a doorbell. */
+  threadsDoorbell?: {
+    /** threadsDoorbell.wanted() may have changed: open or close the thread socket now. */
+    changed(): void;
+    /** The thread socket is open (the feed then only needs its slow head check). */
+    isOpen(): boolean;
+  };
+}

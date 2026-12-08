@@ -133,8 +133,16 @@ and it also drops out of whatever overlay pane the user was in. Rules:
   only while `persistentAgentsStore.featureStatus.running` (dev build + `config.agents.enabled`,
   and the kill switch not set); turning the feature off closes the pane. `agentsEnvTab`
   (`'agents' | 'environments'`, persisted under `cyboflow.agentsEnv.tab`) and
-  `agentsEnvAgentId` (deep link to one agent's thread, not persisted) refine it;
-  `openAgentsEnv({ agentId })` is the rail-row entry point. The global AgentRail stays
-  mounted beside it. `guidedNavPause` watches `agentsEnvOpen` and `agentsEnvAgentId`. The
+  `agentsEnvThreadId` (deep link to one thread, not persisted; a home thread's id is its
+  agent's id) refine it; `openAgentsEnv({ threadId })` opens a thread and `{ agentId }` (the
+  agent's home thread) is the rail-row entry point (the field was `agentsEnvAgentId`; it now
+  holds a thread id, and `selectPersistentAgent` is kept as an alias for the home thread). The
+  global AgentRail stays mounted beside the pane, unchanged. The thread rail is a section at the
+  top of the left Sidebar's scroll area, above "Projects & Sessions" (`Sidebar.tsx` mounts
+  `PersistentAgentsRailSection`, `rail-persistent-agents`, only while `agentsEnvAvailable`, just
+  below the Agents & Environments rail item): threads by recency with an unread count each, stacked avatars for a group thread and a mark for another account's thread; rows
+  are `rail-thread-row-<threadId>`. Inside a thread, `ThreadHeader` shows the title and the
+  member roster (a health dot each, a popover per member, the thread menu), and `ThreadBanner`
+  is one line for the members that need attention, expanding to each member's own banner. `guidedNavPause` watches `agentsEnvOpen` and `agentsEnvThreadId`. The
   pane's mount calls `cyboflow.cloud.unlock` (opening the pane is a user action that may
   decrypt the saved cloud sign-in).

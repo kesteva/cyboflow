@@ -1,9 +1,10 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
-import { makeAgent, makeCloudStatus, makeConnection, makeStatus } from './fixtures';
+import { act, render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { makeAgent, makeCloudStatus, makeConnection, makeStatus, makeThread } from './fixtures';
 
 let disconnectMutate: ReturnType<typeof vi.fn>;
 let archiveMutate: ReturnType<typeof vi.fn>;
+let renameMutate: ReturnType<typeof vi.fn>;
 let listAgentsQuery: ReturnType<typeof vi.fn>;
 let openDevicesMutate: ReturnType<typeof vi.fn>;
 let cloudStatusQuery: ReturnType<typeof vi.fn>;
@@ -16,6 +17,7 @@ vi.mock('../../../trpc/client', () => ({
         listAgents: { get query() { return listAgentsQuery; } },
         disconnect: { get mutate() { return disconnectMutate; } },
         archiveAgent: { get mutate() { return archiveMutate; } },
+        renameAgent: { get mutate() { return renameMutate; } },
         onAgentsChanged: { subscribe: vi.fn().mockReturnValue({ unsubscribe: vi.fn() }) },
       },
       cloud: {
@@ -29,7 +31,7 @@ vi.mock('../../../trpc/client', () => ({
   },
 }));
 
-import { AgentCard } from '../AgentCard';
+import { AgentCard, ARCHIVE_ACCOUNT_MESSAGE, archiveMessage } from '../AgentCard';
 import { AgentsTab } from '../AgentsTab';
 import { useNavigationStore } from '../../../stores/navigationStore';
 import { useCloudAccountStore } from '../../../stores/cloudAccountStore';
@@ -40,10 +42,12 @@ const handlers = () => ({ onOpen: vi.fn(), onOpenPairing: vi.fn(), onReconnect: 
 beforeEach(() => {
   disconnectMutate = vi.fn().mockResolvedValue({ ok: true, connectionId: 'conn-1', remoteRevoke: 'done', offerForgetCredentialId: null });
   archiveMutate = vi.fn().mockResolvedValue({ ok: true });
+  renameMutate = vi.fn().mockResolvedValue({ ok: true });
   listAgentsQuery = vi.fn().mockResolvedValue([]);
   openDevicesMutate = vi.fn().mockResolvedValue({ opened: true });
   cloudStatusQuery = vi.fn().mockResolvedValue(makeCloudStatus('signed_out'));
-  useNavigationStore.setState({ agentsEnvOpen: true, agentsEnvAgentId: null });
+  useNavigationStore.setState({ agentsEnvOpen: true, agentsEnvThreadId: null });
+  usePersistentAgentsStore.setState({ threadList: [] });
 });
 
 function dotOf(): string | null {
@@ -68,20 +72,60 @@ describe('AgentCard', () => {
     }
   });
 
+  it('New thread is offered only when the card is given a handler, and passes its agent', () => {
+    const onNewThread = vi.fn();
+    const { unmount } = render(<AgentCard agent={makeAgent()} {...handlers()} />);
+    expect(screen.queryByTestId('agent-new-thread')).toBeNull();
+    unmount();
+    render(<AgentCard agent={makeAgent({ id: 'a9' })} {...handlers()} onNewThread={onNewThread} />);
+    fireEvent.click(screen.getByTestId('agent-new-thread'));
+    expect(onNewThread).toHaveBeenCalledWith('a9');
+  });
+
   it('no connection reads Not connected with a neutral dot', () => {
     render(<AgentCard agent={makeAgent({ connection: null })} {...handlers()} />);
     expect(screen.getByText('Not connected')).toBeInTheDocument();
     expect(dotOf()).toBe('neutral');
   });
 
-  it('the unread pill shows only above zero and caps at 99+', () => {
-    const { rerender } = render(<AgentCard agent={makeAgent({ unreadCount: 0 })} {...handlers()} />);
+  it('the unread pill reads the home thread, shows only above zero and caps at 99+', () => {
+    const setUnread = (n: number): void =>
+      usePersistentAgentsStore.setState({ threadList: [makeThread({ unreadCount: n })] });
+    setUnread(0);
+    const { rerender } = render(<AgentCard agent={makeAgent()} {...handlers()} />);
     expect(screen.queryByLabelText(/unread/)).toBeNull();
-    rerender(<AgentCard agent={makeAgent({ unreadCount: 3 })} {...handlers()} />);
+    act(() => setUnread(3));
     expect(screen.getByLabelText('3 unread')).toHaveTextContent('3');
-    rerender(<AgentCard agent={makeAgent({ unreadCount: 150 })} {...handlers()} />);
+    act(() => setUnread(150));
+    rerender(<AgentCard agent={makeAgent()} {...handlers()} />);
     expect(screen.getByLabelText('150 unread')).toHaveTextContent('99+');
   });
+
+  it('does not read the agent\'s own unread count, and shows nothing without a home thread', () => {
+    usePersistentAgentsStore.setState({ threadList: [] });
+    const { rerender } = render(<AgentCard agent={makeAgent({ unreadCount: 9 })} {...handlers()} />);
+    expect(screen.getByTestId('agent-card-a1')).toHaveTextContent('My dot');
+    expect(screen.queryByTestId('agent-card-unread')).toBeNull();
+    // Its home thread appears with unread records: the badge reads that count, not the agent's 9.
+    act(() => usePersistentAgentsStore.setState({ threadList: [makeThread({ unreadCount: 4 })] }));
+    rerender(<AgentCard agent={makeAgent({ unreadCount: 9 })} {...handlers()} />);
+    expect(screen.getByTestId('agent-card-unread')).toHaveTextContent('4');
+    expect(screen.getByLabelText('4 unread')).toBeInTheDocument();
+  });
+
+  it('the badge of another agent\'s thread or a group thread is not this card\'s', () => {
+    const others = [makeThread({ id: 'a2', homeAgentId: 'a2', unreadCount: 5 }), makeThread({ id: 'th_g', kind: 'group', homeAgentId: null, unreadCount: 7 })];
+    usePersistentAgentsStore.setState({ threadList: others });
+    const { rerender } = render(<AgentCard agent={makeAgent()} {...handlers()} />);
+    expect(screen.getByTestId('agent-card-a1')).toHaveTextContent('My dot');
+    expect(screen.queryByTestId('agent-card-unread')).toBeNull();
+    // Beside those, the card's own home thread: only its count shows.
+    act(() => usePersistentAgentsStore.setState({ threadList: [...others, makeThread({ unreadCount: 2 })] }));
+    rerender(<AgentCard agent={makeAgent()} {...handlers()} />);
+    expect(screen.getByTestId('agent-card-unread')).toHaveTextContent('2');
+    expect(screen.getByLabelText('2 unread')).toBeInTheDocument();
+  });
+
 
   it('Pairing details only for a pending Bridge connection or a pending Bridge switch', () => {
     const h = handlers();
@@ -94,7 +138,7 @@ describe('AgentCard', () => {
       <AgentCard
         agent={makeAgent({
           connection: makeConnection({ state: 'revoked' }),
-          pendingSwitch: { connectionId: 'c2', swapState: 'awaiting_verify', startedAt: '2026-10-07T10:00:00.000Z', connection: makeConnection({ id: 'c2', state: 'pending' }) },
+          pendingSwitch: { connectionId: 'c2', swapState: 'awaiting_verify', startedAt: '2026-10-07T10:00:00.000Z', waiting: null, connection: makeConnection({ id: 'c2', state: 'pending' }) },
         })}
         {...h}
       />,
@@ -174,12 +218,24 @@ describe('AgentCard', () => {
     }
   });
 
+  it('archiving an agent of the account says the disconnect reaches every computer and the vendor', () => {
+    const adopted = makeAgent({ adopted: true, accountHandle: 'dot' });
+    const { unmount } = render(<AgentCard agent={adopted} {...handlers()} />);
+    fireEvent.click(screen.getByTestId('agent-archive'));
+    expect(screen.getByText(ARCHIVE_ACCOUNT_MESSAGE)).toBeInTheDocument();
+    unmount();
+    // Already disconnected, or only on this computer: nothing is disconnected anywhere else.
+    expect(archiveMessage(makeAgent({ accountHandle: 'dot', connection: makeConnection({ state: 'revoked' }) }))).not.toBe(ARCHIVE_ACCOUNT_MESSAGE);
+    expect(archiveMessage(makeAgent())).not.toBe(ARCHIVE_ACCOUNT_MESSAGE);
+    expect(archiveMessage(makeAgent({ accountHandle: 'dot' }))).toBe(ARCHIVE_ACCOUNT_MESSAGE);
+  });
+
   it('archiving the open agent clears the selection', async () => {
-    useNavigationStore.setState({ agentsEnvAgentId: 'a1' });
+    useNavigationStore.setState({ agentsEnvThreadId: 'a1' });
     render(<AgentCard agent={makeAgent()} {...handlers()} />);
     fireEvent.click(screen.getByTestId('agent-archive'));
     fireEvent.click(screen.getByRole('button', { name: 'Archive' }));
-    await waitFor(() => expect(useNavigationStore.getState().agentsEnvAgentId).toBeNull());
+    await waitFor(() => expect(useNavigationStore.getState().agentsEnvThreadId).toBeNull());
   });
 
   it('a retired connection with failed revokes shows the warning; gave_up points to the Devices page', () => {
@@ -208,6 +264,97 @@ describe('AgentCard', () => {
     );
     fireEvent.click(screen.getByRole('button', { name: 'Manage devices…' }));
     expect(openDevicesMutate).toHaveBeenCalledTimes(1);
+  });
+
+  describe('a handle conflict and an adopted agent', () => {
+    const conflicted = () => makeAgent({ handle: 'my-dot-1a2b', registration: 'handle_conflict' });
+
+    it('a conflicted agent shows the warning with the handle it asked for, and Rename to use', () => {
+      render(<AgentCard agent={conflicted()} {...handlers()} />);
+      expect(screen.getByTestId('agent-handle-conflict')).toHaveTextContent('Another agent in your account already uses cf/my-dot/.');
+      expect(screen.getByTestId('agent-handle-conflict')).toHaveTextContent('works as cf/my-dot-1a2b/ until you rename it');
+      expect(screen.getByTestId('agent-rename-to-use')).toHaveTextContent('Rename to use');
+      fireEvent.click(screen.getByTestId('agent-rename-to-use'));
+      expect(screen.getByText(/branch prefix on all your computers/)).toBeInTheDocument();
+    });
+
+    it('an agent whose account handle another agent on this computer uses says so, and its rename is for this computer', () => {
+      const placeholder = makeAgent({
+        handle: 'scout-9f3c', accountHandle: 'scout', registration: 'local_placeholder', adopted: true,
+      });
+      render(<AgentCard agent={placeholder} {...handlers()} />);
+      const warning = screen.getByTestId('agent-handle-conflict');
+      expect(warning).toHaveTextContent('Another agent on this computer already uses cf/scout/.');
+      expect(warning).toHaveTextContent('Here this agent works as cf/scout-9f3c/ until you rename it.');
+      expect(warning).toHaveTextContent('The new name is for this computer only.');
+      expect(warning).not.toHaveTextContent('in your account');
+      fireEvent.click(screen.getByTestId('agent-rename-to-use'));
+      expect(screen.getByText(/on this computer only\. Your other computers keep theirs\./)).toBeInTheDocument();
+    });
+
+    it('the account handle is named even when the local handle is not a stand-in of it', () => {
+      // Renamed to "scout" on another computer while this one keeps "muse" (another agent here has "scout").
+      render(<AgentCard agent={makeAgent({ handle: 'muse', accountHandle: 'scout', registration: 'local_placeholder' })} {...handlers()} />);
+      expect(screen.getByTestId('agent-handle-conflict')).toHaveTextContent('already uses cf/scout/. Here this agent works as cf/muse/');
+    });
+
+    it('a normal agent has neither the warning nor the action', () => {
+      render(<AgentCard agent={makeAgent()} {...handlers()} />);
+      expect(screen.queryByTestId('agent-handle-conflict')).toBeNull();
+      expect(screen.queryByTestId('agent-rename-to-use')).toBeNull();
+    });
+
+    it('nothing is renamed until the user presses the button and submits', () => {
+      render(<AgentCard agent={conflicted()} {...handlers()} />);
+      expect(screen.queryByTestId('rename-to-use-form')).toBeNull();
+      expect(renameMutate).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByTestId('agent-rename-to-use'));
+      expect(screen.getByTestId('rename-to-use-form')).toBeInTheDocument();
+      expect(renameMutate).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByTestId('rename-to-use-cancel'));
+      expect(screen.queryByTestId('rename-to-use-form')).toBeNull();
+      expect(renameMutate).not.toHaveBeenCalled();
+    });
+
+    it('an adopted agent needs no pairing: its card shows the mirrored connection and no pairing or reconnect action', () => {
+      const lastSeenAt = new Date(Date.now() - 60_000).toISOString();
+      render(<AgentCard agent={makeAgent({ adopted: true, connection: makeConnection({ lastSeenAt, mirrored: true }) })} {...handlers()} />);
+      expect(screen.getByText('Connected via cyboflow Bridge · last seen 1m ago')).toBeInTheDocument();
+      expect(screen.queryByTestId('agent-pairing-details')).toBeNull();
+      expect(screen.queryByTestId('agent-reconnect')).toBeNull();
+      expect(screen.queryByTestId('agent-handle-conflict')).toBeNull();
+    });
+
+    it('an adopted agent disconnected elsewhere: Reconnect is offered here (and Disconnect is not)', () => {
+      const h = handlers();
+      render(<AgentCard agent={makeAgent({ adopted: true, connection: makeConnection({ state: 'revoked', mirrored: true }) })} {...h} />);
+      expect(screen.queryByTestId('agent-disconnect')).toBeNull();
+      expect(screen.queryByTestId('agent-pairing-details')).toBeNull();
+      fireEvent.click(screen.getByTestId('agent-reconnect'));
+      expect(h.onReconnect).toHaveBeenCalledWith('a1');
+    });
+
+    it('an adopted agent waiting to pair: Pairing details is offered here', () => {
+      const h = handlers();
+      render(<AgentCard agent={makeAgent({ adopted: true, connection: makeConnection({ state: 'pending', mirrored: true }) })} {...h} />);
+      expect(screen.queryByTestId('agent-reconnect')).toBeNull();
+      fireEvent.click(screen.getByTestId('agent-pairing-details'));
+      expect(h.onOpenPairing).toHaveBeenCalledWith('a1');
+    });
+
+    it('an adopted agent not heard from in days reads as stale, with Disconnect and no Reconnect or Pairing', () => {
+      const lastSeenAt = new Date(Date.now() - 3 * 24 * 3_600_000).toISOString();
+      render(
+        <AgentCard
+          agent={makeAgent({ adopted: true, connection: makeConnection({ lastSeenAt, verifiedAt: lastSeenAt, mirrored: true }) })}
+          {...handlers()}
+        />,
+      );
+      expect(screen.getByText(/^Quiet since /)).toBeInTheDocument();
+      expect(screen.getByTestId('agent-disconnect')).toBeInTheDocument();
+      expect(screen.queryByTestId('agent-reconnect')).toBeNull();
+      expect(screen.queryByTestId('agent-pairing-details')).toBeNull();
+    });
   });
 
   it('an 80-character name renders in full with no clamp or truncate classes', () => {

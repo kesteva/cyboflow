@@ -6,8 +6,20 @@
  * MESSAGE HYGIENE: every message here is fixed text plus the HTTP status and the relay's error code.
  * Response bodies, parse errors, URLs and headers never reach a message, a cause or `details`.
  */
+import {
+  CONNECTION_UNAVAILABLE_REASONS,
+  THREADS_OPERATION_KINDS,
+  THREADS_ERRORS,
+  isAgentHandle,
+  isAgentId,
+  isRecordId,
+  isThreadId,
+  isThreadsErrorCode,
+  type ThreadsErrorCode,
+} from '../../../../../../shared/types/relayProtocol';
 import { computeBackoffMs, parseRetryAfter } from '../../../cloud/backoff';
 import { ConnectorError } from '../../connectorErrors';
+import { THREADS_CODE_FAILURE_KIND, THREADS_ERROR_CODES, type ThreadsFailureKind } from '../../threadsContract';
 import { BRIDGE_COPY, isBridgeCopyKey } from './copy';
 import {
   BACKOFF_RATE_LIMITED,
@@ -26,8 +38,14 @@ export type RelayErrorKind =
   | 'update_required' | 'unauthorized' | 'device_revoked' | 'not_entitled'
   | 'not_found' | 'connection_revoked' | 'connection_limit' | 'connection_init_failed'
   | 'stale_epoch' | 'ack_beyond_served'
+  // A protocol-1 data-plane or lifecycle call on a connection whose agent-thread bind has begun (426
+  // connection_bound): the connection is bound (possibly by another computer) and is served through the thread
+  // API now. Not an update request.
+  | 'connection_bound'
   | 'rate_limited' | 'unavailable' | 'revoke_pending'
-  | 'invalid_request' | 'too_large' | 'unexpected';
+  | 'invalid_request' | 'too_large' | 'unexpected'
+  // Thread API (protocol 2) conditions with no protocol-1 counterpart.
+  | 'threads_stale' | 'threads_conflict' | 'threads_gone' | 'threads_disabled' | 'store_full';
 
 /** Only the numeric/enum facts of a relay error body the desktop needs; never the raw body. */
 export interface RelayErrorDetails {
@@ -64,6 +82,10 @@ export interface RelayHttpErrorInit {
   protocolRange?: { min: number; max: number } | null;
   /** false when no request was written to the network (gate, budget, validation). */
   sent?: boolean;
+  /** Thread API answers: the protocol error code, when the body named one with its table status. */
+  threadsCode?: ThreadsErrorCode | null;
+  /** Thread API answers: the validated `details` fields of threadsCode. */
+  threadsDetails?: Readonly<Record<string, unknown>>;
 }
 
 export class RelayHttpError extends Error {
@@ -74,6 +96,8 @@ export class RelayHttpError extends Error {
   readonly retryAfterMs: number | null;
   readonly protocolRange: { min: number; max: number } | null;
   readonly sent: boolean;
+  readonly threadsCode: ThreadsErrorCode | null;
+  readonly threadsDetails: Readonly<Record<string, unknown>>;
 
   constructor(init: RelayHttpErrorInit) {
     super(init.status > 0
@@ -87,6 +111,8 @@ export class RelayHttpError extends Error {
     this.retryAfterMs = init.retryAfterMs ?? null;
     this.protocolRange = init.protocolRange ?? null;
     this.sent = init.sent ?? init.status > 0;
+    this.threadsCode = init.threadsCode ?? null;
+    this.threadsDetails = init.threadsDetails ?? {};
   }
 
   get retryable(): boolean {
@@ -201,6 +227,8 @@ export function classifyRelayResponse(input: ClassifyInput): ClassifiedFailure {
   }
   if (status === 413) return { error: mk('too_large'), backoffClass: null };
   if (status === 426) {
+    // connection_bound shares the status but means "bound elsewhere, switch to threads", never "update required".
+    if (code === THREADS_ERROR_CODES.connection_bound) return { error: mk('connection_bound'), backoffClass: null };
     return { error: mk('update_required', { protocolRange: protocolRangeOf(input, details) }), backoffClass: null };
   }
   if (status === 429) {
@@ -238,13 +266,125 @@ export function classifyRelayResponse(input: ClassifyInput): ClassifiedFailure {
   return { error: mk('unexpected'), backoffClass: null };
 }
 
+// ---- Thread API (protocol 2) ---------------------------------------------------------------------------
+
+type ThreadsErrorField = (typeof THREADS_ERRORS)[ThreadsErrorCode]['fields'][number];
+
+const FIELD_NAME_RE = /^[A-Za-z][A-Za-z0-9_.]{0,47}$/;
+const OPAQUE_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
+const isCount = (v: unknown): boolean => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
+const OPERATION_NAMES: ReadonlySet<string> = new Set<string>(THREADS_OPERATION_KINDS);
+
+/** One validator per `details` field the protocol's error table names; a field that fails is dropped. */
+const THREADS_DETAIL_FIELDS: Record<ThreadsErrorField, (v: unknown) => boolean> = {
+  historyGeneration: isCount,
+  epoch: isCount,
+  generation: isCount,
+  round: isCount,
+  max: isCount,
+  min: isCount,
+  connectionId: (v) => v === null || (typeof v === 'string' && OPAQUE_ID_RE.test(v)),
+  operation: (v) => typeof v === 'string' && OPERATION_NAMES.has(v),
+  threadId: isThreadId,
+  inReplyToThreadId: isThreadId,
+  agentId: isAgentId,
+  clientOpId: (v) => typeof v === 'string' && OPAQUE_ID_RE.test(v),
+  reason: (v) => typeof v === 'string' && (CONNECTION_UNAVAILABLE_REASONS as readonly string[]).includes(v),
+  agentIds: (v) => Array.isArray(v) && v.length <= 64 && v.every(isAgentId),
+  handle: isAgentHandle,
+  recordId: isRecordId,
+  retryAfter: (v) => typeof v === 'number' && Number.isFinite(v) && v >= 0,
+  field: (v) => typeof v === 'string' && FIELD_NAME_RE.test(v),
+  required: (v) => typeof v === 'string' && FIELD_NAME_RE.test(v),
+};
+
+/** The `details` of a thread API error: only the fields the table lists for `code`, each validated. */
+export function parseThreadsErrorDetails(code: ThreadsErrorCode, body: unknown): Record<string, unknown> {
+  if (body === null || typeof body !== 'object') return {};
+  const raw = (body as { details?: unknown }).details;
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const d = raw as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  const fields: readonly ThreadsErrorField[] = THREADS_ERRORS[code].fields;
+  for (const f of fields) {
+    if (!Object.prototype.hasOwnProperty.call(d, f)) continue;
+    const v = d[f];
+    if (THREADS_DETAIL_FIELDS[f](v)) out[f] = Array.isArray(v) ? [...(v as unknown[])] : v;
+  }
+  return out;
+}
+
+/** Relay error kind for a thread failure kind; null = the status-driven classification already says it. */
+const RELAY_KIND_FOR_THREADS_FAILURE: Record<ThreadsFailureKind, RelayErrorKind | null> = {
+  stale: 'threads_stale',
+  conflict: 'threads_conflict',
+  gone: 'threads_gone',
+  threads_disabled: 'threads_disabled',
+  store_full: 'store_full',
+  not_found: 'not_found',
+  invalid: null,
+  paused: null,
+  device_auth: null,
+  not_entitled: null,
+  update_required: null,
+  rate_limited: null,
+  unavailable: null,
+  network: null,
+  server_error: null,
+  bad_response: null,
+  unexpected: null,
+};
+
+/**
+ * A non-2xx thread API response. A body naming a protocol error code with the status the protocol's table
+ * gives it is classified by that code (THREADS_CODE_FAILURE_KIND); anything else falls back to the status
+ * rules of classifyRelayResponse. A retry delay comes from Retry-After, else details.retryAfter (seconds,
+ * like the header), else the default back-off.
+ */
+export function classifyThreadsResponse(input: ClassifyInput): ClassifiedFailure {
+  const base = classifyRelayResponse(input);
+  const raw = input.body !== null && typeof input.body === 'object' ? (input.body as { error?: unknown }).error : undefined;
+  if (!isThreadsErrorCode(raw) || THREADS_ERRORS[raw].status !== input.status) return base;
+  const code = raw;
+  const details = parseThreadsErrorDetails(code, input.body);
+  const failure = THREADS_CODE_FAILURE_KIND[code];
+  let kind = RELAY_KIND_FOR_THREADS_FAILURE[failure] ?? base.error.kind;
+  if (failure === 'invalid') kind = input.status === 413 ? 'too_large' : 'invalid_request';
+  let backoffClass = base.backoffClass;
+  let retryAfterMs = base.error.retryAfterMs;
+  const header = headerRetryAfter(input);
+  const detailRetry = typeof details.retryAfter === 'number' ? clampRetryAfterMs(details.retryAfter * 1000) : null;
+  if (kind === 'threads_disabled') {
+    backoffClass = 'relay_disabled';
+    retryAfterMs = header ?? detailRetry ?? defaultDelay(input, 'relay_disabled');
+  } else if (kind === 'rate_limited' || kind === 'unavailable') {
+    retryAfterMs = header ?? detailRetry ?? retryAfterMs;
+  } else if (RELAY_KIND_FOR_THREADS_FAILURE[failure] !== null) {
+    backoffClass = null;
+    retryAfterMs = null;
+  }
+  return {
+    error: new RelayHttpError({
+      status: input.status,
+      code,
+      kind,
+      details: base.error.details,
+      retryAfterMs,
+      protocolRange: base.error.protocolRange,
+      threadsCode: code,
+      threadsDetails: details,
+    }),
+    backoffClass,
+  };
+}
+
 function sanitizeCodePart(s: string): string {
   const cleaned = s.toLowerCase().replace(/[^a-z0-9_]/g, '_').slice(0, 40);
   return cleaned === '' ? 'unknown' : cleaned;
 }
 
 function isSendLike(op: BridgeOp): boolean {
-  return op === 'send' || op === 'reconcile';
+  return op === 'send' || op === 'reconcile' || op === 'threads';
 }
 
 /** RelayHttpError (or anything) → the core's ConnectorError. Never copies a foreign error's message. */
@@ -299,6 +439,16 @@ export function toConnectorError(e: unknown, op: BridgeOp): ConnectorError {
       return new ConnectorError('invalid', msg, { httpStatus, code: 'message_too_large' });
     case 'invalid_request':
       return new ConnectorError('invalid', msg, { httpStatus, code: 'invalid_request' });
+    case 'threads_stale':
+    case 'threads_conflict':
+    case 'store_full':
+      return new ConnectorError('conflict', msg, { httpStatus, code: e.code });
+    case 'threads_gone':
+      return new ConnectorError('not_found', msg, { httpStatus, code: e.code });
+    case 'connection_bound':
+      return new ConnectorError('conflict', msg, { httpStatus, code: THREADS_ERROR_CODES.connection_bound });
+    case 'threads_disabled':
+      return new ConnectorError('retryable', msg, { httpStatus, code: e.code, retryAfterMs: e.retryAfterMs });
     case 'stale_epoch':
     case 'ack_beyond_served':
     case 'unexpected':

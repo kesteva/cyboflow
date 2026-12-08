@@ -66,7 +66,7 @@ beforeEach(() => {
       uiState: { getExpanded: () => Promise.resolve({ success: false }) },
     },
   });
-  useNavigationStore.setState({ agentsEnvOpen: false, agentsEnvAgentId: null });
+  useNavigationStore.setState({ agentsEnvOpen: false, agentsEnvThreadId: null });
   usePersistentAgentsStore.setState({ featureStatus: null });
 });
 

@@ -1,9 +1,9 @@
 /**
  * The Bridge connector against the REAL persistent-agents core: a temp-file database built by the full
- * migration chain (DatabaseService.initialize()), the real PersistentAgentStore / InboundPump / outbox /
- * connection service composed by composePersistentAgents, and wireBridgeConnector. The relay is the
- * in-process FakeRelay (a behavioural model of the public desktop API) and the cloud account is a
- * scriptable handle. Pulls are driven through the real InboundPump.kick.
+ * migration chain (DatabaseService.initialize(), the agent-thread cut-over included), the real
+ * PersistentAgentStore and connection service composed by composePersistentAgents, and wireBridgeConnector. The
+ * relay is the in-process FakeRelay (a behavioural model of the public desktop API) and the cloud account is a
+ * scriptable handle.
  *
  * Lives beside agentsWiring.test.ts (not under the Bridge __tests__ directory) so the Bridge directory
  * never imports core internals.
@@ -35,7 +35,7 @@ const PA_TABLES = [
   'vendor_credentials',
   'persistent_agents',
   'persistent_agent_connections',
-  'persistent_agent_messages',
+  'persistent_agent_thread_messages',
   'persistent_agent_events',
   'persistent_agent_usage',
 ];
@@ -85,21 +85,15 @@ function closeDb(): void {
   dbService = null;
 }
 
-function connRow(connectionId: string): { remote_id: string; inbound_cursor: string | null; relay_epoch: number | null; remote_json: string | null; state: string } {
-  return raw().prepare('SELECT remote_id, inbound_cursor, relay_epoch, remote_json, state FROM persistent_agent_connections WHERE id = ?')
-    .get(connectionId) as { remote_id: string; inbound_cursor: string | null; relay_epoch: number | null; remote_json: string | null; state: string };
+interface ConnRowView { remote_id: string; inbound_cursor: string | null; relay_epoch: number | null; remote_json: string | null; state: string; bind_state: string | null }
+function connRow(connectionId: string): ConnRowView {
+  return raw().prepare('SELECT remote_id, inbound_cursor, relay_epoch, remote_json, state, bind_state FROM persistent_agent_connections WHERE id = ?')
+    .get(connectionId) as ConnRowView;
 }
 
 function inboundCount(connectionId: string): number {
-  return (raw().prepare(`SELECT COUNT(*) AS n FROM persistent_agent_messages WHERE connection_id = ? AND direction = 'in'`)
+  return (raw().prepare(`SELECT COUNT(*) AS n FROM persistent_agent_thread_messages WHERE legacy_connection_id = ? AND legacy_direction = 'in'`)
     .get(connectionId) as { n: number }).n;
-}
-
-function messages(connectionId: string): Array<{ id: string; direction: string; author: string; kind: string; body: string; remote_event_id: string | null; picked_up_at: string | null }> {
-  return raw().prepare(
-    `SELECT id, direction, author, kind, body, remote_event_id, picked_up_at
-       FROM persistent_agent_messages WHERE connection_id = ? ORDER BY created_at, rowid`,
-  ).all(connectionId) as Array<{ id: string; direction: string; author: string; kind: string; body: string; remote_event_id: string | null; picked_up_at: string | null }>;
 }
 
 function dumpTables(): string {
@@ -225,98 +219,33 @@ describe('Bridge connector on the real persistent-agent store', () => {
     expect(b.comp.service.getPairing({ connectionId: res.connectionId })?.instructionBrief ?? null).toBeNull();
   });
 
-  it('multi-page drain: 250 messages → pages 100/100/50, acks 100/200/250, each after commit', async () => {
+  it('before the bind the mailbox is read read-only: 250 replies mirrored into the home thread in pages, nothing acknowledged', async () => {
     const b = boot();
-    const { connectionId, relayId } = await connect(b);
-    for (let i = 0; i < 250; i += 1) relay.vendorSend(relayId, { body: `m${i}` });
-    b.ctx.kick(connectionId);
-    await until(() => relay.inboundRows(relayId).length === 0);
-    expect(inboundCount(connectionId)).toBe(250);
+    const res = await connect(b);
+    for (let i = 1; i <= 250; i++) relay.vendorSend(res.relayId, { body: `reply ${i}` });
+    b.ctx.kick(res.connectionId);
+    await until(() => inboundCount(res.connectionId) === 250);
     expect(pages).toEqual([100, 100, 50]);
-    expect(acks.map((a) => a.upTo)).toEqual([100, 200, 250]);
-    for (const a of acks) expect(a.committedIn).toBe(a.upTo);
-    expect(connRow(connectionId).inbound_cursor).toBe(`bridge:v1:${relay.epochOf(relayId)}:250`);
-  });
-
-  it('no ack when the store transaction fails; the next pull stores each message once', async () => {
-    const b = boot();
-    const { connectionId, relayId } = await connect(b);
-    for (let i = 0; i < 5; i += 1) relay.vendorSend(relayId, { body: `m${i}` });
-    // A real SQL failure in the middle of the batch: the whole apply must roll back.
-    raw().exec(`CREATE TEMP TRIGGER fail_apply BEFORE INSERT ON persistent_agent_messages
-                WHEN NEW.body = 'm3' BEGIN SELECT RAISE(ABORT, 'simulated apply failure'); END;`);
-    b.ctx.kick(connectionId);
-    await until(() => b.capture.mock.calls.some((c) => c[0] === 'connector-inbound'));
     expect(acks).toEqual([]);
-    expect(inboundCount(connectionId)).toBe(0);
-    expect(relay.inboundRows(relayId)).toHaveLength(5);
-    raw().exec('DROP TRIGGER fail_apply');
-    await until(() => relay.inboundRows(relayId).length === 0, 120_000);
-    expect(messages(connectionId).filter((m) => m.direction === 'in').map((m) => m.body)).toEqual(['m0', 'm1', 'm2', 'm3', 'm4']);
+    expect(relay.inboundRows(res.relayId)).toHaveLength(250);
+    const page = b.comp.service.getThread({ agentId: res.agentId, limit: 200 });
+    expect(page.messages.at(-1)).toMatchObject({ band: 0, direction: 'in', body: 'reply 250' });
+    // A re-read stores nothing twice.
+    b.ctx.kick(res.connectionId);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(inboundCount(res.connectionId)).toBe(250);
   });
 
-  it('epoch change (fence) re-drains from 0, dedupes, and acks with the new epoch', async () => {
+  it('426 connection_bound on a protocol-1 call: the connection is recorded bound elsewhere, never "update required"', async () => {
     const b = boot();
-    const { connectionId, relayId } = await connect(b);
-    for (let i = 0; i < 50; i += 1) relay.vendorSend(relayId, { body: `m${i}` });
-    relay.injectAlways({ path: /\/ack$/ }, { kind: 'network' });
-    b.ctx.kick(connectionId);
-    await until(() => inboundCount(connectionId) === 50);
-    const e1 = relay.epochOf(relayId);
-    await until(() => connRow(connectionId).inbound_cursor === `bridge:v1:${e1}:50`);
-    relay.clearFaults();
-    relay.fence(relayId);
-    const e2 = relay.epochOf(relayId);
-    expect(e2).not.toBe(e1);
-    b.ctx.kick(connectionId);
-    await until(() => relay.inboundRows(relayId).length === 0, 120_000);
-    expect(inboundCount(connectionId)).toBe(50);
-    expect(acks.filter((a) => a.epoch === e2).at(-1)).toMatchObject({ epoch: e2, upTo: 50 });
-    expect(connRow(connectionId).relay_epoch).toBe(e2);
-  });
-
-  it('gap note is inserted once even when re-reported (first ack fails)', async () => {
-    const b = boot();
-    const { connectionId, relayId } = await connect(b);
-    for (let i = 0; i < 10; i += 1) relay.vendorSend(relayId, { body: `m${i}` });
-    relay.expireInbound(relayId, 5);
-    relay.injectOnce({ path: /\/ack$/ }, { kind: 'network' });
-    b.ctx.kick(connectionId);
-    await until(() => inboundCount(connectionId) === 5);
-    const gapNotes = () => messages(connectionId).filter((m) => (m.remote_event_id ?? '').startsWith('gap:'));
-    expect(gapNotes()).toHaveLength(1);
-    expect(gapNotes()[0]).toMatchObject({ author: 'local', kind: 'system', direction: 'local', remote_event_id: `gap:${relay.epochOf(relayId)}:5` });
-    expect(relay.inboundRows(relayId)).toHaveLength(5);
-    // A lost cursor: the relay re-reads the same epoch from 0 and reports the gap again.
-    raw().prepare('UPDATE persistent_agent_connections SET inbound_cursor = NULL WHERE id = ?').run(connectionId);
-    b.ctx.kick(connectionId);
-    await until(() => relay.inboundRows(relayId).length === 0, 120_000);
-    expect(gapNotes()).toHaveLength(1);
-    expect(inboundCount(connectionId)).toBe(5);
-  });
-
-  it('"Picked up" survives a restart of the whole composition', async () => {
-    const first = boot();
-    const { agentId, connectionId, relayId } = await connect(first);
-    const { messageId } = await first.comp.service.send({ agentId, text: 'hello agent' });
-    await until(() => relay.outboundRows(relayId).length === 1);
-    const sendState = () => (raw().prepare('SELECT send_state FROM persistent_agent_messages WHERE id = ?').get(messageId) as { send_state: string }).send_state;
-    await until(() => sendState() === 'on_bridge');
-    expect(relay.outboundRows(relayId)[0]).toMatchObject({ id: messageId });
-    relay.vendorReadOutbox(relayId);
-
-    // Quit and relaunch: a fresh process opens the same database file.
-    first.comp.stop();
-    _resetPersistentAgentsFacadeForTesting();
-    closeDb();
-    openDb();
-    const second = boot();
-    second.ctx.kick(connectionId);
-    const pickedUp = () => (raw().prepare('SELECT picked_up_at FROM persistent_agent_messages WHERE id = ?').get(messageId) as { picked_up_at: string | null }).picked_up_at;
-    await until(() => pickedUp() !== null);
-    expect(pickedUp()).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
-    expect(sendState()).toBe('on_bridge');
-    const remote = JSON.parse(connRow(connectionId).remote_json ?? '{}') as { firstPickupAt?: unknown };
-    expect(remote.firstPickupAt).toEqual(expect.any(String));
+    const res = await connect(b);
+    relay.bound.add(res.relayId);
+    b.ctx.kick(res.connectionId);
+    await until(() => connRow(res.connectionId).bind_state === 'importing');
+    expect(b.comp.service.listConnectors()[0].availability.state).not.toBe('needs_update');
+    const before = relay.count(/\/inbound(\?|$)/);
+    b.ctx.kick(res.connectionId);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(relay.count(/\/inbound(\?|$)/)).toBe(before);
   });
 });

@@ -22,6 +22,7 @@ no nested agent-guide files.
 | [`BACKUP-RESTORE.md`](BACKUP-RESTORE.md) | sessions.db snapshots, raw_events shard archive, restore procedure |
 | [`VISUAL-VERIFICATION-SETUP.md`](VISUAL-VERIFICATION-SETUP.md) | Seeing/driving the UI: CDP on :9223, Peekaboo fallback |
 | [`SHELL-LAYOUT.md`](SHELL-LAYOUT.md) | Renderer shell geometry and navigation state |
+| [`smoke/agent-threads-live-smoke.md`](smoke/agent-threads-live-smoke.md) | The live smoke matrix for agent threads (two instances, one account): a checklist a person runs |
 | [`PERFORMANCE.md`](PERFORMANCE.md) | CPU/memory harness, baselines, measurement traps |
 | [`PROVENANCE.md`](PROVENANCE.md) | Fork lineage (Crystal 0.3.5); never merge from Nimbalyst |
 | [`eval-rubric.md`](eval-rubric.md) | The code-review eval rubric — spec of record for `main/src/orchestrator/eval/rubric.ts` |

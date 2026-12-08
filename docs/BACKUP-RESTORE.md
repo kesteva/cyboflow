@@ -88,6 +88,41 @@ but they cannot be decrypted there:
 Each data directory (`~/.cyboflow`, `~/.cyboflow_dev`, or a `CYBOFLOW_DIR` override) keeps its own cloud
 sign-in and its own keychain entry, so each one registers as its own device.
 
+## Agent threads and cyboflow cloud
+
+Agent threads (dev builds, Agents & Environments) are kept by cyboflow cloud for the signed-in account;
+`sessions.db` holds this computer's copy (the `persistent_agent_thread*`, `persistent_agent_deliveries`,
+`persistent_agent_feed_state` and `persistent_agent_delete_ledger` tables). What that means for a restore:
+
+- **The local copy is the only long-lived copy of most messages.** With the account's history option off (the
+  default), cyboflow cloud holds a message for 7 days after it was written; with it on, messages written from
+  then on are kept until deleted. Anything older is only in the `sessions.db` of the computers that fetched it,
+  and in their daily backups. The local copy is never pruned.
+- **Kept history is not in a local backup** unless this computer fetched it: a thread's records are synced to a
+  computer once the thread was opened there, and older pages only on request. Restoring a backup does not bring
+  back what was never fetched; it comes back from cyboflow cloud (while the account still holds it) as the
+  thread is read again.
+- **Restoring `sessions.db` on one computer is safe for the account.** The restored copy reads the account's
+  feed on from the cursor in the backup (or takes a new snapshot when that cursor is too old) and reconciles
+  by record id: records it already holds are matched, nothing is duplicated, and nothing is uploaded from the
+  backup. A post that was still pending in the backup is sent under its original id, so while cyboflow cloud
+  still remembers that id (at least 8 days) it answers with the record it already has if that post had
+  landed. Deletes issued after the backup was taken are applied from the account (a deleted thread disappears,
+  a cleared thread loses the cleared records).
+- **Restoring an older backup can re-send deletes, never widen them.** The backup's delete ledger may hold
+  deletes that had finished; each is sent with the bound cyboflow cloud first accepted, so it can never erase
+  anything written after that delete.
+- **If cyboflow cloud itself was restored** (the account's epoch changed), each computer takes a new snapshot.
+  Records it holds that the account no longer has stay, marked "not in your account"; a post attempted before
+  that point shows "outcome unknown" with Resend and is never re-sent on its own. Nothing is re-uploaded.
+- **There is no rollback to an older build.** Migration 157 copied the pre-thread message table into home
+  threads and dropped it in the same file, so a build from before agent threads cannot read the data. The
+  daily `sessions.db` backup taken before the upgrade is the way back; restore it only together with the build
+  that wrote it.
+- **Signing in as another account** leaves the first account's threads and pending posts in place and paused;
+  nothing is sent under the other account. The same holds for a backup restored while another account is signed
+  in.
+
 ## Lineages
 
 A restore rewinds the id space: the recovered database starts issuing ids the

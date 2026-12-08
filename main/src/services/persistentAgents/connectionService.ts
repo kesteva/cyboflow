@@ -2,8 +2,10 @@
  * ConnectionService — connect / verify / switch (the resumable swap) / cancel / disconnect / archive /
  * control / repair, remote-revoke retries and boot recovery for persistent-agent connections.
  *
- * The swap lives on the NEW connection `n` (swap_state) and never loses or strands a message:
+ * The swap lives on the NEW connection `n` (swap_state):
  *   connecting → awaiting_verify → (n verified) fencing → reconciling → revoking_remote → activating → done.
+ * An agent registered in the account directory is swapped by the directory's replace instead (AgentLifecycle);
+ * this chain then leaves its swap alone (directoryManaged).
  * Every step is a compare-and-set in the store; when one returns false the swap was cancelled,
  * disconnected or failed underneath this chain, and nothing further is written. A Bridge connection being
  * retired is drained one last time before its remote revoke (the relay deletes the mailbox on revoke), and
@@ -12,8 +14,8 @@
  * Pairing payloads are cached in memory only, always without the one-time token / brief.
  */
 import type { LoggerLike } from '../../orchestrator/types';
-import type { PersistentAgentStore } from '../../orchestrator/persistentAgents/persistentAgentStore';
-import { parseCapabilities, parseLinks, parseVerifyFacts, type ConnectionRow, type NewConnectionRow } from '../../orchestrator/persistentAgents/rows';
+import type { PersistentAgentStore, ProtocolOneProbe } from '../../orchestrator/persistentAgents/persistentAgentStore';
+import { parseCapabilities, parseRemote, parseVerifyFacts, type ConnectionRow, type NewConnectionRow } from '../../orchestrator/persistentAgents/rows';
 import {
   PERSISTENT_AGENT_MAX_DISPLAY_NAME,
   PERSISTENT_AGENT_PAIRING_TTL_MS,
@@ -46,14 +48,9 @@ import {
   PairingNotSupportedError,
   SwapInProgressError,
 } from './errors';
-import type { InboundPump } from './inboundPump';
-import type { OutboxWorker } from './outbox';
-import { outboxBackoffMs } from './outbox';
+import { isConnectionBound } from './legacyInboundMirror';
 import { budgetKeyFor, type TokenBuckets } from './tokenBucket';
 
-export const SWAP_INFLIGHT_WAIT_MS = 60_000;
-export const SWAP_RECONCILE_ROUNDS = 3;
-export const SWAP_RECONCILE_GAP_MS = 5_000;
 export const REVOKE_BACKOFF_MS = [30_000, 120_000, 600_000, 3_600_000, 21_600_000] as const;
 export const REVOKE_MAX_ATTEMPTS = 20;
 export { REVOKE_SURFACE_AFTER };
@@ -67,14 +64,30 @@ export const REVOKE_PAUSED_RETRY_MS = 10 * 60_000;
 export const REVOKE_MISSING_CONNECTOR_RETRY_MS = 6 * 3_600_000;
 const NOT_COUNTED_KINDS = new Set(['paused', 'device_auth', 'not_entitled', 'upgrade_required']);
 
+/** What reads a connection's own mailbox (the read-only protocol-1 pull of a connection not bound yet). */
+export interface ConnectionInboundHooks {
+  /** Read this connection's mailbox now. */
+  kick(connectionId: string): void;
+  /** A fresh pairing or a repair: read it actively for a while. */
+  noteActive(connectionId: string): void;
+  /** Read what the mailbox still holds before it is revoked (bounded; never throws). */
+  drainNow(connectionId: string, opts?: { maxPages?: number; signal?: AbortSignal }): Promise<{ pages: number; complete: boolean }>;
+}
+
 export interface ConnectionServiceDeps {
   store: PersistentAgentStore;
   registry: ConnectorRegistry;
   credentials: Pick<CredentialService, 'add' | 'version'>;
   buildHandle(connectionId: string): ConnectionHandle | null;
   budget: TokenBuckets;
-  pump: Pick<InboundPump, 'kick' | 'noteActive' | 'drainNow'>;
-  outbox: Pick<OutboxWorker, 'kick'>;
+  pump: ConnectionInboundHooks;
+  /** The post outbox: posts held back while a connection was not usable may go now. */
+  outbox: { kick(agentId: string): void };
+  /**
+   * True when the agent's connection lifecycle goes through the account directory (it is registered there): its
+   * swap is finished by the directory's replace, never by the local chain, so this service leaves it alone.
+   */
+  directoryManaged?: (agentId: string) => boolean;
   now: () => Date;
   sleep: (ms: number) => Promise<void>;
   logger: LoggerLike;
@@ -276,9 +289,9 @@ export class ConnectionService {
     } catch (err) {
       throw await this.connectorFailure('connector-verify', err, { id: h.connectorId, version: h.connectorVersion }, connectionId);
     }
-    const { probeQueued } = await this.deps.store.applyVerifyOutcome(connectionId, outcome);
+    const { probe } = await this.deps.store.applyVerifyOutcome(connectionId, outcome);
+    const probeQueued = probe !== null && (await this.sendProtocolOneProbe(connector, h, probe));
     this.deps.pump.kick(connectionId);
-    if (probeQueued) this.deps.outbox.kick(row.agent_id);
     const after = this.deps.store.getConnectionRow(connectionId) ?? row;
     const h2 = this.deps.buildHandle(connectionId);
     let facts = parseVerifyFacts(after.verify_json);
@@ -293,8 +306,34 @@ export class ConnectionService {
       connectionId,
       state: h2?.state ?? 'pending',
       facts,
-      probeQueued: probeQueued || this.deps.store.hasQueuedProbe(connectionId),
+      probeQueued,
     };
+  }
+
+  /**
+   * Send a verification probe to a connection that is not bound to agent threads yet, through the connector's
+   * idempotent protocol-1 outbound path (the reconcile re-post: the probe's id is its envelope id). It is not a
+   * user post (those are held until the bind): it is the envelope whose pickup, followed by a reply, is the
+   * connection's round-trip evidence. Returns whether the relay took it; a failure releases the probe window so
+   * the next verify tries again, and a 426 connection_bound records the connection as bound elsewhere.
+   */
+  private async sendProtocolOneProbe(connector: AgentConnector, h: ConnectionHandle, probe: ProtocolOneProbe): Promise<boolean> {
+    const item: ReconcileItem = {
+      messageId: probe.messageId, contentHash: '', createdAt: this.deps.now().toISOString(), body: probe.body, links: [],
+      kind: 'text',
+    };
+    try {
+      const [res] = await connector.reconcile(h, [item], item.createdAt, { signal: AbortSignal.timeout(CALL_TIMEOUT_MS) });
+      if (res?.outcome === 'found') return true;
+      this.deps.logger.warn('[persistent-agents] verification probe refused', { connectionId: h.connectionId });
+    } catch (err) {
+      if (isConnectionBound(err)) await this.deps.store.recordConnectionBindState(h.connectionId, 'importing').catch(() => false);
+      this.deps.logger.info('[persistent-agents] verification probe not sent', {
+        connectionId: h.connectionId, error: err instanceof ConnectorError ? err.kind : 'unexpected',
+      });
+    }
+    await this.deps.store.clearProbeWindow(h.connectionId).catch(() => undefined);
+    return false;
   }
 
   // -------------------------------------------------------------------------
@@ -331,10 +370,11 @@ export class ConnectionService {
     this.forgetPairing(n.id);
   }
 
-  /** Advances an awaiting_verify swap once its new connection verified (pump → becameVerified). */
+  /** Advances an awaiting_verify swap once its new connection verified (the read-only pull → becameVerified). */
   async onConnectionVerified(connectionId: string): Promise<void> {
     const n = this.deps.store.getConnectionRow(connectionId);
     if (!n || n.swap_state !== 'awaiting_verify') return;
+    if (this.deps.directoryManaged?.(n.agent_id)) return;
     if (!(await this.deps.store.markSwapState(connectionId, 'awaiting_verify', 'fencing'))) return;
     await this.continueSwap(connectionId);
   }
@@ -362,11 +402,13 @@ export class ConnectionService {
     let state = row.swap_state;
 
     if (state === 'fencing') {
-      if (!(await store.fenceSwap(n))) return;
+      // No local outbox to fence any more: the step only moves the persisted state on.
+      if (!(await store.markSwapState(n, 'fencing', 'reconciling'))) return;
       state = 'reconciling';
     }
     if (state === 'reconciling') {
-      if (o !== null) await this.reconcileOld(o);
+      // Nothing to reconcile here: the agent's posts belong to its home thread. The pre-thread sends the old
+      // connection's mailbox still held for the vendor go with it at the revoke; activateSwap settles them.
       if (!(await store.markSwapState(n, 'reconciling', 'revoking_remote'))) return;
       state = 'revoking_remote';
     }
@@ -392,37 +434,6 @@ export class ConnectionService {
       this.deps.pump.kick(n);
       if (current) this.deps.outbox.kick(current.agent_id);
       this.deps.logger.info('[persistent-agents] switch completed', { agentId: current?.agent_id, connectionId: n });
-    }
-  }
-
-  /** Swap step 4: let in-flight sends on o settle, demote the rest to ambiguous, reconcile them. */
-  private async reconcileOld(o: string): Promise<void> {
-    const { store } = this.deps;
-    // Bounded by iterations (not the clock) so a stalled clock can never spin this forever.
-    for (let i = 0; i < SWAP_INFLIGHT_WAIT_MS / 1_000 && store.countInFlight(o) > 0; i++) await this.deps.sleep(1_000);
-    await store.demoteInFlightToAmbiguous(o);
-    for (let round = 0; round < SWAP_RECONCILE_ROUNDS; round++) {
-      const rows = store.listAmbiguous(o, null, 20);
-      if (rows.length === 0) return;
-      const h = this.deps.buildHandle(o);
-      const connector = h ? this.deps.registry.get(h.connectorId) : undefined;
-      if (!h || !connector || !isConnectorCallable(connector.availability(h))) return;
-      const items: ReconcileItem[] = rows.map((r) => ({
-        messageId: r.id, contentHash: r.content_hash ?? '', createdAt: r.created_at, body: r.body,
-        links: parseLinks(r.links_json),
-        kind: r.kind === 'brief' ? 'brief' : 'text',
-      }));
-      try {
-        const results = await connector.reconcile(h, items, items[0].createdAt, { signal: AbortSignal.timeout(30_000) });
-        await store.applyReconcile(o, results, (n) => this.isoIn(outboxBackoffMs(n)));
-      } catch (err) {
-        this.deps.logger.warn('[persistent-agents] swap reconcile round failed', {
-          connectionId: o, error: err instanceof ConnectorError ? err.kind : 'unexpected',
-        });
-      }
-      if (round < SWAP_RECONCILE_ROUNDS - 1 && store.listAmbiguous(o, null, 1).length > 0) {
-        await this.deps.sleep(SWAP_RECONCILE_GAP_MS);
-      }
     }
   }
 
@@ -490,7 +501,7 @@ export class ConnectionService {
     await store.recordRemoteRevoke(connectionId, { ok: false, error: r.error.message, nextAt });
   }
 
-  /** Durable remote-revoke retries (the pump calls this every 30 s). */
+  /** Durable remote-revoke retries (the composition's maintenance tick calls this every 30 s). */
   async runRevokeRetries(): Promise<void> {
     if (this.revokeRetriesRunning) return;
     this.revokeRetriesRunning = true;
@@ -536,12 +547,17 @@ export class ConnectionService {
     await this.deps.store.archiveAgent(agentId);
   }
 
-  /** Allowed iff the current connection's DESCRIPTOR declares the verb (not gated on observation). */
+  /**
+   * Allowed iff the current connection's DESCRIPTOR declares the verb (not gated on observation), and this machine
+   * made the connection: a connection mirrored from the account directory holds no secret and the account carries
+   * no vendor control, so nothing is sent for it.
+   */
   async control(agentId: string, verb: ControlVerb): Promise<void> {
     if (!this.deps.store.getAgentRow(agentId)) throw new AgentNotFoundError(agentId);
     const cur = this.deps.store.getCurrentConnection(agentId);
     if (!cur) throw new AgentNotSendableError('no_connection');
     if (cur.state === 'revoked') throw new AgentNotSendableError('revoked');
+    if (parseRemote(cur.remote_json).directoryMirror === true) throw new ControlNotSupportedError(verb);
     const connector = this.connectorFor(cur.connector_id);
     const declared = parseCapabilities(cur.capabilities_json, connector.definition.capabilities).descriptor.control;
     if (!declared.includes(verb) || !connector.control) throw new ControlNotSupportedError(verb);
@@ -577,6 +593,17 @@ export class ConnectionService {
     this.deps.pump.noteActive(connectionId);
     this.deps.pump.kick(connectionId);
     return r.pairing;
+  }
+
+  /**
+   * A re-pairing the account directory performed (AgentLifecycle.repair): remember its payload like a local
+   * repair's (token and brief dropped), poll the connection actively, and return the payload for the caller.
+   */
+  notePairing(connectionId: string, payload: PairingPayload): PairingPayload {
+    this.rememberPairing(connectionId, payload);
+    this.deps.pump.noteActive(connectionId);
+    this.deps.pump.kick(connectionId);
+    return payload;
   }
 
   /** The remembered payload (token and brief always null) while unexpired. */
@@ -630,8 +657,8 @@ export class ConnectionService {
   }
 
   /**
-   * MUST run after store.requeueInFlightAsAmbiguous(). Aborts creates a crash interrupted and resumes
-   * swaps, acting only on rows of the snapshot that are still in the snapshotted state.
+   * Aborts creates a crash interrupted and resumes swaps, acting only on rows of the snapshot that are still in
+   * the snapshotted state (a directory-managed agent's swap is left to the directory's replace).
    */
   async recoverOnBoot(snapshot: BootSnapshot = this.captureBootState()): Promise<void> {
     const { store } = this.deps;
@@ -649,6 +676,7 @@ export class ConnectionService {
   }
 
   private async resumeSwap(n: ConnectionRow): Promise<void> {
+    if (this.deps.directoryManaged?.(n.agent_id)) return;
     switch (n.swap_state) {
       case 'connecting':
         // A 'connecting' row whose create finished cannot make progress (never written normally): fail it.

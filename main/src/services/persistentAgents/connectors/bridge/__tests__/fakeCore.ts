@@ -301,10 +301,6 @@ export class FakeCore implements ConnectorWiringContext {
       const res = this.applyInboundBatch(connectionId, batch, { expectedRelayEpoch: h.relayEpoch });
       inserted += res.inserted;
       pages += 1;
-      if (!res.fenced && batch.ackToken && connector.acknowledge) {
-        this.trace.push('ack');
-        await connector.acknowledge(this.handle(connectionId), batch.ackToken, { signal });
-      }
       if (!batch.hasMore && !res.fenced) break;
     }
     return { pages, inserted };

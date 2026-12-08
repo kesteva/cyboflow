@@ -23,7 +23,7 @@ function reset(): void {
     systemOpen: false,
     projectOverviewOpen: false,
     agentsEnvOpen: false,
-    agentsEnvAgentId: null,
+    agentsEnvThreadId: null,
   });
 }
 

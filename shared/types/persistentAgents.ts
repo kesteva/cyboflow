@@ -8,9 +8,28 @@
  * Renderer → main secrets: CredentialChoice.secret, AddCredentialInput.secret, RotateCredentialInput.secret.
  * Inbound text is untrusted: render it as escaped plain text only, never as markdown/HTML.
  *
- * Imports nothing but shared/utils/timestamp (no Node, no Electron): the renderer bundles it.
+ * Imports nothing but shared/utils/timestamp and the vendored relay protocol (itself import-free; the only
+ * source of agent-thread wire enums): no Node, no Electron. The renderer bundles it.
  */
 import { parseTimestamp } from '../utils/timestamp';
+import {
+  THREAD_DELIVERY_STATES,
+  THREAD_GAP_REASONS,
+  THREAD_POST_STATES,
+  THREAD_RECORD_KINDS,
+  THREAD_SENDER_KINDS,
+  THREAD_SKIP_REASONS,
+  THREAD_SYSTEM_CODES,
+  type DigestReason,
+  type ThreadGapReason,
+  type ThreadDeliveryState,
+  type ThreadPostState,
+  type ThreadRecordKind,
+  type ThreadSenderKind,
+  type ThreadSkipReason,
+  type ThreadSystemCode,
+  type ThreadSystemView,
+} from './relayProtocol';
 
 // ==== Config gate ===========================================================================
 
@@ -34,9 +53,12 @@ export interface PersistentAgentsStatus {
   running: boolean;
   /** CYBOFLOW_DISABLE_BRIDGE=1. */
   bridgeDisabled: boolean;
+  /** CYBOFLOW_DISABLE_AGENT_THREADS=1: no thread API request is made; reads answer, posts stay pending. */
+  threadsDisabled: boolean;
 }
 export const DISABLED_PERSISTENT_AGENTS_STATUS: PersistentAgentsStatus = {
   devBuild: false, configEnabled: false, enabled: false, killed: false, running: false, bridgeDisabled: false,
+  threadsDisabled: false,
 };
 
 // ==== Code-validated enums (no CHECK in SQL) ================================================
@@ -137,6 +159,8 @@ export const PERSISTENT_AGENTS_ERROR_CODES = [
   'not_signed_in', 'cloud_locked', 'device_revoked', 'other_account', 'not_entitled', 'upgrade_required',
   'rate_limited', 'service_unavailable', 'connection_limit', 'connection_gone', 'conflict',
   'auth_rejected', 'secrets_unavailable', 'credential_undecryptable', 'in_use', 'unknown',
+  // agent threads
+  'thread_deleted', 'thread_not_writable',
 ] as const;
 export type PersistentAgentsErrorCode = (typeof PERSISTENT_AGENTS_ERROR_CODES)[number];
 
@@ -159,7 +183,59 @@ export const PERSISTENT_AGENTS_ERROR_NAMES = {
   credentialUndecryptable: 'CredentialUndecryptableError',
   secretsUnavailable: 'SecretsUnavailableError',
   connector: 'ConnectorError',
+  threadNotWritable: 'ThreadNotWritableError',
 } as const;
+
+// ---- Agent threads (the wire enums come from the vendored relay protocol) -------------------
+
+export {
+  THREAD_DELIVERY_STATES,
+  THREAD_GAP_REASONS,
+  THREAD_POST_STATES,
+  THREAD_RECORD_KINDS,
+  THREAD_SENDER_KINDS,
+  THREAD_SKIP_REASONS,
+  THREAD_SYSTEM_CODES,
+};
+export type {
+  ThreadDeliveryState,
+  ThreadGapReason,
+  ThreadPostState,
+  ThreadRecordKind,
+  ThreadSenderKind,
+  ThreadSkipReason,
+  ThreadSystemCode,
+  ThreadSystemView,
+};
+
+/**
+ * Local display bands of a thread's messages, in order: pre-cut-over rows in their old order, then records
+ * the relay sequenced (by seq), then this machine's pending posts (in insert order).
+ */
+export const THREAD_BAND_LEGACY = 0;
+export const THREAD_BAND_SEQUENCED = 1;
+export const THREAD_BAND_PENDING = 2;
+export const THREAD_BANDS = [THREAD_BAND_LEGACY, THREAD_BAND_SEQUENCED, THREAD_BAND_PENDING] as const;
+export type ThreadBand = (typeof THREAD_BANDS)[number];
+
+/** home = an agent's private 1:1 thread (its id is the agent id); group = any other thread. */
+export const THREAD_KINDS = ['home', 'group'] as const;
+export type ThreadKind = (typeof THREAD_KINDS)[number];
+
+/** persistent_agents.directory_state: how this machine's agent row relates to the account directory. */
+export const AGENT_DIRECTORY_STATES = ['local', 'registered', 'handle_conflict', 'adopted'] as const;
+export type AgentDirectoryState = (typeof AGENT_DIRECTORY_STATES)[number];
+
+/** persistent_agent_thread_ranges.kind: a seq range this machine holds, or a closed gap a page reported. */
+export const THREAD_RANGE_KINDS = ['held', 'gap'] as const;
+export type ThreadRangeKind = (typeof THREAD_RANGE_KINDS)[number];
+
+/**
+ * persistent_agent_delete_ledger.state: not yet accepted, accepted (bound known), finished everywhere, or refused by
+ * cyboflow cloud as malformed (the delete did NOT happen; it is never re-sent on its own, the user issues it again).
+ */
+export const DELETE_LEDGER_STATES = ['unsent', 'pending', 'done', 'refused'] as const;
+export type DeleteLedgerState = (typeof DELETE_LEDGER_STATES)[number];
 
 /** Narrow an unknown DB/wire value to a code-validated enum. */
 export function isOneOf<T extends string>(values: readonly T[], v: unknown): v is T {
@@ -184,6 +260,15 @@ export const BRIDGE_STALE_AFTER_MS = 24 * 3_600_000;     // > 24 h with no inbou
 export const PERSISTENT_AGENT_PAIRING_TTL_MS = 10 * 60_000;
 /** Shown expiry = issue time + PAIRING_TTL − this, so the UI never shows a code the server already expired. */
 export const PAIRING_DISPLAY_SAFETY_MS = 5_000;
+/** Equal to relayProtocol.ts THREAD_MESSAGE_MAX_BYTES (asserted by a shared test): body plus links. */
+export const PERSISTENT_AGENT_MAX_THREAD_MESSAGE_BYTES = 61_440;
+/** Equal to relayProtocol.ts THREAD_MEMBERS_MAX (asserted by a shared test). */
+export const PERSISTENT_AGENT_MAX_THREAD_MEMBERS = 8;
+/** Equal to relayProtocol.ts TURN_LIMIT_DEFAULT / TURN_LIMIT_MAX (asserted by a shared test). */
+export const DEFAULT_AUTO_TURN_LIMIT = 6;
+export const MAX_AUTO_TURN_LIMIT = 20;
+/** First page of a thread's history; equal to relayProtocol.ts THREADS_PAGE_DEFAULT_LIMIT (asserted). */
+export const THREAD_HISTORY_PAGE = 50;
 
 // ==== Connector descriptor & availability ==================================================
 
@@ -334,6 +419,12 @@ export interface ConnectionView {
   credential: { id: string; label: string; fingerprint: string; state: VendorCredentialState } | null;
   /** Non-secret Bridge endpoints for display/copy (never the token). */
   endpoints: { mcpUrl: string | null; httpBase: string | null } | null;
+  /**
+   * Another computer of the account made this connection; this one only mirrors what the account reports. Pairing
+   * details, Reconnect, Disconnect and verify still work from here (they are account operations); Stop does not
+   * (no vendor control goes through the account), so it is not offered.
+   */
+  mirrored: boolean;
   pairedClient: PairedClientView | null;
   /** Live: `connector.describeFacts(handle)` when the connector implements it (the Bridge does), else the
    *  facts stored by the last connect/verify (`verify_json`), else []. Ordered; render top to bottom. */
@@ -356,6 +447,8 @@ export interface PendingSwitchView {
   connectionId: string;
   swapState: SwapState;
   startedAt: string;
+  /** Why the switch waits, in the user's words (null: waiting for the new connection to verify, or nothing). */
+  waiting: string | null;
   connection: ConnectionView;
 }
 
@@ -377,9 +470,132 @@ export interface AgentView {
   /** Non-current connections with remote_revoke_state 'gave_up', or 'pending' with
    *  remote_revoke_attempts >= REVOKE_SURFACE_AFTER; oldest first. [] normally. */
   retiredConnections: RetiredConnectionView[];
+  /**
+   * Why this agent needs a new handle ("Rename to use"); never renamed automatically.
+   * - 'handle_conflict': another agent in the account already holds the handle this agent asked for, so the account
+   *   keeps it under a stand-in handle. Renaming goes to the account, for every computer.
+   * - 'local_placeholder': the account's handle (`accountHandle`) is fine, but another agent on this computer
+   *   already uses it, so here it works under a stand-in. Renaming stays on this computer.
+   */
+  registration: 'ok' | 'handle_conflict' | 'local_placeholder';
+  /** The agent's handle in the account; null before it is registered. */
+  accountHandle: string | null;
+  /** Adopted from another computer of the account: no pairing here, its connection is a read-only mirror. */
+  adopted: boolean;
 }
 
 export interface LinkView { url: string; domain: string }
+
+/**
+ * The receipt line of a user message ("Picked up by 2 of 3"): `of` counts the members the message went to, leaving
+ * out the skipped ones (disconnected, removed, archived, deleted, rejected, unreadable); `pickedUp` counts those whose
+ * vendor picked it up (picked up, accepted or declined).
+ */
+export interface AgentThreadReceiptView {
+  pickedUp: number;
+  of: number;
+  /** Members the message was not handed to (state skipped), left out of `of`. */
+  skipped: number;
+}
+
+/**
+ * A digest system record (held messages released when the next round opened, or the last messages shared with a
+ * member who joined): one part of it, linked to the records it folds.
+ */
+export interface AgentThreadDigestView {
+  reason: DigestReason;
+  /** The round the digest opened (held, continue) or was written in (join). */
+  round: number;
+  /** The records this part folds, in thread order. */
+  recordIds: string[];
+  /** The local message id of each folded record this machine holds (null where it has not fetched it). */
+  messageIds: Array<string | null>;
+  /** Join digest: the member it went to; else null. */
+  forAgentId: string | null;
+  part: number;
+  parts: number;
+  /** "3 held messages released", or for a join digest "Shared the last 3 messages with a new member" (fixed text). */
+  label: string;
+}
+
+/** Who wrote a thread record (sender.kind is authoritative: only 'user' is the user). */
+export interface AgentThreadSenderView {
+  kind: ThreadSenderKind;
+  /** The agent for kind 'agent' (also on a record the user moved: its original author); else null. */
+  agentId: string | null;
+  /** The agent's local handle and name when this machine has its row; else null. */
+  handle: string | null;
+  displayName: string | null;
+}
+
+/** One record going to one member (a receipt is a delivery state, never a message). */
+export interface AgentThreadDeliveryView {
+  agentId: string;
+  state: ThreadDeliveryState;
+  /** Set when state is 'skipped'. */
+  reason: ThreadSkipReason | null;
+  /** An addressed delivery wakes the vendor; a context delivery does not. */
+  addressed: boolean;
+  /** ISO: when the state last changed (relay clock); null when unknown. */
+  at: string | null;
+}
+
+export interface AgentThreadMemberView {
+  agentId: string;
+  /** null when this machine has no row for the agent yet. */
+  handle: string | null;
+  displayName: string | null;
+  vendor: PersistentAgentVendor | null;
+  joinedSeq: number;
+}
+
+export interface AgentThreadRoundView {
+  round: number;
+  autoUsed: number;
+  limit: number;
+  paused: boolean;
+  heldCount: number;
+}
+
+/**
+ * A clear or delete of a thread issued on this computer that has not finished, or that cyboflow cloud refused (the
+ * newest one issued for the thread decides). Absent (null on the summary) once it finished.
+ */
+export interface AgentThreadDeleteStatusView {
+  action: 'clear' | 'delete';
+  /** pending: issued here and not finished yet (it may not have reached cyboflow cloud); refused: nothing was deleted. */
+  state: 'pending' | 'refused';
+  /** Why it has not finished yet (the last try failed) or why it was refused; fixed text. null while it simply runs. */
+  reason: string | null;
+}
+
+/** One thread as the rail and the header show it (main → renderer). */
+export interface AgentThreadSummaryView {
+  id: string;
+  kind: ThreadKind;
+  /** null on a home thread: show the agent's display name. */
+  title: string | null;
+  /** The agent of a home thread; null on a group thread. */
+  homeAgentId: string | null;
+  members: AgentThreadMemberView[];
+  unreadCount: number;
+  /** ISO time of the newest record; null for an empty thread. */
+  lastRecordAt: string | null;
+  round: AgentThreadRoundView;
+  archived: boolean;
+  /** A delete is in progress on the relay; posts are refused. */
+  deleting: boolean;
+  /** A clear or delete issued here that has not finished, or was refused (see AgentThreadDeleteStatusView). */
+  deleteStatus: AgentThreadDeleteStatusView | null;
+  /** ISO: the thread was deleted everywhere; its row is kept for pending posts that failed with it. */
+  deletedAt: string | null;
+  /** The thread has history the account does not hold ("Earlier messages were not kept in your account"). */
+  earlierNotKept: boolean;
+  /** Kept after a server restore although the account no longer has it ("not in your account"). */
+  notInAccount: boolean;
+  /** Belongs to an account other than the signed-in one (paused, read-only). */
+  otherAccount: boolean;
+}
 
 export interface ThreadMessageView {
   id: string;
@@ -406,10 +622,101 @@ export interface ThreadMessageView {
   remoteAck: 'acked' | 'declined' | null;
   // inbound only:
   readAt: string | null;
+  // ---- agent threads (pre-cut-over rows fill these from their legacy columns) ----
+  /** The thread this message belongs to (a home thread's id is its agent's id). */
+  threadId: string;
+  /** The relay record id once sequenced; null for pre-cut-over rows and pending posts. */
+  recordId: string | null;
+  band: ThreadBand;
+  /** Sort key decided in main (threadOrderKey): compare as strings, ascending = oldest first. */
+  orderKey: string;
+  /** Position once sequenced; null otherwise. */
+  epoch: number | null;
+  seq: number | null;
+  sender: AgentThreadSenderView;
+  /** Who the record addresses: everyone, or the listed agents (none = nobody). */
+  addressed: { all: boolean; agentIds: string[] };
+  /** This machine's own post: pending / posted / failed / outcome_unknown; null for anything else. */
+  postState: ThreadPostState | null;
+  /** Per-member deliveries ([] for pre-cut-over rows and records whose deliveries are not synced). */
+  deliveries: AgentThreadDeliveryView[];
+  /** Stored but not forwarded (the thread paused on its turn limit). */
+  held: boolean;
+  /** Held, then released in a digest when the next round opened (no member's copy is still held). */
+  digested: boolean;
+  /** The receipt line of a user message with deliveries; null for anything else. */
+  receipt: AgentThreadReceiptView | null;
+  /** Present on a digest system record. */
+  digest: AgentThreadDigestView | null;
+  /**
+   * "Move to thread…": for an agent's message in its own home thread that the account still holds, the group threads
+   * of this account the agent is a current member of (where the user can move it); [] for anything else.
+   */
+  moveTargetThreadIds: string[];
+  /** Present on system records. */
+  systemCode: ThreadSystemCode | null;
+  system: ThreadSystemView | null;
+  /** The user moved this agent message here from the agent's private thread. */
+  movedByUser: boolean;
+  /** ISO content expiry on the relay; null = kept until deleted (or a local-only row). */
+  expiresAt: string | null;
+  /** Left behind by a server restore: only this machine has it. */
+  notInAccount: boolean;
 }
 
-/** Messages oldest → newest; `before` (a message id) pages backwards. */
-export interface ThreadPage { agentId: string; messages: ThreadMessageView[]; hasMore: boolean }
+/**
+ * Whether a thread can be posted to and synced now, from this machine:
+ * - ready: signed in to the thread's account, threads running;
+ * - paused: threads are switched off (on this computer or on the server), or the service cannot be reached;
+ * - not_signed_in: nobody is signed in to cyboflow cloud (posts wait);
+ * - other_account: the thread belongs to another account than the signed-in one (read-only; posts wait);
+ * - awaiting_cutover: a home thread whose agent's connection has not moved onto agent threads yet (posts wait for it).
+ */
+export const AGENT_THREAD_STATUSES = ['ready', 'paused', 'not_signed_in', 'other_account', 'awaiting_cutover'] as const;
+export type AgentThreadStatus = (typeof AGENT_THREAD_STATUSES)[number];
+
+/**
+ * A closed run of positions the account no longer holds in a thread: `deleted` (cleared or deleted), `expired` (not
+ * kept past 7 days) or `unreadable`. The renderer shows it as one row between the messages that surround it.
+ */
+export interface ThreadGapView {
+  fromSeq: number;
+  toSeq: number;
+  reason: ThreadGapReason;
+}
+
+/**
+ * Messages oldest → newest; `before` (a message id or an order key) pages backwards. agentId is the home
+ * thread's agent (a home thread's id is its agent's id; a group thread carries its own id here);
+ * earlierNotKept is true when the account no longer holds older history.
+ */
+export interface ThreadPage {
+  agentId: string;
+  threadId: string;
+  messages: ThreadMessageView[];
+  hasMore: boolean;
+  earlierNotKept: boolean;
+  /** Absent only on pages built before threads were wired (tests, fixtures). */
+  status?: AgentThreadStatus;
+  /** The thread's closed gaps, ascending (the whole thread, not only this page). Absent on pages built before gaps. */
+  gaps?: ThreadGapView[];
+}
+
+/** loadOlder: what one older page brought. */
+export interface ThreadLoadOlderResult {
+  outcome: 'loaded' | 'complete' | 'paused' | 'failed';
+  added: number;
+  hasMore: boolean;
+  earlierNotKept: boolean;
+}
+
+/** The account-wide state of agent threads on this machine. */
+export interface AgentThreadsStatusView {
+  /** off = persistent agents not running; killed = the agent-threads kill switch; else as AgentThreadStatus. */
+  state: 'off' | 'killed' | 'not_signed_in' | 'paused' | 'ready';
+  /** The signed-in account (null when signed out). */
+  account: { origin: string; accountId: string } | null;
+}
 
 export interface ActivityView {
   id: string; connectionId: string; remoteScope: string | null; type: ActivityType;
@@ -442,8 +749,102 @@ export interface ConnectorView { definition: ConnectorDefinition; availability: 
 
 // ==== Router inputs that are also facade inputs ============================================
 
-export interface GetThreadInput { agentId: string; before?: string; limit: number }
-export interface SendInput { agentId: string; text: string; links?: string[] }
+/** "Rename to use": the handle an agent uses for its `cf/<handle>/` branch prefix. */
+export interface RenameAgentInput { agentId: string; handle: string }
+/** A thread is named by threadId; agentId names an agent's home thread (its id is the agent id). One is required. */
+export interface ThreadRef { threadId?: string; agentId?: string }
+export interface GetThreadInput extends ThreadRef { before?: string; limit: number }
+export interface SendInput extends ThreadRef { text: string; links?: string[]; mentions?: string[] }
+export interface MarkReadInput extends ThreadRef { upTo?: string }
+/**
+ * The version of the group-membership disclosure the create and add dialogs show (their text lives in the renderer):
+ * every message in a group thread, other agents' replies included, goes to each member's vendor, and agents can be
+ * influenced by each other's text. Creating a thread of several agents, or adding a member, is accepted only with
+ * acknowledgedGroupDisclosureVersion equal to it; raise it whenever what the dialogs disclose changes.
+ */
+export const GROUP_THREAD_DISCLOSURE_VERSION = 1;
+/**
+ * Create a thread on cyboflow cloud; threadId (a client-minted `th_` id) repeats an earlier create instead. Several
+ * members need acknowledgedGroupDisclosureVersion = GROUP_THREAD_DISCLOSURE_VERSION.
+ */
+export interface AgentThreadCreateInput {
+  memberAgentIds: string[];
+  title: string;
+  turnLimit?: number;
+  threadId?: string;
+  acknowledgedGroupDisclosureVersion?: number;
+}
+/** What a member who joins gets: a digest of the last 20 messages, or nothing. */
+export const THREAD_JOIN_SHARE_OPTIONS = ['last20', 'none'] as const;
+export type ThreadJoinShare = (typeof THREAD_JOIN_SHARE_OPTIONS)[number];
+/** Add a member to a group thread (needs the group disclosure acknowledged). */
+export interface AgentThreadAddMemberInput {
+  threadId: string;
+  agentId: string;
+  share: ThreadJoinShare;
+  acknowledgedGroupDisclosureVersion: number;
+}
+/** Remove a member from a group thread (a thread keeps at least one). */
+export interface AgentThreadRemoveMemberInput { threadId: string; agentId: string }
+/**
+ * "Move to thread…": an agent's message in its home thread (messageId, a local message id) into a group
+ * thread the agent is a current member of, addressing only `mentions` (agent ids of the target's current members;
+ * none = nobody). Cyboflow cloud appends one new record there, sent by the agent and marked moved by the user; the
+ * message stays in the home thread. Moving opens a round in the target.
+ */
+export interface AgentThreadMoveInput { messageId: string; threadId: string; mentions: string[] }
+/**
+ * Continue a paused thread: opens the next round, releasing what was held as a digest. continued is false (and no
+ * request is made) when this machine shows the thread neither paused nor holding anything.
+ */
+export interface AgentThreadContinueOutcome {
+  continued: boolean;
+  round: AgentThreadRoundView;
+  /** How many held messages the digest released. */
+  released: number;
+}
+/** Rename (not a home thread), archive or restore, or set the turn limit; at least one field. */
+export interface AgentThreadUpdateInput { threadId: string; title?: string; archived?: boolean; turnLimit?: number }
+/**
+ * "Delete thread everywhere" (action 'delete') or "Clear" for an agent's home thread (action 'clear'). state is the
+ * delete ledger's: unsent = recorded here, not accepted yet (it keeps being sent); pending = accepted, running;
+ * done = finished everywhere; refused = cyboflow cloud refused it, nothing was deleted (the UI says so and offers
+ * to delete again).
+ */
+export interface AgentThreadDeleteOutcome { opId: string; action: 'clear' | 'delete'; state: DeleteLedgerState }
+/**
+ * The version of the history-option disclosure the enable dialog shows (its text lives in the renderer). Switching
+ * the option on is accepted only with acknowledgedDisclosureVersion equal to it; raise it whenever what the dialog
+ * discloses changes.
+ */
+export const HISTORY_DISCLOSURE_VERSION = 3;
+/** The account's history option as this machine knows it (Settings → Integrations). */
+export interface AgentThreadsHistoryView {
+  /** False until this machine has the account's state (never synced, or signed out): the numbers are then 0. */
+  known: boolean;
+  /** On: records written from now on are kept until deleted. Off: they expire after 7 days. */
+  enabled: boolean;
+  /** Body and link bytes of the records the account keeps. */
+  keptBytes: number;
+  quotaBytes: number;
+  /** keptBytes reached quotaBytes: new records get a 7-day expiry ("history full"). */
+  historyFull: boolean;
+  /** The account's store is full: new messages are refused until space is freed. */
+  storeFull: boolean;
+  historyGeneration: number | null;
+  /** A "Delete history in my account" issued here has not finished yet. */
+  deletePending: boolean;
+  /** Why that pending delete has not finished yet (its last try failed); fixed text. null while it simply runs. */
+  deleteReason: string | null;
+  /**
+   * The last "Delete history in my account" issued here was refused by cyboflow cloud: nothing was deleted. The UI
+   * says the delete did not happen and offers it again (a new delete).
+   */
+  deleteRefused: boolean;
+  /** HISTORY_DISCLOSURE_VERSION, for the enable dialog to acknowledge. */
+  disclosureVersion: number;
+}
+export interface SetHistoryInput { enabled: boolean; acknowledgedDisclosureVersion?: number }
 export interface AddCredentialInput { vendor: VendorCredentialVendor; label: string; secret: string }
 export interface RotateCredentialInput { id: string; secret: string }
 
@@ -474,6 +875,14 @@ export type DisconnectResult = PersistentAgentsResult<{
   offerForgetCredentialId: string | null;
 }>;
 export type OkResult = PersistentAgentsResult;
+export type CreateThreadResult = PersistentAgentsResult<{ threadId: string }>;
+export type DeleteThreadResult = PersistentAgentsResult<AgentThreadDeleteOutcome>;
+export type ContinueThreadResult = PersistentAgentsResult<AgentThreadContinueOutcome>;
+/** The record the move appended in the target thread. */
+/** recordId is null when the move was taken earlier and its record is no longer held (a repeat after a lost answer). */
+export type MoveToThreadResult = PersistentAgentsResult<{ threadId: string; recordId: string | null }>;
+export type HistoryResult = PersistentAgentsResult<{ history: AgentThreadsHistoryView }>;
+export type DeleteHistoryResult = PersistentAgentsResult<{ opId: string; state: DeleteLedgerState }>;
 export type CredentialMutationResult = PersistentAgentsResult<{ credential: CredentialView }>;
 /** Without `detach`, a referenced key fails with error 'in_use' + referencedBy. */
 export type ForgetCredentialResult = PersistentAgentsResult;
@@ -481,12 +890,16 @@ export type ForgetCredentialResult = PersistentAgentsResult;
 // ==== Events (signals; the renderer re-queries) ============================================
 
 export interface PersistentAgentsChangedEvent {
-  kind: 'agents' | 'connection' | 'unread' | 'credentials' | 'status';
+  /** threads = the thread list changed; history = the account's history option, size or quota changed. */
+  kind: 'agents' | 'connection' | 'unread' | 'credentials' | 'status' | 'threads' | 'history';
   agentId: string | null;
 }
 export interface PersistentAgentThreadEvent {
+  /** The agent (for a home thread: the agent whose thread it is). */
   agentId: string;
-  kind: 'messages' | 'receipts' | 'read' | 'activity' | 'usage' | 'connection';
+  /** The thread; absent on events of the pre-thread message table (there the thread is the agent's). */
+  threadId?: string;
+  kind: 'messages' | 'receipts' | 'read' | 'activity' | 'usage' | 'connection' | 'deliveries' | 'members' | 'thread';
   messageIds: string[];
 }
 
@@ -653,6 +1066,31 @@ export function deriveHealth(c: HealthInput, now: Date): HealthView {
   if (age <= HEALTH_AMBER_MAX_AGE_MS) return view('amber', connected);
   if (c.kind === 'bridge') return view('neutral', staleCopy, staleBanner);
   return view('amber', connected);
+}
+
+// ---- Thread order keys ----------------------------------------------------------------------
+
+const ORDER_KEY_DIGITS = 16;
+
+function orderKeyPart(n: number): string {
+  const v = Number.isSafeInteger(n) && n >= 0 ? n : 0;
+  return String(v).padStart(ORDER_KEY_DIGITS, '0');
+}
+
+/**
+ * The display sort key of a thread message, compared as a string: band first (pre-cut-over rows, then
+ * sequenced records, then pending posts), then the position inside the band (old order, seq, insert order),
+ * then the epoch (a record a restore left behind sorts just before a newer one that reuses its seq). No
+ * clock is involved. Negative or non-integer parts count as 0.
+ *
+ * `after` > 0 places a row right AFTER the sequenced record whose key the first three parts spell: a post
+ * that stopped (failed, or outcome unknown) keeps the place it had, so it is keyed in the sequenced band
+ * with the position it followed and its insert order as `after` (a longer key with the same prefix sorts
+ * after it, and before the next position).
+ */
+export function threadOrderKey(band: ThreadBand, position: number, epoch: number | null = null, after = 0): string {
+  const key = `${band}:${orderKeyPart(position)}:${orderKeyPart(epoch ?? 0)}`;
+  return after > 0 ? `${key}:${orderKeyPart(after)}` : key;
 }
 
 // ---- Send labels (never a "read"/"seen"/"delivered" state) ---------------------------------

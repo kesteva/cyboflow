@@ -16,6 +16,27 @@ export type AgentViewT = RO['persistentAgents']['listAgents'][number];
 export type ConnectionViewT = NonNullable<AgentViewT['connection']>;
 export type ThreadPageT = RO['persistentAgents']['getThread'];
 export type ThreadMessage = ThreadPageT['messages'][number];
+export type ThreadGapT = NonNullable<ThreadPageT['gaps']>[number];
+/** One thread as the rail and the header show it (a home thread's id is its agent's id). */
+export type ThreadSummaryT = RO['persistentAgents']['listThreads'][number];
+export type ThreadMemberT = ThreadSummaryT['members'][number];
+export type ThreadRoundT = ThreadSummaryT['round'];
+/** One record going to one member: receipts are delivery states, never messages. */
+export type DeliveryT = ThreadMessage['deliveries'][number];
+export type ThreadSenderT = ThreadMessage['sender'];
+/** ready / paused / not_signed_in / other_account; absent on pages built before threads were wired. */
+export type ThreadStatusT = NonNullable<ThreadPageT['status']>;
+export type ThreadsStatusT = RO['persistentAgents']['threadsStatus'];
+export type HistoryStateT = RO['persistentAgents']['historyState'];
+export type LoadOlderResultT = RO['persistentAgents']['loadOlder'];
+export type CreateThreadInputT = RI['persistentAgents']['createThread'];
+export type AddThreadMemberInputT = RI['persistentAgents']['addThreadMember'];
+export type RemoveThreadMemberInputT = RI['persistentAgents']['removeThreadMember'];
+export type CreateThreadResultT = RO['persistentAgents']['createThread'];
+export type DeleteThreadResultT = RO['persistentAgents']['deleteThread'];
+export type ContinueThreadResultT = RO['persistentAgents']['continueThread'];
+export type MoveToThreadInputT = RI['persistentAgents']['moveToThread'];
+export type MoveToThreadResultT = RO['persistentAgents']['moveToThread'];
 export type ConnectInputT = RI['persistentAgents']['connect'];
 export type ConnectionInputT = ConnectInputT['connection'];
 export type RetiredConnectionViewT = AgentViewT['retiredConnections'][number];

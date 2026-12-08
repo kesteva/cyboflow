@@ -1,10 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { computeBackoffMs } from '../../../../cloud/backoff';
 import {
-  encodeAckToken,
   encodeBridgeCursor,
   isValidRedirectHost,
-  parseAckToken,
   parseBridgeCursor,
   parseBridgeRemote,
   sanitizeClientName,
@@ -173,13 +171,6 @@ describe('bridgeRemote', () => {
     expect(parseBridgeCursor('42')).toEqual({ cursor: { epoch: 0, seq: 0 }, malformed: true });
     expect(parseBridgeCursor('bridge:v1:x:1')).toEqual({ cursor: { epoch: 0, seq: 0 }, malformed: true });
     expect(encodeBridgeCursor({ epoch: 3, seq: 9 })).toBe('bridge:v1:3:9');
-  });
-
-  it('ack token round-trips and rejects malformed values', () => {
-    expect(parseAckToken(encodeAckToken({ epoch: 5, upTo: 7 }))).toEqual({ epoch: 5, upTo: 7 });
-    expect(parseAckToken('bridge-ack:v1:5:0')).toBeNull();
-    expect(parseAckToken('nonsense')).toBeNull();
-    expect(parseAckToken(42)).toBeNull();
   });
 
   it('sanitizeClientName strips bidi overrides, zero-width and C0/C1 controls', () => {

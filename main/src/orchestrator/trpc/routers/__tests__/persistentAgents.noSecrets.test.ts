@@ -266,7 +266,7 @@ describe('cyboflow.persistentAgents: secrets never appear', () => {
     expect(sinks).not.toContain(ROTATED_SECRET);
     expect(sinks).not.toMatch(/cbh_/);
     // The database holds the key only as ciphertext and never holds a one-time token.
-    const stored = ['vendor_credentials', 'persistent_agents', 'persistent_agent_connections', 'persistent_agent_messages', 'persistent_agent_events']
+    const stored = ['vendor_credentials', 'persistent_agents', 'persistent_agent_connections', 'persistent_agent_thread_messages', 'persistent_agent_events']
       .map((t) => JSON.stringify(raw.prepare(`SELECT * FROM ${t}`).all()))
       .join('\n');
     expect(stored).not.toContain(SECRET);

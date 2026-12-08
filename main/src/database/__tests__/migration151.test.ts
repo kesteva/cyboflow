@@ -203,7 +203,9 @@ describe('migration 151 — persistent agents', () => {
       const names = (svc.getDb().prepare(`SELECT name FROM sqlite_master WHERE type = 'table'`).all() as Array<{
         name: string;
       }>).map((r) => r.name);
-      expect(names).toEqual(expect.arrayContaining(TABLES));
+      // Migration 157 (the agent-thread cut-over) drops the pre-thread message table after copying it.
+      expect(names).toEqual(expect.arrayContaining(TABLES.filter((t) => t !== 'persistent_agent_messages')));
+      expect(names).not.toContain('persistent_agent_messages');
     } finally {
       try { svc?.close(); } catch { /* already closed */ }
       rmSync(dir, { recursive: true, force: true });

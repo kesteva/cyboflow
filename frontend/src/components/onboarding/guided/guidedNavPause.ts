@@ -26,7 +26,7 @@ const WATCHED: ReadonlyArray<keyof NavigationState> = [
   'verifyQueueOpen',
   'systemOpen',
   'agentsEnvOpen',
-  'agentsEnvAgentId',
+  'agentsEnvThreadId',
   'projectOverviewOpen',
   'wizardOpts',
 ];

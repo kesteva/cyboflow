@@ -27,12 +27,12 @@ const connState = (id: string): string =>
 const credState = (id: string): string =>
   (h.raw.prepare('SELECT state FROM vendor_credentials WHERE id = ?').get(id) as { state: string }).state;
 
-/** One pull of a connection through the real store, like the pump does. */
+/** One read-only pull of a connection through the real store, like the read-only pull does. */
 async function pullOnce(fake: FakeConnector, connectionId: string): Promise<void> {
   const handle = h.buildHandle(connectionId);
   if (!handle) throw new Error('no handle');
   const batch = await fake.connector.pull(handle, handle.inboundCursor, { signal: new AbortController().signal });
-  await h.store.applyInboundBatch(connectionId, batch, { expectedRelayEpoch: handle.relayEpoch });
+  await h.store.applyLegacyPull(connectionId, batch, { expectedRelayEpoch: handle.relayEpoch });
 }
 
 describe('CredentialService', () => {
@@ -72,7 +72,7 @@ describe('CredentialService', () => {
     await h.credentials.rotate({ id: credentialId, secret: 'sk-ant-NEW-KEY-654321' });
     const row = h.raw.prepare('SELECT id, inbound_cursor, is_current FROM persistent_agent_connections WHERE agent_id = ?').all(agentId);
     expect(row).toEqual([{ id: connectionId, inbound_cursor: 'c-7', is_current: 1 }]);
-    expect(h.store.getThreadPage(agentId, null, 10).rows).toHaveLength(1);
+    expect(h.store.getThreadMessagePage(agentId, null, 10).rows).toHaveLength(1);
     expect(await h.credentials.secret(credentialId)).toBe('sk-ant-NEW-KEY-654321');
   });
 

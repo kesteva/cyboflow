@@ -1,6 +1,7 @@
 /**
- * persistentAgentsComposition: boot gating, boot order (requeue before the first pull), the live config
- * toggle (off → on restarts pump, outbox and connector wiring), quit stop, and the wiring context.
+ * persistentAgentsComposition: boot gating, the thread workers (feed, post outbox, directory registration) wired
+ * to the connector wiring's thread transport, the live config toggle (off → on restarts the workers and the
+ * connector wiring), quit stop, and the wiring context.
  */
 import { describe, it, expect, vi, beforeEach, afterEach, type Mock } from 'vitest';
 import { EventEmitter } from 'node:events';
@@ -17,11 +18,16 @@ import {
   persistentAgentEvents,
   PERSISTENT_AGENTS_CHANNEL,
 } from '../orchestrator/persistentAgentsBridge';
-import { PERSISTENT_AGENTS_KILL_SWITCH_ENV } from '../services/persistentAgents/flags';
+import { PERSISTENT_AGENTS_KILL_SWITCH_ENV, THREADS_KILL_SWITCH_ENV, isThreadsKilled } from '../services/persistentAgents/flags';
 import type { ConnectorWiringContext } from '../services/persistentAgents/connectorContract';
 import type { PersistentAgentsChangedEvent } from '../../../shared/types/persistentAgents';
 import { BRIDGE_DESCRIPTOR } from '../../../shared/types/__tests__/persistentAgentsFixtures';
-import { createFakeConnector, makeLogger, makeTestDb, type FakeConnector } from '../services/persistentAgents/__tests__/fakeConnector';
+import { createFakeConnector, makeLogger, type FakeConnector } from '../services/persistentAgents/__tests__/fakeConnector';
+import { makeThreadsTestDb } from '../services/persistentAgents/__tests__/threadsFixtures';
+import { FakeThreadsRelay, type FakeThreadsDevice } from '../services/persistentAgents/connectors/bridge/__tests__/fakeThreadsRelay';
+import { AGENT_A, registerAgents } from '../services/persistentAgents/threads/__tests__/threadsHarness';
+import { THREADS_ERROR_CODES } from '../services/persistentAgents/threadsContract';
+import { PersistentAgentStore } from '../orchestrator/persistentAgents/persistentAgentStore';
 
 const NOW = '2026-10-07T12:00:00.000Z';
 
@@ -47,6 +53,8 @@ let wiringCalls: string[];
 let ctxSeen: ConnectorWiringContext | null;
 let decrypt: Mock;
 let encrypt: Mock;
+let relay: FakeThreadsRelay;
+let device: FakeThreadsDevice;
 const comps: PersistentAgentsComposition[] = [];
 
 function compose(over: Partial<PersistentAgentsCompositionDeps> = {}): PersistentAgentsComposition {
@@ -61,14 +69,13 @@ function seedRows(): void {
   ins(`INSERT INTO persistent_agent_connections (id, agent_id, kind, connector_id, connector_version, transport, state, capabilities_json, is_current, remote_id, relay_epoch, created_at, updated_at, verified_at)
        VALUES ('c1', 'a1', 'bridge', 'bridge', 1, 'relay-mcp', 'verified', ?, 1, 'r1', 1, ?, ?, ?)`,
   JSON.stringify({ descriptor: BRIDGE_DESCRIPTOR, descriptorVersion: 1, observed: {} }), NOW, NOW, NOW);
-  ins(`INSERT INTO persistent_agent_messages (id, agent_id, connection_id, direction, author, kind, body, links_json, send_state, send_attempts, claim_generation, created_at, updated_at)
-       VALUES ('m1', 'a1', 'c1', 'out', 'user', 'text', 'hi', '[]', 'in_flight', 1, 1, ?, ?)`, NOW, NOW);
 }
-const sendState = (id: string): string => (raw.prepare('SELECT send_state AS s FROM persistent_agent_messages WHERE id = ?').get(id) as { s: string }).s;
 
 beforeEach(() => {
-  const t = makeTestDb();
+  const t = makeThreadsTestDb();
   raw = t.raw;
+  relay = new FakeThreadsRelay({ nowMs: Date.now() });
+  device = relay.device({ deviceId: 'dev_composition' });
   config = new FakeConfig();
   fake = createFakeConnector();
   wiringCalls = [];
@@ -87,7 +94,7 @@ beforeEach(() => {
     wireConnectors: (ctx) => {
       ctxSeen = ctx;
       ctx.register(fake.registration);
-      return { start: () => { wiringCalls.push('start'); }, stop: () => { wiringCalls.push('stop'); } };
+      return { start: () => { wiringCalls.push('start'); }, stop: () => { wiringCalls.push('stop'); }, threads: device };
     },
   };
 });
@@ -95,6 +102,7 @@ beforeEach(() => {
 afterEach(() => {
   for (const c of comps.splice(0)) c.stop();
   delete process.env[PERSISTENT_AGENTS_KILL_SWITCH_ENV];
+  delete process.env[THREADS_KILL_SWITCH_ENV];
   _resetPersistentAgentsFacadeForTesting();
   vi.useRealTimers();
   raw.close();
@@ -116,23 +124,30 @@ describe('composePersistentAgents', () => {
     c.start();
     expect(vi.getTimerCount()).toBe(0);
     expect(wiringCalls).toEqual([]);
-    expect(sendState('m1')).toBe('in_flight');
+    expect(relay.requests).toEqual([]);
     expect(c.service.status()).toMatchObject({ devBuild: true, configEnabled: false, enabled: false, running: false });
   });
 
-  it('running → in-flight sends are requeued before the first pull', async () => {
-    vi.useFakeTimers({ now: new Date(NOW) });
+  it('running boots the feed, the post outbox and the wiring, and never pulls a mailbox', async () => {
     seedRows();
-    const statesAtPull: string[] = [];
-    const pull = fake.connector.pull.bind(fake.connector);
-    fake.connector.pull = async (h, cursor, o) => { statesAtPull.push(sendState('m1')); return pull(h, cursor, o); };
     const c = compose();
     c.start();
     expect(wiringCalls).toEqual(['start']);
-    await vi.advanceTimersByTimeAsync(6_000);
-    expect(statesAtPull.length).toBeGreaterThan(0);
-    expect(statesAtPull[0]).not.toBe('in_flight');
+    expect(c.threads).not.toBeNull();
+    await vi.waitFor(() => expect(relay.requests.some((r) => r.route === 'getSnapshot')).toBe(true));
+    expect(fake.calls.filter((x) => x.method === 'pull')).toEqual([]);
     expect(decrypt).not.toHaveBeenCalled();
+  });
+
+  it('an applied feed run kicks the delete runner: a delete in the ledger is sent', async () => {
+    const c = compose();
+    expect(c.threads?.deletes).toBeDefined();
+    const identity = { origin: relay.origin, accountId: relay.accountId };
+    const store = new PersistentAgentStore(deps.db);
+    await store.recordThreadDeleteIssued(identity, { opId: 'del-boot', kind: 'delete_history', threadId: null });
+    c.start();
+    await vi.waitFor(() => expect(relay.requests.some((r) => r.route === 'deleteHistory')).toBe(true));
+    await vi.waitFor(() => expect(store.listThreadDeleteLedgerRows(identity)[0]).toMatchObject({ state: 'pending', sent_epoch: 1 }));
   });
 
   it('kill switch → status().killed and no boot', () => {
@@ -144,7 +159,22 @@ describe('composePersistentAgents', () => {
     expect(c.service.status()).toMatchObject({ enabled: true, killed: true, running: false });
     expect(vi.getTimerCount()).toBe(0);
     expect(wiringCalls).toEqual([]);
-    expect(sendState('m1')).toBe('in_flight');
+  });
+
+  it('without a thread transport no thread worker exists', () => {
+    const c = compose({ wireConnectors: (ctx) => { ctx.register(fake.registration); return { start() {}, stop() {} }; } });
+    expect(c.threads).toBeNull();
+  });
+
+  it('threads kill switch → status().threadsDisabled, read on every call; the core still runs', () => {
+    const c = compose();
+    expect(c.service.status().threadsDisabled).toBe(false);
+    process.env[THREADS_KILL_SWITCH_ENV] = '1';
+    expect(c.service.status()).toMatchObject({ threadsDisabled: true, running: true });
+    process.env[THREADS_KILL_SWITCH_ENV] = '0';
+    expect(c.service.status().threadsDisabled).toBe(false);
+    expect(isThreadsKilled({ [THREADS_KILL_SWITCH_ENV]: '1' })).toBe(true);
+    expect(isThreadsKilled({})).toBe(false);
   });
 
   it('config toggle stops then restarts the wiring and emits status', () => {
@@ -187,16 +217,114 @@ describe('composePersistentAgents', () => {
     expect(config.listenerCount('config-updated')).toBe(0);
   });
 
-  it('disable → enable → send is claimed and sent', async () => {
+  it('disable → enable → send is posted to the account thread store', async () => {
+    await registerAgents(relay, relay.device({ deviceId: 'dev_other' }), [AGENT_A]);
     const c = compose();
     c.start();
-    const { agentId } = await c.service.connect({ agent: { displayName: 'Dot', vendor: 'openai-dots' }, connection: { kind: 'bridge', connectorId: 'bridge', transport: 'relay-mcp' } });
+    // The feed adopts the agent from the directory (with its home thread).
+    await vi.waitFor(() => expect(c.service.listAgents({ includeArchived: false }).map((a) => a.id)).toEqual([AGENT_A]));
     config.toggle(false);
-    await expect(c.service.send({ agentId, text: 'while off' })).rejects.toMatchObject({ name: 'PersistentAgentsDisabledError' });
+    await expect(c.service.send({ agentId: AGENT_A, text: 'while off' })).rejects.toMatchObject({ name: 'PersistentAgentsDisabledError' });
     config.toggle(true);
-    const { messageId } = await c.service.send({ agentId, text: 'after on' });
-    await vi.waitFor(() => expect(sendState(messageId)).toBe('on_bridge'));
-    expect(fake.calls.filter((x) => x.method === 'send')).toHaveLength(1);
+    await c.service.send({ agentId: AGENT_A, text: 'after on' });
+    await vi.waitFor(() => expect(relay.records(AGENT_A).map((r) => r.body)).toContain('after on'));
+    expect(fake.calls.filter((x) => x.method === 'send')).toHaveLength(0);
+  });
+
+  it('a new local agent is registered and its connection bound; its post waits for the bind, then goes', async () => {
+    const relayConnectionId = relay.createConnection();
+    fake.script.pushConnect({
+      remoteId: relayConnectionId,
+      remote: { v: 1, origin: relay.origin, accountId: relay.accountId, relayConnectionId, transport: 'relay-mcp' },
+      transport: 'relay-mcp', inboundCursor: null, relayEpoch: 1, pairing: null, facts: [],
+    });
+    relay.inject({ route: 'bindAgent', times: 1 }, { kind: 'error', code: THREADS_ERROR_CODES.unavailable });
+    const c = compose();
+    c.start();
+    const { agentId, connectionId } = await c.service.connect({ agent: { displayName: 'Dot', vendor: 'openai-dots' }, connection: { kind: 'bridge', connectorId: 'bridge', transport: 'relay-mcp' } });
+    await vi.waitFor(() => expect(raw.prepare('SELECT directory_state FROM persistent_agents WHERE id = ?').get(agentId)).toEqual({ directory_state: 'registered' }));
+    await c.service.send({ agentId, text: 'after the bind' });
+    // The first bind failed: the post is held while the connection is not bound.
+    await vi.waitFor(() => expect(relay.requests.some((r) => r.route === 'bindAgent')).toBe(true));
+    expect(relay.records(agentId).map((r) => r.body)).not.toContain('after the bind');
+    // A sign-in change (the Bridge's availability) runs the bind again once its backoff has passed.
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 6_000 });
+    ctxSeen?.notifyAvailabilityChanged('bridge');
+    await vi.waitFor(() => expect(raw.prepare('SELECT bind_state FROM persistent_agent_connections WHERE id = ?').get(connectionId)).toEqual({ bind_state: 'bound' }), { timeout: 5_000 });
+    await vi.waitFor(() => expect(relay.records(agentId).map((r) => r.body)).toContain('after the bind'), { timeout: 10_000 });
+  });
+
+  it('signed out: no thread timer, socket or request; signing in starts the feed and the outbox', async () => {
+    vi.useFakeTimers();
+    // The timers the core holds with no thread transport at all (maintenance, retention).
+    const core = compose({ wireConnectors: (ctx) => { ctx.register(fake.registration); return { start() {}, stop() {} }; } });
+    core.start();
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    const coreTimers = vi.getTimerCount();
+    core.stop();
+    _resetPersistentAgentsFacadeForTesting();
+
+    device.signedIn = false;
+    const c = compose();
+    c.start();
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(vi.getTimerCount()).toBe(coreTimers);
+    expect(c.threads?.feed._state().timer).toEqual({ kind: 'none' });
+    expect(c.threads?.outbox._timer()).toEqual({ kind: 'none' });
+    expect(ctxSeen?.threadsDoorbell?.wanted()).toBe(false);
+    expect(relay.requests).toEqual([]);
+
+    device.signedIn = true;
+    ctxSeen?.notifyAvailabilityChanged('bridge');
+    await vi.advanceTimersByTimeAsync(10);
+    expect(relay.requests.some((r) => r.route === 'getSnapshot')).toBe(true);
+    expect(c.threads?.feed._state().timer).toEqual({ kind: 'periodic' });
+    expect(c.threads?.outbox._timer()).toEqual({ kind: 'periodic' });
+    expect(ctxSeen?.threadsDoorbell?.wanted()).toBe(true);
+  });
+
+  it('a clear still running when the call returns shows as pending on the thread until the feed reports it done', async () => {
+    await registerAgents(relay, relay.device({ deviceId: 'dev_other' }), [AGENT_A]);
+    const c = compose();
+    c.start();
+    await vi.waitFor(() => expect(c.service.listThreads().map((t) => t.id)).toEqual([AGENT_A]));
+    const events: PersistentAgentsChangedEvent[] = [];
+    const l = (e: PersistentAgentsChangedEvent): void => { events.push(e); };
+    persistentAgentEvents.on(PERSISTENT_AGENTS_CHANNEL, l);
+    try {
+      const out = await c.service.deleteThread({ threadId: AGENT_A });
+      expect(out).toMatchObject({ action: 'clear', state: 'pending' });
+      expect(c.service.listThreads()[0].deleteStatus).toEqual({ action: 'clear', state: 'pending', reason: null });
+      expect(events.some((e) => e.kind === 'threads')).toBe(true);
+
+      // The relay finishes it and the feed reports that: the pending state goes, and the renderer is told.
+      events.length = 0;
+      relay.completeOperations();
+      await c.threads?.feed.runNow();
+      expect(c.service.listThreads()[0].deleteStatus).toBeNull();
+      expect(events.some((e) => e.kind === 'threads')).toBe(true);
+
+      // A clear that cannot reach cyboflow cloud stays pending with why; one it refuses says nothing was deleted.
+      relay.inject({ route: 'deleteThread', times: 1 }, { kind: 'network' });
+      expect(await c.service.deleteThread({ threadId: AGENT_A })).toMatchObject({ state: 'unsent' });
+      expect(c.service.listThreads()[0].deleteStatus).toEqual({
+        action: 'clear', state: 'pending', reason: 'It has not reached cyboflow cloud yet. It is tried again.',
+      });
+      relay.inject({ route: 'deleteThread', times: 1 }, { kind: 'error', code: THREADS_ERROR_CODES.invalid_request });
+      expect(await c.service.deleteThread({ threadId: AGENT_A })).toMatchObject({ state: 'refused' });
+      expect(c.service.listThreads()[0].deleteStatus).toEqual({
+        action: 'clear', state: 'refused', reason: 'cyboflow cloud refused it. Nothing was deleted.',
+      });
+    } finally {
+      persistentAgentEvents.off(PERSISTENT_AGENTS_CHANNEL, l);
+    }
+  });
+
+  it('the doorbell wants the account thread socket while running and signed in', () => {
+    compose();
+    expect(ctxSeen?.threadsDoorbell?.wanted()).toBe(true);
+    config.enabled = false;
+    expect(ctxSeen?.threadsDoorbell?.wanted()).toBe(false);
   });
 
   it('boot recovery never aborts a connect this process started after boot', async () => {

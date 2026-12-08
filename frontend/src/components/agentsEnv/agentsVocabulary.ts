@@ -6,6 +6,8 @@ import {
   type PersistentAgentVendor,
   type PersistentAgentsErrorCode,
   type BridgeTransport,
+  type ThreadGapReason,
+  PERSISTENT_AGENT_MAX_THREAD_MEMBERS,
 } from '../../../../shared/types/persistentAgents';
 
 export interface VendorMeta {
@@ -104,7 +106,7 @@ export interface FailureCopy {
 const FIXED_COPY: Partial<Record<PersistentAgentsErrorCode, string>> = {
   feature_disabled: 'Agents & Environments is turned off.',
   not_found: 'This agent or connection no longer exists.',
-  too_large: 'Messages can be at most 64 KB.',
+  too_large: 'Messages can be at most 60 KB.',
   handle_taken: 'Another agent already uses this handle.',
   no_connection: "This agent isn't connected.",
   connection_revoked: "This agent's connection was revoked. Use Reconnect to keep messaging in this thread.",
@@ -120,6 +122,8 @@ const FIXED_COPY: Partial<Record<PersistentAgentsErrorCode, string>> = {
   auth_rejected: 'The API key was rejected. Rotate it in Settings → Integrations.',
   secrets_unavailable: "This computer's keychain isn't available, so cyboflow can't store this safely.",
   credential_undecryptable: "The stored key can't be read on this computer. Re-enter it.",
+  thread_deleted: 'This thread was deleted.',
+  thread_not_writable: "This thread can't take messages now.",
 };
 
 /** Codes whose copy is the server/connector message verbatim. */
@@ -165,3 +169,41 @@ export function failureCopy(f: FailureLike): FailureCopy {
       return { ...base, copy: FIXED_COPY[f.error] ?? nonEmpty ?? 'Something went wrong. Try again.' };
   }
 }
+
+/** Top of a thread whose older history the account does not hold. */
+export const EARLIER_NOT_KEPT_NOTE =
+  'Earlier messages were not kept in your account. They may be on the machine that wrote them.';
+
+/** One row standing in for a run of messages the account no longer holds. */
+export function gapRowText(reason: ThreadGapReason, count: number): string {
+  const n = count === 1 ? '1 message' : `${count} messages`;
+  switch (reason) {
+    case 'deleted':
+      return `${n} deleted`;
+    case 'unreadable':
+      return `${n} could not be read`;
+    default:
+      return `${n} expired and ${count === 1 ? 'was' : 'were'} not kept`;
+  }
+}
+
+/** What a member the thread skips is called in its roster chip's tooltip. */
+export const MEMBER_SKIPPED_TITLE = 'Skipped: this agent is archived or disconnected, so it gets no messages';
+/** A member this computer has no agent row for. */
+export const MEMBER_NOT_HERE_COPY =
+  "This agent isn't set up on this computer yet. It appears here once your agents finish syncing.";
+
+/**
+ * What membership means, shown by the New thread and Add member dialogs. The wording is pinned by a
+ * test; raise GROUP_THREAD_DISCLOSURE_VERSION in shared/types/persistentAgents.ts whenever it changes.
+ */
+export const THREAD_JOIN_CONSENT =
+  "Every message in this thread, including other agents' replies, is sent to each member's vendor. Agents can be influenced by each other's text.";
+
+/** Said under a Remove: what removing does and what it cannot undo. */
+export function removeMemberCopy(name: string): string {
+  return `Messages not yet delivered to ${name} are withdrawn, and it stops getting this thread's messages. What it has already read cannot be taken back.`;
+}
+
+/** Shown when a thread already has as many agents as it can. */
+export const MEMBER_LIMIT_HINT = `A thread has at most ${PERSISTENT_AGENT_MAX_THREAD_MEMBERS} agents.`;

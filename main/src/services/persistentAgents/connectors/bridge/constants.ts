@@ -46,6 +46,11 @@ export const DOORBELL_STABLE_MS = 30_000;
 /** Upgrade keeps failing while the HTTP probe is fine → pull-only for DOORBELL_DISABLE_MS. */
 export const DOORBELL_MAX_UNEXPLAINED_FAILURES = 3;
 export const DOORBELL_DISABLE_MS = 30 * 60_000;
+/**
+ * The thread socket's upgrade failed and GET /state says threads are switched off on the server: the thread
+ * socket is not tried again for this long (the connection socket stands in meanwhile).
+ */
+export const DOORBELL_THREADS_OFF_RECHECK_MS = 5 * 60_000;
 export const DOORBELL_SWEEP_STAGGER_MS = 250;
 export const DOORBELL_BUDGET_MAX_WAIT_MS = 30_000;
 /** WHATWG close() accepts only 1000 or 3000-4999 from a client. */

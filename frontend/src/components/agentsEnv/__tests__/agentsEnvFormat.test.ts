@@ -5,6 +5,7 @@ import {
   isValidHandle,
   linkParts,
   pairingRemainingMs,
+  requestedHandle,
   slugifyHandle,
   utf8ByteLength,
   validateDisplayName,
@@ -128,7 +129,7 @@ describe('failureCopy', () => {
   const fixed: Array<[PersistentAgentsErrorCode, string]> = [
     ['feature_disabled', 'Agents & Environments is turned off.'],
     ['not_found', 'This agent or connection no longer exists.'],
-    ['too_large', 'Messages can be at most 64 KB.'],
+    ['too_large', 'Messages can be at most 60 KB.'],
     ['handle_taken', 'Another agent already uses this handle.'],
     ['no_connection', "This agent isn't connected."],
     ['connection_revoked', "This agent's connection was revoked. Use Reconnect to keep messaging in this thread."],
@@ -177,5 +178,17 @@ describe('failureCopy', () => {
   it('unknown shows the message, else the generic copy', () => {
     expect(failureCopy({ error: 'unknown', message: 'Boom.' }).copy).toBe('Boom.');
     expect(failureCopy({ error: 'unknown', message: '  ' }).copy).toBe('Something went wrong. Try again.');
+  });
+});
+
+describe('requestedHandle', () => {
+  it('strips the dash and four hex digits a conflicted agent was stored under', () => {
+    expect(requestedHandle('my-dot-1a2b')).toBe('my-dot');
+    expect(requestedHandle('dot-0000')).toBe('dot');
+  });
+  it('leaves any other handle alone', () => {
+    expect(requestedHandle('my-dot')).toBe('my-dot');
+    expect(requestedHandle('dot-12')).toBe('dot-12');
+    expect(requestedHandle('dot-zzzz')).toBe('dot-zzzz');
   });
 });

@@ -23,10 +23,10 @@ export type BridgeStatus =
     };
 
 export type BridgeOp =
-  | 'connect' | 'list' | 'pull' | 'ack' | 'send' | 'reconcile' | 'revoke' | 'repair' | 'verify';
+  | 'connect' | 'list' | 'pull' | 'ack' | 'send' | 'reconcile' | 'revoke' | 'repair' | 'verify' | 'threads';
 
 export type BridgeGoneReason = 'relay_revoked' | 'relay_not_found' | 'account_deleted';
 
-export type BridgeSeam = 'relay-drain' | 'connector-send' | 'connector-verify' | 'bridge-doorbell';
+export type BridgeSeam = 'relay-drain' | 'connector-send' | 'connector-verify' | 'bridge-doorbell' | 'bridge-threads';
 
 export type CaptureSeamErrorFn = (seam: string, err: unknown, tags?: Record<string, string>) => void;

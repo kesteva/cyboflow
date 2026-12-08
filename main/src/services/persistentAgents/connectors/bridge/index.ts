@@ -14,9 +14,10 @@ import { BridgeConnector } from './bridgeConnector';
 import { BridgeRuntime } from './bridgeRuntime';
 import { BRIDGE_START_DELAY_MS, CONNECTIONS_FIRST_REFRESH_MS, CONNECTIONS_REFRESH_MS } from './constants';
 import { BRIDGE_CONNECTOR_ID, BRIDGE_DEFINITION } from './descriptor';
-import { Doorbell } from './doorbell';
+import { Doorbell, probeThreadsSocket } from './doorbell';
 import { createNodeWebSocketFactory, type DoorbellSocketFactory } from './doorbellSocket';
 import { RelayClient } from './relayClient';
+import { ThreadsRelayClient } from './threadsClient';
 import type { BridgeStatus } from './types';
 
 export { BRIDGE_DEFINITION, BRIDGE_CONNECTOR_ID } from './descriptor';
@@ -39,6 +40,8 @@ export interface BridgeInstance {
   runtime: BridgeRuntime;
   doorbell: Doorbell;
   relay: RelayClient;
+  /** The thread API on the same pipeline (the agent-thread workers' transport). */
+  threads: ThreadsRelayClient;
   /** Idempotent while running; restarts after stop(). */
   start(): void;
   /** Sync, reversible. */
@@ -110,6 +113,9 @@ export function createBridge(deps: CreateBridgeDeps): BridgeInstance {
     random: deps.random,
   });
 
+  // Thread calls follow the same boot rule as the doorbell: none while stopped or inside the start delay.
+  const threads = new ThreadsRelayClient({ relay, runtime, env: deps.env, canRun: () => running && delayElapsed });
+
   const connector = new BridgeConnector({
     relay,
     runtime,
@@ -136,6 +142,13 @@ export function createBridge(deps: CreateBridgeDeps): BridgeInstance {
       });
     },
     canRun: () => running && delayElapsed,
+    // Read through the context each time: absent (as today) means the connection socket only.
+    threads: {
+      wanted: () => ctx.threadsDoorbell?.wanted() === true,
+      onRing: (frame) => ctx.threadsDoorbell?.onRing(frame),
+      // A refused thread socket is classified over the thread API (GET /state answers while threads are off).
+      probe: () => probeThreadsSocket(threads),
+    },
     appVersion: deps.appVersion,
     logger,
     now: deps.now,
@@ -158,6 +171,9 @@ export function createBridge(deps: CreateBridgeDeps): BridgeInstance {
     startTimer = unrefTimer(setTimeout(() => {
       startTimer = null;
       delayElapsed = true;
+      // Thread calls are refused inside the start delay: say they are callable now (the thread workers hold no
+      // timer while the transport is closed and wait for this).
+      ctx.notifyAvailabilityChanged(BRIDGE_CONNECTOR_ID);
       doorbell.reconcile();
       firstRefreshTimer = unrefTimer(setTimeout(() => {
         firstRefreshTimer = null;
@@ -194,7 +210,7 @@ export function createBridge(deps: CreateBridgeDeps): BridgeInstance {
     doorbell.stop();
   }
 
-  return { connector, runtime, doorbell, relay, start, stop, dispose };
+  return { connector, runtime, doorbell, relay, threads, start, stop, dispose };
 }
 
 export interface WireBridgeOptions {
@@ -220,5 +236,13 @@ export function wireBridgeConnector(ctx: ConnectorWiringContext, opts: WireBridg
     random: opts.random,
   });
   ctx.register({ definition: BRIDGE_DEFINITION, factory: () => bridge.connector });
-  return { start: () => bridge.start(), stop: () => bridge.stop() };
+  return {
+    start: () => bridge.start(),
+    stop: () => bridge.stop(),
+    threads: bridge.threads,
+    threadsDoorbell: {
+      changed: () => bridge.doorbell.reconcile(),
+      isOpen: () => bridge.doorbell.threadsOpen(),
+    },
+  };
 }

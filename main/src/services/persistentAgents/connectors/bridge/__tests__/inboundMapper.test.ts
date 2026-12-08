@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { InboundPage, RelayEnvelope } from '../../../../../../../shared/types/relayProtocol';
-import { parseAckToken, parseBridgeCursor, type BridgeRemoteV1 } from '../bridgeRemote';
+import { parseBridgeCursor, type BridgeRemoteV1 } from '../bridgeRemote';
 import { mapInboundPage } from '../inboundMapper';
 
 const NOW = Date.parse('2026-10-07T12:00:00.000Z');
@@ -89,10 +89,9 @@ describe('mapInboundPage', () => {
     expect(out.batch.messages).toEqual([]);
     expect(out.skipped).toBe(3);
     expect(out.batch.nextCursor).toBe('bridge:v1:7:3');
-    expect(parseAckToken(out.batch.ackToken)).toEqual({ epoch: 7, upTo: 3 });
   });
 
-  it('gap → one local note with id gap:<epoch>:<to>; cursor includes gap.to; gap-only page acks gap.to', () => {
+  it('gap → one local note with id gap:<epoch>:<to>; cursor includes gap.to; gap-only page advances the cursor to gap.to', () => {
     const out = map(page([], { head: 12, gap: { from: 3, to: 12 } }), { seq: 2 });
     expect(out.batch.messages).toEqual([{
       remoteEventId: 'gap:7:12', author: 'local', kind: 'system',
@@ -100,7 +99,6 @@ describe('mapInboundPage', () => {
       links: [], remoteCreatedAt: new Date(NOW).toISOString(),
     }]);
     expect(out.batch.nextCursor).toBe('bridge:v1:7:12');
-    expect(parseAckToken(out.batch.ackToken)).toEqual({ epoch: 7, upTo: 12 });
     const one = map(page([], { head: 4, gap: { from: 4, to: 4 } }), { seq: 3 });
     expect(one.batch.messages[0].body).toBe(
       'A message from this agent expired on the cyboflow Bridge before this computer collected it.');
@@ -111,7 +109,6 @@ describe('mapInboundPage', () => {
     const out = map(page([env({ relaySeq: 1 }), env({ relaySeq: 2 })], { epoch: 9, head: 2 }), { epoch: 7, seq: 50 });
     expect(parseBridgeCursor(out.batch.nextCursor).cursor).toEqual({ epoch: 9, seq: 2 });
     expect(out.batch.cursorEpoch).toBe(9);
-    expect(parseAckToken(out.batch.ackToken)).toEqual({ epoch: 9, upTo: 2 });
     expect(out.batch.messages[0].relayEpoch).toBe(9);
   });
 
@@ -177,9 +174,8 @@ describe('mapInboundPage', () => {
     expect(map(page([env({ relaySeq: 1 })])).refreshPairedClient).toBe(false);
   });
 
-  it('ackToken absent when top is 0', () => {
+  it('an empty page keeps the cursor at 0', () => {
     const out = map(page([], { head: 0 }));
-    expect(out.batch.ackToken).toBeUndefined();
     expect(out.batch.nextCursor).toBe('bridge:v1:7:0');
   });
 

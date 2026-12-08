@@ -1,5 +1,5 @@
 /**
- * navigationStore tests: `agentsEnvOpen` / `agentsEnvTab` / `agentsEnvAgentId` (Agents & Environments pane).
+ * navigationStore tests: `agentsEnvOpen` / `agentsEnvTab` / `agentsEnvThreadId` (Agents & Environments pane).
  *
  * Mirrors the System-view suite: opening the pane closes every sibling overlay and forces home; every
  * sibling-open action and every navigation action clears `agentsEnvOpen` in turn. Settings is a modal and
@@ -27,7 +27,7 @@ function reset(): void {
     projectOverviewOpen: false,
     agentsEnvOpen: false,
     agentsEnvTab: 'agents',
-    agentsEnvAgentId: null,
+    agentsEnvThreadId: null,
     settingsOpen: false,
   });
 }
@@ -65,10 +65,10 @@ describe('navigationStore: agents & environments', () => {
     useNavigationStore.getState().toggleAgentsEnv();
     expect(useNavigationStore.getState().agentsEnvOpen).toBe(true);
     useNavigationStore.getState().selectPersistentAgent('a1');
-    expect(useNavigationStore.getState().agentsEnvAgentId).toBe('a1');
+    expect(useNavigationStore.getState().agentsEnvThreadId).toBe('a1');
     useNavigationStore.getState().toggleAgentsEnv();
     expect(useNavigationStore.getState().agentsEnvOpen).toBe(false);
-    expect(useNavigationStore.getState().agentsEnvAgentId).toBeNull();
+    expect(useNavigationStore.getState().agentsEnvThreadId).toBeNull();
   });
 
   it('openAgentsEnv({agentId}) forces the agents tab', () => {
@@ -76,7 +76,30 @@ describe('navigationStore: agents & environments', () => {
     useNavigationStore.getState().openAgentsEnv({ agentId: 'a1' });
     const s = useNavigationStore.getState();
     expect(s.agentsEnvTab).toBe('agents');
-    expect(s.agentsEnvAgentId).toBe('a1');
+    expect(s.agentsEnvThreadId).toBe('a1');
+  });
+
+  it('openAgentsEnv({threadId}) selects that thread and forces the agents tab', () => {
+    useNavigationStore.getState().setAgentsEnvTab('environments');
+    useNavigationStore.getState().openAgentsEnv({ threadId: 'th_group' });
+    const s = useNavigationStore.getState();
+    expect(s.agentsEnvTab).toBe('agents');
+    expect(s.agentsEnvThreadId).toBe('th_group');
+  });
+
+  it('selectPersistentThread selects a thread; selectPersistentAgent selects that agent\'s home thread (same id)', () => {
+    useNavigationStore.getState().selectPersistentThread('th_group');
+    expect(useNavigationStore.getState().agentsEnvThreadId).toBe('th_group');
+    useNavigationStore.getState().selectPersistentAgent('a1');
+    expect(useNavigationStore.getState().agentsEnvThreadId).toBe('a1');
+    useNavigationStore.getState().selectPersistentThread(null);
+    expect(useNavigationStore.getState().agentsEnvThreadId).toBeNull();
+  });
+
+  it('keeps no thread selection in localStorage (only the tab is persisted)', () => {
+    useNavigationStore.getState().openAgentsEnv({ threadId: 'th_group' });
+    const keys = Array.from({ length: localStorage.length }, (_, i) => localStorage.key(i));
+    expect(keys.filter((k) => k !== null && k.startsWith('cyboflow.agentsEnv.'))).toEqual([TAB_KEY]);
   });
 
   it('openAgentsEnv() without an agent lands on the card list and keeps the tab', () => {
@@ -85,7 +108,7 @@ describe('navigationStore: agents & environments', () => {
     useNavigationStore.getState().closeAgentsEnv();
     useNavigationStore.getState().openAgentsEnv();
     const s = useNavigationStore.getState();
-    expect(s.agentsEnvAgentId).toBeNull();
+    expect(s.agentsEnvThreadId).toBeNull();
     expect(s.agentsEnvTab).toBe('agents');
   });
 
@@ -93,10 +116,10 @@ describe('navigationStore: agents & environments', () => {
     useNavigationStore.getState().selectPersistentAgent('a1');
     useNavigationStore.getState().setAgentsEnvTab('environments');
     expect(localStorage.getItem(TAB_KEY)).toBe('environments');
-    expect(useNavigationStore.getState().agentsEnvAgentId).toBeNull();
+    expect(useNavigationStore.getState().agentsEnvThreadId).toBeNull();
     useNavigationStore.getState().selectPersistentAgent('a2');
     useNavigationStore.getState().setAgentsEnvTab('agents');
-    expect(useNavigationStore.getState().agentsEnvAgentId).toBe('a2');
+    expect(useNavigationStore.getState().agentsEnvThreadId).toBe('a2');
   });
 
   it('reads the tab from localStorage at module init', async () => {

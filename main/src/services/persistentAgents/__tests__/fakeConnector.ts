@@ -1,12 +1,11 @@
 /**
  * Test fixtures for the persistent-agents core: a scriptable fake connector, an in-memory database with
- * migration 151 applied, and a small harness that wires the real store / registry / outbox / pump /
- * connection service together (no electron, no network).
+ * the persistent-agents migrations applied (151, and the agent-thread ones in threadsFixtures, the cut-over
+ * included), and a small harness that wires the real store / registry / read-only pull / connection service
+ * together (no electron, no network).
  */
 import { vi } from 'vitest';
 import Database from 'better-sqlite3';
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { dbAdapter } from '../../../orchestrator/__test_fixtures__/dbAdapter';
 import type { DatabaseLike, LoggerLike } from '../../../orchestrator/types';
 import { PersistentAgentStore } from '../../../orchestrator/persistentAgents/persistentAgentStore';
@@ -29,32 +28,25 @@ import type {
   ConnectorCallOptions,
   ConnectorRegistration,
   InboundBatch,
-  OutboundMessage,
   ReconcileItem,
   ReconcileResult,
   RepairOutcome,
-  SendReceipt,
   VerifyOutcome,
 } from '../connectorContract';
 import { ConnectorRegistry } from '../connectorRegistry';
 import { TokenBuckets } from '../tokenBucket';
-import { OutboxWorker } from '../outbox';
-import { InboundPump } from '../inboundPump';
+import { LegacyInboundMirror } from '../legacyInboundMirror';
 import { ConnectionService } from '../connectionService';
 import { CredentialService } from '../credentialService';
+import { THREADS_MIGRATIONS, readThreadsMigration } from './threadsFixtures';
 
 export const T0 = new Date('2026-10-07T12:00:00.000Z');
 export const ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 
-const MIGRATION = readFileSync(
-  join(__dirname, '..', '..', '..', 'database', 'migrations', '151_persistent_agents.sql'),
-  'utf-8',
-);
-
 export function makeTestDb(): { raw: Database.Database; db: DatabaseLike } {
   const raw = new Database(':memory:');
   raw.pragma('foreign_keys = ON');
-  raw.exec(MIGRATION);
+  for (const name of THREADS_MIGRATIONS) raw.exec(readThreadsMigration(name));
   return { raw, db: dbAdapter(raw) };
 }
 
@@ -103,7 +95,6 @@ export interface FakeConnector {
   calls: FakeCall[];
   script: {
     pushPull(r: Scripted<InboundBatch>): void;
-    pushSend(r: Scripted<SendReceipt>): void;
     pushReconcile(r: Scripted<ReconcileResult[]>): void;
     pushDisconnect(r: Scripted<void>): void;
     pushConnect(r: Scripted<ConnectOutcome>): void;
@@ -131,7 +122,6 @@ export function createFakeConnector(opts: FakeConnectorOptions = {}): FakeConnec
   const calls: FakeCall[] = [];
   const queues = {
     pull: [] as Scripted<InboundBatch>[],
-    send: [] as Scripted<SendReceipt>[],
     reconcile: [] as Scripted<ReconcileResult[]>[],
     disconnect: [] as Scripted<void>[],
     connect: [] as Scripted<ConnectOutcome>[],
@@ -156,7 +146,6 @@ export function createFakeConnector(opts: FakeConnectorOptions = {}): FakeConnec
     disposed: 0,
     script: {
       pushPull: (r) => queues.pull.push(r),
-      pushSend: (r) => queues.send.push(r),
       pushReconcile: (r) => queues.reconcile.push(r),
       pushDisconnect: (r) => queues.disconnect.push(r),
       pushConnect: (r) => queues.connect.push(r),
@@ -208,20 +197,9 @@ export function createFakeConnector(opts: FakeConnectorOptions = {}): FakeConnec
       calls.push({ method: 'verify', handle: h, args: [o] });
       return play(queues.verify, () => ({ facts: [] }));
     },
-    async send(h: ConnectionHandle, msg: OutboundMessage, o: ConnectorCallOptions): Promise<SendReceipt> {
-      calls.push({ method: 'send', handle: h, args: [msg, o] });
-      return play(queues.send, () => ({
-        state: kind === 'bridge' ? 'on_bridge' as const : 'sent' as const,
-        acceptedAt: now().toISOString(),
-        remoteEventId: msg.id,
-      }));
-    },
     async pull(h: ConnectionHandle, cursor: string | null, o: ConnectorCallOptions): Promise<InboundBatch> {
       calls.push({ method: 'pull', handle: h, args: [cursor, o] });
       return play(queues.pull, () => emptyBatch({ nextCursor: cursor }));
-    },
-    async acknowledge(h: ConnectionHandle, token: string, o: ConnectorCallOptions): Promise<void> {
-      calls.push({ method: 'acknowledge', handle: h, args: [token, o] });
     },
     async reconcile(h: ConnectionHandle, items: ReconcileItem[], since: string, o: ConnectorCallOptions): Promise<ReconcileResult[]> {
       calls.push({ method: 'reconcile', handle: h, args: [items, since, o] });
@@ -254,6 +232,14 @@ export function createFakeConnector(opts: FakeConnectorOptions = {}): FakeConnec
         }));
       },
     } : {}),
+    pairingFor(h: ConnectionHandle, p: { pairingCode: string; token: string | null; issuedAtMs: number }) {
+      calls.push({ method: 'pairingFor', handle: h, args: [p] });
+      return {
+        kind: 'bridge' as const, connectionId: h.connectionId, transport: 'relay-mcp' as const,
+        mcpUrl: 'https://relay.example.test/mcp/x', httpBase: 'https://relay.example.test/http/x', pairingCode: p.pairingCode,
+        pairingExpiresAt: new Date(p.issuedAtMs + 595_000).toISOString(), oneTimeToken: null, instructionBrief: null,
+      };
+    },
     dispose() { fake.disposed += 1; },
   };
   fake.connector = connector;
@@ -261,7 +247,7 @@ export function createFakeConnector(opts: FakeConnectorOptions = {}): FakeConnec
 }
 
 // ---------------------------------------------------------------------------
-// Harness: real store + registry + outbox + pump + connection service
+// Harness: real store + registry + the read-only pull + connection service
 // ---------------------------------------------------------------------------
 
 export interface Harness {
@@ -273,8 +259,8 @@ export interface Harness {
   registry: ConnectorRegistry;
   budget: TokenBuckets;
   credentials: CredentialService;
-  outbox: OutboxWorker;
-  pump: InboundPump;
+  /** The read-only protocol-1 pull (not started: tests kick or drain it). */
+  pump: LegacyInboundMirror;
   connections: ConnectionService;
   capture: ReturnType<typeof vi.fn>;
   running: { value: boolean };
@@ -286,6 +272,8 @@ export function makeHarness(opts: {
   encrypt?: (p: string) => Buffer;
   decrypt?: (c: Buffer) => string;
   clock?: ReturnType<typeof makeClock>;
+  /** Kept for callers written while both databases existed; every harness database has the cut-over now. */
+  cutover?: boolean;
 } = {}): Harness {
   const { raw, db } = makeTestDb();
   const clock = opts.clock ?? makeClock();
@@ -306,7 +294,7 @@ export function makeHarness(opts: {
   };
   // eslint-disable-next-line prefer-const
   let connections: ConnectionService;
-  let pump: InboundPump | null = null;
+  let pump: LegacyInboundMirror | null = null;
   const credentials = new CredentialService({
     store,
     encrypt: opts.encrypt ?? ((p) => Buffer.from(`enc:${p}`, 'utf8')),
@@ -316,37 +304,31 @@ export function makeHarness(opts: {
   });
   registry.configure({ fetch: globalThis.fetch, now: clock.now, log: logger, secret: (id) => credentials.secret(id) });
   for (const c of opts.connectors ?? []) registry.register(c.registration);
-  const outbox = new OutboxWorker({
-    store, registry, buildHandle, budget, isRunning: () => running.value, now: clock.now, jitter: () => 1, logger,
-    captureSeamError: capture,
-    onAuthFailure: (id, e) => connections.onAuthFailure(id, e),
-    onRateLimited: (id, until) => store.setConnectionState(id, { rateLimitedUntil: until }),
-    onConnectionGone: (id, e) => connections.onConnectionGone(id, e),
-  });
-  pump = new InboundPump({
-    store, registry, buildHandle, budget, outbox, isRunning: () => running.value, now: clock.now, logger,
+  pump = new LegacyInboundMirror({
+    store, registry, buildHandle, budget, isRunning: () => running.value, now: clock.now, logger,
     captureSeamError: capture,
     setInterval: (fn, ms) => setInterval(fn, ms),
     clearInterval: (t) => clearInterval(t),
     connections: {
-      onConnectionVerified: (id) => connections.onConnectionVerified(id),
-      runRevokeRetries: () => connections.runRevokeRetries(),
+      onConnectionVerified: (id) => { void connections.onConnectionVerified(id); },
       onAuthFailure: (id, e) => connections.onAuthFailure(id, e),
       onConnectionGone: (id, e) => connections.onConnectionGone(id, e),
     },
   });
   connections = new ConnectionService({
-    store, registry, credentials, buildHandle, budget, pump, outbox, now: clock.now,
+    store, registry, credentials, buildHandle, budget, pump, outbox: { kick: () => undefined }, now: clock.now,
     sleep: async () => undefined, logger, captureSeamError: capture,
   });
-  return { raw, db, clock, logger, store, registry, budget, credentials, outbox, pump, connections, capture, running, buildHandle };
+  return { raw, db, clock, logger, store, registry, budget, credentials, pump, connections, capture, running, buildHandle };
 }
 
 /** Every timestamp column value written in the test DB (for the ISO-shape assertion). */
 export function allTimestampValues(raw: Database.Database): Array<{ table: string; column: string; value: string }> {
   const out: Array<{ table: string; column: string; value: string }> = [];
-  const tables = ['vendor_credentials', 'persistent_agents', 'persistent_agent_connections', 'persistent_agent_messages',
-    'persistent_agent_events', 'persistent_agent_usage'];
+  const tables = ['vendor_credentials', 'persistent_agents', 'persistent_agent_connections',
+    'persistent_agent_events', 'persistent_agent_usage', 'persistent_agent_threads', 'persistent_agent_thread_members',
+    'persistent_agent_thread_messages', 'persistent_agent_deliveries', 'persistent_agent_feed_state',
+    'persistent_agent_thread_ranges', 'persistent_agent_delete_ledger'];
   for (const table of tables) {
     const cols = (raw.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>)
       .map((c) => c.name)

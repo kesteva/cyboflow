@@ -90,7 +90,7 @@ beforeEach(() => {
     humanReviewOpen: false,
     backlogOpen: false,
     agentsEnvOpen: false,
-    agentsEnvAgentId: null,
+    agentsEnvThreadId: null,
     settingsOpen: false,
     settingsTab: 'general',
   });

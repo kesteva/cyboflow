@@ -1,6 +1,7 @@
 /** Pure helpers for the Agents & Environments surfaces. */
 import { parseTimestamp } from '../../utils/timestampUtils';
 import { viewableHref } from '../../utils/openWebLink';
+import { THREAD_TITLE_MAX_CHARS } from '../../../../shared/types/relayProtocol';
 import {
   PERSISTENT_AGENT_HANDLE_RE,
   PERSISTENT_AGENT_MAX_DISPLAY_NAME,
@@ -83,4 +84,27 @@ export function validateDisplayName(name: string): string | null {
   }
   if (CONTROL_CHARS_RE.test(t)) return "The name can't contain control characters.";
   return null;
+}
+
+/** Validation of a thread's title: null when fine, else the message to show under the field. */
+export function validateThreadTitle(title: string): string | null {
+  const t = title.trim();
+  if (t === '') return 'Give the thread a name.';
+  if (t.length > THREAD_TITLE_MAX_CHARS) return `Keep the name under ${THREAD_TITLE_MAX_CHARS} characters.`;
+  if (CONTROL_CHARS_RE.test(t)) return "The name can't contain control characters.";
+  return null;
+}
+
+/** The title a new thread starts with: "Thread with A, B", cut to the title limit. */
+export function defaultThreadTitle(names: readonly string[]): string {
+  if (names.length === 0) return '';
+  return `Thread with ${names.join(', ')}`.slice(0, THREAD_TITLE_MAX_CHARS);
+}
+
+/**
+ * The handle a conflicted agent asked for: the account directory (and this computer) store it under the requested
+ * handle plus `-` and four hex digits while another agent holds the requested one.
+ */
+export function requestedHandle(standIn: string): string {
+  return standIn.replace(/-[0-9a-f]{4}$/, '');
 }

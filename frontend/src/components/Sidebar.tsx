@@ -545,7 +545,7 @@ export const Sidebar = memo(function Sidebar({
 
         {/* Agents & Environments — primary rail item below System; opens the full-width pane
             (persistent agents + environments placeholder). Absent unless the feature is running.
-            No badge: unread shows on each agent's row in the rail section below. Shown on every
+            No badge: unread shows on each thread's row in the rail section below. Shown on every
             platform (it is not POSIX-shaped like System). */}
         {agentsEnvAvailable && (
           <button

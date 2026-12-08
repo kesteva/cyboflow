@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { RelayClient } from '../relayClient';
-import { RelayHttpError } from '../relayErrors';
+import { RelayHttpError, toConnectorError } from '../relayErrors';
+import { THREADS_ERROR_CODES } from '../../../threadsContract';
 import { fakeDevice, FakeCloud } from './fakeCloud';
 import { setupBridge, type BridgeHarness } from './fakeCore';
 import { FakeRelay } from './fakeRelay';
@@ -44,16 +45,14 @@ describe('RelayClient', () => {
     const created = await bridge.relay.createConnection({ transport: 'relay-mcp', label: 'Scout' });
     relay.vendorSend(created.connectionId, { body: 'hi' });
     await bridge.relay.listConnections();
-    const page = await bridge.relay.pullInbound(created.connectionId, { epoch: 1, after: 0 });
-    await bridge.relay.ack(created.connectionId, { epoch: page.epoch, upTo: 1 });
+    await bridge.relay.pullInbound(created.connectionId, { epoch: 1, after: 0 });
     await bridge.relay.postOutbound(created.connectionId, { envelope: { id: 'm1', kind: 'text', body: 'x', links: [] } });
-    await bridge.relay.withdrawOutbound(created.connectionId, 'm1');
     await bridge.relay.repair(created.connectionId);
     await bridge.relay.revoke(created.connectionId);
     const methods = relay.requests.map((r) => `${r.method} ${r.path.replace(/\?.*$/, '').replace(/c_[a-z2-7]+/, ':id')}`);
     expect(methods).toEqual([
-      'POST /connections', 'GET /connections', 'GET /connections/:id/inbound', 'POST /connections/:id/ack',
-      'POST /connections/:id/outbound', 'DELETE /connections/:id/outbound/m1', 'POST /connections/:id/repair',
+      'POST /connections', 'GET /connections', 'GET /connections/:id/inbound',
+      'POST /connections/:id/outbound', 'POST /connections/:id/repair',
       'POST /connections/:id/revoke',
     ]);
     for (const r of relay.requests) {
@@ -106,6 +105,20 @@ describe('RelayClient', () => {
     expect(e.protocolRange).toEqual({ min: 4, max: 5 });
   });
 
+  it('426 connection_bound means bound elsewhere: its own kind, a conflict for the core, and no update gate', async () => {
+    h = setupBridge();
+    const spy = vi.spyOn(h.bridge.runtime, 'onUpdateRequired');
+    const created = await h.bridge.relay.createConnection({ transport: 'relay-mcp' });
+    h.relay.bound.add(created.connectionId);
+    const e = await caught(h.bridge.relay.pullInbound(created.connectionId, { epoch: 0, after: 0 }));
+    expect(e).toMatchObject({ kind: 'connection_bound', status: 426, code: THREADS_ERROR_CODES.connection_bound });
+    expect(spy).not.toHaveBeenCalled();
+    expect(h.bridge.runtime.status().state).not.toBe('needs_update');
+    expect(toConnectorError(e, 'pull')).toMatchObject({ kind: 'conflict', code: THREADS_ERROR_CODES.connection_bound });
+    // Other calls on the account keep working.
+    await h.bridge.relay.listConnections();
+  });
+
   it('401 device_revoked marks the device revoked (once)', async () => {
     h = setupBridge();
     h.relay.revokedDevice = true;
@@ -153,15 +166,6 @@ describe('RelayClient', () => {
 
   it('409 details are parsed', async () => {
     h = setupBridge();
-    const { connectionId } = await h.bridge.relay.createConnection({ transport: 'relay-mcp' });
-    const stale = await caught(h.bridge.relay.ack(connectionId, { epoch: 999, upTo: 1 }));
-    expect(stale.kind).toBe('stale_epoch');
-    expect(stale.details.epoch).toBe(1);
-    h.relay.vendorSend(connectionId, { body: 'x' });
-    await h.bridge.relay.pullInbound(connectionId, { epoch: 1, after: 0 });
-    const beyond = await caught(h.bridge.relay.ack(connectionId, { epoch: 1, upTo: 5 }));
-    expect(beyond.kind).toBe('ack_beyond_served');
-    expect(beyond.details.maxServed).toBe(1);
     h.relay.injectOnce({ method: 'POST', path: /^\/connections$/ }, { kind: 'http', status: 409, error: 'connection_limit', details: { max: 20 } });
     const limit = await caught(h.bridge.relay.createConnection({ transport: 'relay-mcp' }));
     expect(limit.kind).toBe('connection_limit');

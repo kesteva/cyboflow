@@ -23,7 +23,7 @@ import {
   RELAY_BUDGET_REFILL_PER_MIN,
 } from './constants';
 import { RelayHttpError, type RelayErrorKind } from './relayErrors';
-import type { RelayClientHooks } from './relayClient';
+import type { RelayClientHooks, RelayGateKind } from './relayClient';
 import { RequestBudget } from './requestBudget';
 import type { BridgeDegradedReason, BridgeRevokeReason, BridgeStatus, DoorbellState } from './types';
 
@@ -75,6 +75,17 @@ function disposedBudget(): RequestBudget {
 }
 
 const OPERATIONAL: ReadonlySet<BridgeStatus['state']> = new Set(['ready', 'degraded']);
+
+/**
+ * Which requests a closed relay gate lets through. A probe always (it is how a gate is left). The protocol-1
+ * update gate does not apply to the thread API, which speaks its own protocol version. Losing the entitlement
+ * never blocks reading the thread state, switching the history option off or a delete (lifecycle calls).
+ */
+function passesRelayGate(gate: Exclude<RelayGate['kind'], 'open'>, kind: RelayGateKind): boolean {
+  if (kind === 'probe' || kind === 'lifecycle') return true;
+  if (kind === 'threads') return gate === 'needs_update';
+  return false;
+}
 
 export class BridgeRuntime implements RelayClientHooks {
   private readonly cloud: CloudAccountHandle;
@@ -206,9 +217,8 @@ export class BridgeRuntime implements RelayClientHooks {
       return { state: 'needs_update', min: this.relayGate.min, max: this.relayGate.max };
     }
     if (this.relayGate.kind === 'not_entitled') return { state: 'not_entitled' };
-    const t = this.now();
     const blockedUntil = this.currentBudget.blockedUntil();
-    if (this.failingSince !== null && t - this.failingSince >= OFFLINE_GRACE_MS) {
+    if (this.failingSince !== null && this.pastOfflineGrace()) {
       return {
         state: 'degraded',
         reason: this.degradedReason(),
@@ -220,21 +230,30 @@ export class BridgeRuntime implements RelayClientHooks {
     return { state: 'ready', doorbell: this.doorbell };
   }
 
-  /** Account-level availability (no handle). */
-  availabilityDetail(): BridgeAvailabilityDetail {
+  /**
+   * Account-level availability (no handle) for requests of `gate` kind (default: protocol-1 calls). A closed
+   * relay gate that this kind passes (passesRelayGate: the update gate for thread calls; the entitlement gate
+   * too for lifecycle calls) does not make it unavailable, matching gate().
+   */
+  availabilityDetail(gate: RelayGateKind = 'normal'): BridgeAvailabilityDetail {
     const s = this.status();
     const mk = (state: ConnectorAvailability['state'], message: string | null, code: BridgeAvailabilityCode,
       retryAt: string | null = null): BridgeAvailabilityDetail => ({ availability: { state, message, retryAt }, code });
     // Not started (feature off) or stopped: refuse like the kill switch, so availability never says
     // "callable" for a runtime whose gate would refuse every request.
     if (!this.running && s.state !== 'disabled') return mk('disabled', BRIDGE_COPY.disabled, 'disabled');
+    const passesClosedGate = this.relayGate.kind !== 'open' && passesRelayGate(this.relayGate.kind, gate);
     switch (s.state) {
       case 'disabled': return mk('disabled', BRIDGE_COPY.disabled, 'disabled');
       case 'signed_out': return mk('signed_out', BRIDGE_COPY.signed_out, 'signed_out');
       case 'locked': return mk('locked', BRIDGE_COPY[s.reason], 'locked');
       case 'needs_sign_in': return mk('device_revoked', BRIDGE_COPY.needs_sign_in, 'needs_sign_in');
-      case 'needs_update': return mk('needs_update', BRIDGE_COPY.needs_update, 'needs_update');
-      case 'not_entitled': return mk('not_entitled', BRIDGE_COPY.not_entitled, 'not_entitled');
+      case 'needs_update':
+        if (!passesClosedGate) return mk('needs_update', BRIDGE_COPY.needs_update, 'needs_update');
+        break;
+      case 'not_entitled':
+        if (!passesClosedGate) return mk('not_entitled', BRIDGE_COPY.not_entitled, 'not_entitled');
+        break;
       default: break;
     }
     const blockedUntil = this.currentBudget.blockedUntil();
@@ -242,7 +261,7 @@ export class BridgeRuntime implements RelayClientHooks {
       const reason = this.lastFailureKind ? this.degradedReason() : 'rate_limited';
       return mk('unavailable', BRIDGE_COPY[reason], 'blocked', new Date(blockedUntil).toISOString());
     }
-    if (s.state === 'degraded') return mk('unavailable', BRIDGE_COPY[s.reason], 'degraded');
+    if (this.pastOfflineGrace()) return mk('unavailable', BRIDGE_COPY[this.degradedReason()], 'degraded');
     return mk('ok', null, 'ok');
   }
 
@@ -268,7 +287,7 @@ export class BridgeRuntime implements RelayClientHooks {
 
   // ---- RelayClientHooks ------------------------------------------------------------------------
 
-  gate(kind: 'normal' | 'probe'): { ok: true } | { ok: false; error: RelayHttpError } {
+  gate(kind: RelayGateKind): { ok: true } | { ok: false; error: RelayHttpError } {
     const refuse = (code: string): { ok: false; error: RelayHttpError } => ({
       ok: false, error: new RelayHttpError({ status: 0, code, kind: 'paused', sent: false }),
     });
@@ -278,7 +297,7 @@ export class BridgeRuntime implements RelayClientHooks {
       if (base.state === 'locked') return refuse('locked');
       return refuse(base.state);
     }
-    if (this.relayGate.kind !== 'open' && kind === 'normal') {
+    if (this.relayGate.kind !== 'open' && !passesRelayGate(this.relayGate.kind, kind)) {
       return refuse(this.relayGate.kind);
     }
     const blockedUntil = this.currentBudget.blockedUntil();
@@ -349,6 +368,11 @@ export class BridgeRuntime implements RelayClientHooks {
   }
 
   // ---- internals --------------------------------------------------------------------------------
+
+  /** Transient failures have lasted past the offline grace (status 'degraded' when no relay gate is closed). */
+  private pastOfflineGrace(): boolean {
+    return this.failingSince !== null && this.now() - this.failingSince >= OFFLINE_GRACE_MS;
+  }
 
   private base(): BridgeStatus | null {
     if (isBridgeKilled(this.deps.env ?? process.env)) return { state: 'disabled', reason: 'kill_switch' };

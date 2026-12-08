@@ -10,6 +10,7 @@ import type {
   RelayTransport,
 } from '../../../../../../../shared/types/relayProtocol';
 import type { FetchLike } from '../../../../cloud/fetchLike';
+import { THREADS_ERROR_CODES } from '../../../threadsContract';
 import type { FakeWebSocket } from './fakeWebSocket';
 
 export interface FakeRelayOptions {
@@ -100,6 +101,11 @@ export class FakeRelay {
   entitled = true;
   revokedDevice = false;
   protocolRange = { min: 1, max: 1 };
+  /**
+   * Connections whose agent-thread bind has begun: every per-connection protocol-1 call answers 426
+   * connection_bound for them, as the service does once a bind has started.
+   */
+  readonly bound = new Set<string>();
   disabled = false;
   accountsDown = false;
   readonly requests: RecordedRequest[] = [];
@@ -434,6 +440,7 @@ export class FakeRelay {
     const c = this.conns.get(decodeURIComponent(m[1]));
     if (!c || c.accountId !== this.accountId) return this.err(404, 'not_found');
     const action = m[2];
+    if (this.bound.has(c.id)) return this.err(426, THREADS_ERROR_CODES.connection_bound, { connectionId: c.id });
     if (action === 'revoke' && method === 'POST') {
       c.state = 'revoked';
       if (c.revokePending > 0) {
