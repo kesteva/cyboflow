@@ -205,6 +205,83 @@ with it, so `dl.cyboflow.com/dev/…` always serves the newest green main.
 
 ---
 
+## Deprecating the feed (when old versions can no longer update in place)
+
+The updater only installs a build signed by the identity the *installed* app
+pins (see Gotchas). A changed Developer ID, a renamed Azure publisher, or any
+other break in the update path therefore strands every install below the first
+fixed version: the app keeps finding an update it can never install. The
+**feed-status notice** is the escape hatch — a way to tell those installs to
+fetch the new installer from the website instead.
+
+It is one small JSON file next to the manifest,
+`https://updates.cyboflow.com/<variant>/feed-status.json`:
+
+```json
+{
+  "schemaVersion": 1,
+  "deprecations": [
+    { "before": "0.5.5", "platforms": ["darwin"], "message": "optional", "downloadUrl": "https://cyboflow.com/download" }
+  ]
+}
+```
+
+Every update check (boot, daily, manual) reads it first. When an entry covers
+the running platform and the installed version is **strictly below** `before`:
+
+- electron-updater is skipped entirely — no check, no unattended download;
+- a warning dialog opens once per launch — *"This version can't update itself"*
+  — with **Download latest version**, which opens `downloadUrl` in the browser;
+- the bottom-left version line becomes a persistent **Update manually →** pill,
+  and Settings → Updates / About offer **Download from website**.
+
+No file (a 404) is the normal state and means no notice. A failed fetch keeps
+whatever the app last knew, so a flaky network neither raises nor clears one.
+
+### Publishing a notice
+
+```bash
+set -a; . ~/Developer/cyboflow/.envrc.local; set +a            # the 3 R2 vars
+
+pnpm feed:status --variant stable --show                       # what is live now
+UPDATE_DRY_RUN=true pnpm feed:status --variant stable --before 0.5.5 --platform darwin
+pnpm feed:status --variant stable --before 0.5.5 --platform darwin \
+  --message "Cyboflow's signing certificate changed, so this version can't update itself."
+pnpm feed:status --variant stable --clear --platform darwin    # withdraw it
+```
+
+`--variant` is required (each feed has its own file; run it twice to cover
+both). `--platform` defaults to both; the file holds one entry per platform, so
+macOS and Windows can carry different thresholds. `--message` and `--url` are
+optional — the app has default copy and falls back to the variant's download
+page (`cyboflow.com/download`, `cyboflow.com/dev`).
+
+Rules worth knowing before you need this in a hurry:
+
+- **`before` is the first version that updates normally**, usually the first
+  build signed with the new identity. Semver ordering applies, so `0.5.5` also
+  covers every `0.5.5-dev.N`; on the dev feed name the dev build
+  (`0.5.5-dev.61`).
+- **The entry is permanent.** Installs below `before` can never update in
+  place, so leave it published; builds at or above it ignore it.
+- **Only builds that ship this check can see it.** Anything older than the
+  release that introduced `feed-status.json` never reads the file — those
+  installs need the website, the changelog or email.
+- **The file is unsigned**, unlike the update itself. The app therefore treats
+  it as untrusted: `message` is rendered as plain text, `downloadUrl` is honored
+  only for `https://` on `cyboflow.com` (anything else falls back to the
+  built-in page), and a `before` that is not strict semver is ignored rather
+  than deprecating everyone.
+- It lives on the same host as the feed, so it cannot report an outage of
+  `updates.cyboflow.com` itself.
+
+Code: `main/src/services/feedStatus.ts` (parse + match),
+`AppUpdater.refreshFeedStatus` (fetch, over the updater's own transport),
+`frontend/src/components/FeedDeprecatedDialog.tsx`,
+[`scripts/publish-feed-status.mjs`](../scripts/publish-feed-status.mjs).
+
+---
+
 ## Measuring downloads
 
 There is no download counter in the bucket. `updates.cyboflow.com` is a plain R2
@@ -269,7 +346,7 @@ polls. Neither dedupes to humans across months — that gap is Aptabase's job.
 
 | Concern | Detail |
 |---|---|
-| **Signing identity must be stable** | macOS: auto-update only accepts a build signed by the *same* Developer ID. Windows: the updater checks the installer's Authenticode CN against the `publisherName` baked into the installed app — a rename of the Azure identity is a breaking change for every installed Windows app. Don't rotate either between releases. |
+| **Signing identity must be stable** | macOS: auto-update only accepts a build signed by the *same* Developer ID. Windows: the updater checks the installer's Authenticode CN against the `publisherName` baked into the installed app — a rename of the Azure identity is a breaking change for every installed Windows app. Don't rotate either between releases. If one changes anyway, publish a feed-status notice ("Deprecating the feed" above) so stranded installs are sent to the website. |
 | **Two manifests per feed** | `latest-mac.yml` (macOS) and `latest.yml` (Windows) live side by side in each `<variant>/` prefix. Both variants' Windows artifacts carry a file literally named `latest.yml` — keep them in separate dirs until the moment each feed is published. |
 | **`.zip` is required** | `mac.target: "default"` produces `.dmg` **and** `.zip`. The updater needs the `.zip`; the `.dmg` is only for first install. |
 | **Manifest must not be cached** | `latest-mac.yml` is uploaded `no-cache`. If you front it with extra CDN caching, the app won't see new releases until the cache expires. |
