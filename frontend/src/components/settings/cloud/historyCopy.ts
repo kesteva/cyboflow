@@ -6,7 +6,7 @@
  * defined here, never a number echoed back from main; the test pins the version and the points as one pair, so the
  * text cannot change without the version changing too.
  *
- * DRAFT: the exact words are still for the owner to review. The points they must cover are what is kept, where,
+ * The owner approved these words on 2026-12-08. The points they must cover are what is kept, where,
  * how it is protected (and that it is not end-to-end encrypted), how long, how to delete it, and that thread titles
  * and membership are held whatever the setting.
  */
