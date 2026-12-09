@@ -333,6 +333,90 @@ describe('DirectorySync.renameAgent', () => {
     expect(agentRow(m, b.agentId).directory_state).toBe('registered');
     expect(patches).toHaveLength(1);
   });
+
+  it('a rename during registration survives a feed page applied before the registration answer: it is sent, not overwritten', async () => {
+    const { relay, m, sync } = setup();
+    m.feed.start();
+    const a = await seedLocalAgent(m, relay, { displayName: 'Muse' });
+    const inner = m.switcher.current;
+    let afterFeed: { directory_state?: string; display_name: string } | null = null;
+    m.switcher.use(wrapTransport(inner, {
+      registerAgent: async (body, o) => {
+        // 1. POST /agents sent with the name Muse, and it commits in the directory.
+        const res = await inner.registerAgent(body, o);
+        // 2. Before its answer is applied, the user renames the agent (still 'local': this computer only).
+        await m.store.renameAgent(null, a.agentId, { displayName: 'Muse Later' });
+        // 3. A feed page carrying the agent under the directory's name Muse is applied first.
+        await m.feed.runNow();
+        afterFeed = agentRow(m, a.agentId);
+        return res;
+      },
+    }));
+    const patches = recordPatches(m);
+    // 4. The registration answer is applied: the new name still reaches the directory.
+    await sync.registerPending();
+    // The feed registered the agent but did not take the directory's older name.
+    expect(afterFeed).toMatchObject({ directory_state: 'registered', display_name: 'Muse Later' });
+    expect(patches.map(({ clientOpId: _op, ...rest }) => rest)).toEqual([{ name: 'Muse Later' }]);
+    expect(agentRow(m, a.agentId)).toMatchObject({ display_name: 'Muse Later', directory_name_owed: null });
+    expect(await directoryName(m, a.agentId)).toBe('Muse Later');
+    await m.feed.runNow();
+    expect(agentRow(m, a.agentId).display_name).toBe('Muse Later');
+  });
+
+  it('a name owed to the directory is kept when sending it fails, not taken back by the feed, and sent by the next run', async () => {
+    const { relay, m, sync } = setup();
+    m.feed.start();
+    const a = await seedLocalAgent(m, relay, { displayName: 'Muse' });
+    const inner = m.switcher.current;
+    let renamed = false;
+    m.switcher.use(wrapTransport(inner, {
+      registerAgent: async (body, o) => {
+        const res = await inner.registerAgent(body, o);
+        if (!renamed) {
+          renamed = true;
+          await m.store.renameAgent(null, a.agentId, { displayName: 'Muse Later' });
+        }
+        return res;
+      },
+    }));
+    relay.inject({ route: 'patchAgent', times: 1 }, { kind: 'network' });
+    expect(await sync.registerPending()).toMatchObject({ outcome: 'done', registered: [a.agentId] });
+    expect(agentRow(m, a.agentId)).toMatchObject({ display_name: 'Muse Later', directory_name_owed: 1 });
+    expect(await directoryName(m, a.agentId)).toBe('Muse');
+    // The directory still says Muse: the owed local name is not overwritten.
+    await m.feed.runNow();
+    expect(agentRow(m, a.agentId).display_name).toBe('Muse Later');
+    // A later run sends it, and only then is it no longer owed.
+    expect(await sync.registerPending()).toMatchObject({ outcome: 'done', registered: [] });
+    expect(await directoryName(m, a.agentId)).toBe('Muse Later');
+    expect(agentRow(m, a.agentId)).toMatchObject({ display_name: 'Muse Later', directory_name_owed: null });
+  });
+
+  it('a registration whose answer was lost and is repeated with the new name still sends the new name', async () => {
+    const { relay, m, sync } = setup();
+    const a = await seedLocalAgent(m, relay, { displayName: 'Muse' });
+    relay.inject({ route: 'registerAgent', times: 1 }, { kind: 'lost_response' });
+    expect((await sync.registerPending()).outcome).toBe('failed');
+    // Renamed here while the directory already holds the entry under Muse.
+    await m.store.renameAgent(null, a.agentId, { displayName: 'Muse Later' });
+    const patches = recordPatches(m);
+    await sync.registerPending();
+    expect(patches.map(({ clientOpId: _op, ...rest }) => rest)).toEqual([{ name: 'Muse Later' }]);
+    expect(await directoryName(m, a.agentId)).toBe('Muse Later');
+    expect(agentRow(m, a.agentId).directory_name_owed).toBeNull();
+  });
+
+  it('a rename before registration starts is carried by the registration itself, with no extra request', async () => {
+    const { relay, m, sync } = setup();
+    const a = await seedLocalAgent(m, relay, { displayName: 'Muse' });
+    await m.store.renameAgent(null, a.agentId, { displayName: 'Muse Later' });
+    const patches = recordPatches(m);
+    await sync.registerPending();
+    expect(patches).toEqual([]);
+    expect(await directoryName(m, a.agentId)).toBe('Muse Later');
+    expect(agentRow(m, a.agentId).directory_name_owed).toBeNull();
+  });
 });
 
 /** A transport that answers like `inner`, with some methods replaced. */

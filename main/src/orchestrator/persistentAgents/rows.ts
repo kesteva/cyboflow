@@ -104,6 +104,11 @@ export interface AgentRow {
   registered_at?: string | null;
   /** Migration 156: the agent's handle in the account directory (NULL until the directory reported it). */
   relay_handle?: string | null;
+  /**
+   * Migration 160: 1 while a name given on this machine has not reached the account directory yet (a rename while
+   * the agent was not registered); NULL otherwise. The feed does not take the directory's name over it.
+   */
+  directory_name_owed?: number | null;
 }
 
 export interface ConnectionRow {

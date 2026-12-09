@@ -79,6 +79,32 @@ export function listAgentsToRegister(core: StoreCore, identity: ThreadsIdentity)
   return out;
 }
 
+/**
+ * Agents of this account in the directory whose name given on this machine has not reached it yet
+ * (directory_name_owed): renamed while their registration was in flight, and the name could not be sent since.
+ */
+export function listAgentsOwingDirectoryName(core: StoreCore, identity: ThreadsIdentity): string[] {
+  const rows = core.stmt(
+    `SELECT id FROM persistent_agents
+      WHERE directory_name_owed = 1 AND directory_state != 'local' AND account_id = ? AND origin = ?
+      ORDER BY created_at ASC, id ASC`,
+  ).all(identity.accountId, identity.origin) as Array<{ id: string }>;
+  return rows.map((r) => r.id);
+}
+
+/**
+ * The directory accepted `name` for this agent: it is no longer owed. Only while the agent still has that name (a
+ * later rename here is owed in its turn).
+ */
+export function clearDirectoryNameOwed(core: StoreCore, agentId: string, name: string): Promise<void> {
+  return core.write(agentId, () => {
+    core.stmt(
+      'UPDATE persistent_agents SET directory_name_owed = NULL, updated_at = ? WHERE id = ? AND display_name = ? AND directory_name_owed = 1',
+    ).run(core.iso(), agentId, name);
+    return { result: undefined, emits: [] };
+  });
+}
+
 /** True when another agent on this machine uses `handle`. */
 export function isHandleTakenLocally(core: StoreCore, handle: string, exceptAgentId: string | null): boolean {
   return core.stmt('SELECT 1 FROM persistent_agents WHERE handle = ? AND id IS NOT ?').get(handle, exceptAgentId) !== undefined;
@@ -225,6 +251,16 @@ export function renameAgent(
     }
     if (displayName !== undefined) {
       core.stmt('UPDATE persistent_agents SET display_name = ?, updated_at = ? WHERE id = ?').run(displayName, now, agentId);
+    }
+    // A new name given here for an agent the directory does not know yet is owed to it (a registration already in
+    // flight asked for the old one). Once the directory answers with the agent's name, it is no longer owed.
+    const name = displayName ?? row.display_name;
+    const wasOwed = row.directory_name_owed === 1;
+    const owed = input.relay
+      ? wasOwed && !(typeof input.relay.name === 'string' && cut(input.relay.name.trim(), 80) === name)
+      : wasOwed || ((row.directory_state ?? 'local') === 'local' && displayName !== undefined && displayName !== row.display_name);
+    if (owed !== wasOwed) {
+      core.stmt('UPDATE persistent_agents SET directory_name_owed = ? WHERE id = ?').run(owed ? 1 : null, agentId);
     }
     if (input.relay && identity) {
       const fresh = getAgentRow(core, agentId) ?? row;
@@ -425,7 +461,8 @@ export function adoptAgentInTxn(core: StoreCore, identity: ThreadsIdentity, agen
  *   when the handle is free on this machine; otherwise the local handle stays and the agent shows as needing a
  *   rename.
  * - A name change made in the directory is followed here, whichever computer created the agent (the name has no
- *   addressing or branch effect, so the directory's name is always taken).
+ *   addressing or branch effect), except while this machine still owes the directory a newer name
+ *   (directory_name_owed): that name is kept and sent; once the directory reports it, nothing is owed.
  * - Archived in the directory: archived here. An adopted agent also follows an unarchive.
  * - No connection (disconnected elsewhere): the current row is revoked, its remote revoke done.
  * - Another connection is now the agent's (replaced elsewhere, or this machine's own replace whose answer was
@@ -448,7 +485,13 @@ export function applyDirectoryChangesInTxn(
       .run(agent.handle, now, before.id);
   }
   if (typeof agent.name === 'string' && agent.name.trim() !== '') {
-    core.stmt('UPDATE persistent_agents SET display_name = ?, updated_at = ? WHERE id = ?').run(cut(agent.name.trim(), 80), now, before.id);
+    const name = cut(agent.name.trim(), 80);
+    if (before.directory_name_owed !== 1) {
+      core.stmt('UPDATE persistent_agents SET display_name = ?, updated_at = ? WHERE id = ?').run(name, now, before.id);
+    } else if (name === before.display_name) {
+      // The directory has the name this machine owed it: nothing is owed any more.
+      core.stmt('UPDATE persistent_agents SET directory_name_owed = NULL, updated_at = ? WHERE id = ?').run(now, before.id);
+    }
   }
   if (agent.archived === true) {
     core.stmt('UPDATE persistent_agents SET archived_at = COALESCE(archived_at, ?), updated_at = ? WHERE id = ?').run(now, now, before.id);

@@ -749,7 +749,7 @@ never deleted); any other thread has a client-minted `th_` id and 1–8 agent me
 position is `(epoch, seq)`: `seq` counts per thread, `epoch` changes only when cyboflow cloud is
 restored, and every bound and marker compares in write order (`compareWriteOrder`).
 
-- **Tables** (migrations 154–159): `persistent_agent_threads` (summary, round state, clear bound,
+- **Tables** (migrations 154–160): `persistent_agent_threads` (summary, round state, clear bound,
   epoch starts, read marker, sync positions, the per-machine "opened here" mark),
   `persistent_agent_thread_members` (current members), `persistent_agent_thread_messages` (records,
   pending posts and the pre-cut-over rows, unique on `(thread_id, epoch, seq)`, `record_id` and
@@ -777,8 +777,10 @@ restored, and every bound and marker compares in write order (`compareWriteOrder
   page), `ThreadDeletes` (the delete ledger), `ThreadManagement` (create, rename, archive, turn
   limit, delete or clear; group membership, Continue and Move to thread), `HistorySettings` (the
   account's history option, kept size and quota), `DirectorySync` (registers this machine's agents
-  in the account directory; a taken handle is stored provisional and renamed by the user; agents
-  created elsewhere are adopted from the feed as read-only mirrors), `AgentLifecycle` (replace,
+  in the account directory; a taken handle is stored provisional and renamed by the user; a name
+  given here before the directory has it is kept as owed (migration 160), not overwritten by the
+  feed, and sent until the directory accepts it; agents created elsewhere are adopted from the feed
+  as read-only mirrors), `AgentLifecycle` (replace,
   repair, disconnect and probe as directory operations with a compare-and-set on the agent's
   generation, from any machine) and `ConnectionBinder` with `LegacyInboundMirror` (a connection
   moves onto threads by a bind; until then a read-only protocol-1 pull mirrors its replies and never

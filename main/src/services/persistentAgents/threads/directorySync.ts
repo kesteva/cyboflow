@@ -24,8 +24,9 @@
  *   handle. The handle of an agent whose account handle only clashes with another agent on this machine (a local
  *   placeholder) is also renamed here only: the account's handle is fine on every other computer, so renaming it
  *   there would be wrong. Its name still goes to the directory.
- * - An agent renamed while its registration was in flight is registered under the old name; its new name is sent
- *   once the registration answered.
+ * - An agent renamed while its registration was in flight is registered under the old name. The new name is kept
+ *   as owed to the directory (the feed does not take the directory's older name over it) and sent once the
+ *   registration answered; if sending fails it stays owed and the next run sends it.
  *
  * Every call is pinned to the identity read when the work started, and a result that comes back after another
  * identity signed in is dropped.
@@ -63,7 +64,7 @@ export const REGISTRATION_REFUSED_COPY =
 export type DirectorySyncStore = Pick<
   PersistentAgentStore,
   'listAgentsToRegister' | 'markAgentRegistered' | 'recordAgentDirectoryError' | 'renameAgent'
-  | 'getAgentRow' | 'isHandleTakenLocally'
+  | 'getAgentRow' | 'isHandleTakenLocally' | 'listAgentsOwingDirectoryName' | 'clearDirectoryNameOwed'
 >;
 
 export interface DirectorySyncDeps {
@@ -135,14 +136,23 @@ export class DirectorySync {
     const registered: string[] = [];
     const conflicts: string[] = [];
     const refused: string[] = [];
+    // An agent whose owed name was tried right after its registration is not tried again in the same run.
+    const triedName = new Set<string>();
     for (const agent of this.deps.store.listAgentsToRegister(storeIdentity(identity))) {
       const r = await this.registerOne(identity, agent);
       if (r.kind === 'stop') return r.result;
+      triedName.add(agent.agentId);
       if (r.kind === 'refused') refused.push(agent.agentId);
       else {
         registered.push(agent.agentId);
         if (r.conflict) conflicts.push(agent.agentId);
       }
+    }
+    // Names given here that an earlier run could not send.
+    for (const agentId of this.deps.store.listAgentsOwingDirectoryName(storeIdentity(identity))) {
+      if (triedName.has(agentId)) continue;
+      if (!stillSignedInAs(this.deps.transport, identity)) return { outcome: 'paused', reason: 'identity_changed' };
+      await this.sendOwedName(identity, agentId, null);
     }
     return { outcome: 'done', registered, conflicts, refused };
   }
@@ -175,7 +185,7 @@ export class DirectorySync {
     this.deps.logger.info('[persistent-agents] agent registered in the account directory', {
       agentId: agent.agentId, handleConflict: view.handleConflict !== null,
     });
-    await this.sendNameChangedDuringRegistration(identity, agent);
+    await this.sendOwedName(identity, agent.agentId, view.name);
     this.deps.onRegistered?.(agent.agentId);
     return { kind: 'registered', conflict: view.handleConflict !== null };
   }
@@ -211,23 +221,29 @@ export class DirectorySync {
   }
 
   /**
-   * The agent was renamed on this machine while its registration was in flight: the directory holds the name the
-   * registration sent, so the name it has now is sent once. Best effort: a failure is logged and the next rename
-   * sends it.
+   * Send the name this machine owes the directory for an agent (renamed here while its registration was in flight).
+   * `directoryName` is the name the directory answered with, when known: equal to the agent's name, nothing is sent.
+   * It stops being owed only once the directory has it; a failure is logged and the next run sends it again.
    */
-  private async sendNameChangedDuringRegistration(identity: ThreadsTransportIdentity, agent: AgentToRegister): Promise<void> {
-    const row = this.deps.store.getAgentRow(agent.agentId);
-    if (!row || row.display_name === agent.displayName) return;
-    try {
-      await this.deps.transport.patchAgent(agent.agentId, { clientOpId: this.newOpId(), name: row.display_name }, pinnedTo(identity));
-      this.deps.logger.info('[persistent-agents] a name changed during registration was sent to the account directory', {
-        agentId: agent.agentId,
-      });
-    } catch (err) {
-      this.deps.logger.warn('[persistent-agents] a name changed during registration could not be sent', {
-        agentId: agent.agentId, error: errorName(err),
-      });
+  private async sendOwedName(identity: ThreadsTransportIdentity, agentId: string, directoryName: string | null): Promise<void> {
+    const { store, transport } = this.deps;
+    const row = store.getAgentRow(agentId);
+    if (!row || row.directory_name_owed !== 1) return;
+    const name = row.display_name;
+    if (typeof directoryName === 'string' && directoryName.trim() === name) {
+      await store.clearDirectoryNameOwed(agentId, name);
+      return;
     }
+    try {
+      await transport.patchAgent(agentId, { clientOpId: this.newOpId(), name }, pinnedTo(identity));
+    } catch (err) {
+      this.deps.logger.warn('[persistent-agents] a name given on this computer could not be sent to the account directory yet', {
+        agentId, error: errorName(err),
+      });
+      return;
+    }
+    await store.clearDirectoryNameOwed(agentId, name);
+    this.deps.logger.info('[persistent-agents] a name given on this computer was sent to the account directory', { agentId });
   }
 
   /**

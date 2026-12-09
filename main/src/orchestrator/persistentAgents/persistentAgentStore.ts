@@ -530,6 +530,16 @@ export class PersistentAgentStore {
     return directoryWrites.renameAgent(this.core, identity, agentId, input);
   }
 
+  /** Agents of this account in the directory that still owe it a name given here. */
+  listAgentsOwingDirectoryName(identity: ThreadsIdentity): string[] {
+    return directoryWrites.listAgentsOwingDirectoryName(this.core, identity);
+  }
+
+  /** The directory accepted `name` for this agent: no longer owed (only while the agent still has that name). */
+  clearDirectoryNameOwed(agentId: string, name: string): Promise<void> {
+    return directoryWrites.clearDirectoryNameOwed(this.core, agentId, name);
+  }
+
   // ---- Connection lifecycle through the directory (store/lifecycleWrites.ts) --------------------------
 
   /** The swap target moves to 'activating' (a replace through the directory starts or resumes). */
