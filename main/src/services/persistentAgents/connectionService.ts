@@ -315,7 +315,9 @@ export class ConnectionService {
    * idempotent protocol-1 outbound path (the reconcile re-post: the probe's id is its envelope id). It is not a
    * user post (those are held until the bind): it is the envelope whose pickup, followed by a reply, is the
    * connection's round-trip evidence. Returns whether the relay took it; a failure releases the probe window so
-   * the next verify tries again, and a 426 connection_bound records the connection as bound elsewhere.
+   * the next verify tries again, and a 426 connection_bound records the connection as bound elsewhere. A probe the
+   * relay took is written into the agent's home thread at once (store.recordLegacyProbe), before any reply to it
+   * can be mirrored, so the thread shows the test message above the reply.
    */
   private async sendProtocolOneProbe(connector: AgentConnector, h: ConnectionHandle, probe: ProtocolOneProbe): Promise<boolean> {
     const item: ReconcileItem = {
@@ -324,7 +326,16 @@ export class ConnectionService {
     };
     try {
       const [res] = await connector.reconcile(h, [item], item.createdAt, { signal: AbortSignal.timeout(CALL_TIMEOUT_MS) });
-      if (res?.outcome === 'found') return true;
+      if (res?.outcome === 'found') {
+        await this.deps.store.recordLegacyProbe(h.connectionId, {
+          messageId: probe.messageId, body: probe.body, at: item.createdAt, sentAt: res.receipt.acceptedAt,
+        }).catch((err: unknown) => {
+          this.deps.logger.warn('[persistent-agents] verification probe sent but not recorded in the thread', {
+            connectionId: h.connectionId, error: err instanceof Error ? err.name : 'unknown',
+          });
+        });
+        return true;
+      }
       this.deps.logger.warn('[persistent-agents] verification probe refused', { connectionId: h.connectionId });
     } catch (err) {
       if (isConnectionBound(err)) await this.deps.store.recordConnectionBindState(h.connectionId, 'importing').catch(() => false);

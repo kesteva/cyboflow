@@ -110,7 +110,7 @@ export type { ClaimedPost, NewPostInput, SettlePostOutcome, SettlePostResult } f
 export type { AgentToRegister } from './store/directoryWrites';
 export { HANDLE_CONFLICT_COPY } from './store/directoryWrites';
 export { REPLACE_LOST_COPY, THREADS_REPLACE_FROM } from './store/lifecycleWrites';
-export type { BindCandidate, LegacyAmbiguousOutcome, LegacyAmbiguousSettle } from './store/cutoverWrites';
+export type { BindCandidate, LegacyAmbiguousOutcome, LegacyAmbiguousSettle, LegacyProbeSent } from './store/cutoverWrites';
 export { CUTOVER_UNCONFIRMED_COPY } from './store/cutoverWrites';
 
 export type PersistentAgentStoreOptions = StoreCoreOptions;
@@ -567,6 +567,11 @@ export class PersistentAgentStore {
   /** One read-only pull mirrored into the agent's home thread, with the connection's facts (one transaction). */
   applyLegacyPull(connectionId: string, batch: InboundBatch, opts: { expectedRelayEpoch?: number | null } = {}): Promise<ApplyInboundResult> {
     return cutoverWrites.applyLegacyPull(this.core, connectionId, batch, opts);
+  }
+
+  /** A verification probe the relay took, as a pre-cut-over outbound row of the home thread (once per envelope id). */
+  recordLegacyProbe(connectionId: string, probe: cutoverWrites.LegacyProbeSent): Promise<string | null> {
+    return cutoverWrites.recordLegacyProbe(this.core, connectionId, probe);
   }
 
   /** A connection's bind state as this machine learned it (never lowered). */
