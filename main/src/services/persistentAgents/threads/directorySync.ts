@@ -249,7 +249,8 @@ export class DirectorySync {
   /**
    * Rename an agent: its name, its handle, or both (the "Rename to use" path of a handle conflict sends the
    * handle alone). The account directory gets what changed in one request (the handle only when it differs from
-   * the directory's), then this machine writes both. Throws InvalidAgentInputError, HandleTakenError (on this
+   * the directory's, or always while the agent is in a handle conflict, so taking the provisional handle settles
+   * it), then this machine writes both. Throws InvalidAgentInputError, HandleTakenError (on this
    * machine or in the account; nothing is renamed then), AgentNotFoundError, or a ConnectorError when the
    * directory could not be reached.
    */
@@ -266,9 +267,12 @@ export class DirectorySync {
       await store.renameAgent(null, agentId, { handle, displayName });
       return outcome(null);
     }
-    const placeholder = agentRegistration(row) === 'local_placeholder';
-    // A placeholder's handle clashes with another agent on this machine only: its handle rename stays here.
-    const sendHandle = handle !== undefined && !placeholder && handle !== (row.relay_handle ?? row.handle) ? handle : undefined;
+    const registration = agentRegistration(row);
+    const placeholder = registration === 'local_placeholder';
+    // A placeholder's handle clashes with another agent on this machine only: its handle rename stays here. In a
+    // handle conflict the handle is always sent, even the directory's provisional one: that is what settles it.
+    const sendHandle = handle !== undefined && !placeholder
+      && (registration === 'handle_conflict' || handle !== (row.relay_handle ?? row.handle)) ? handle : undefined;
     const sendName = displayName !== undefined && displayName !== row.display_name ? displayName : undefined;
     if (sendHandle === undefined && sendName === undefined) {
       await store.renameAgent(null, agentId, { handle, displayName });

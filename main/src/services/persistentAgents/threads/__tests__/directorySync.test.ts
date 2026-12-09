@@ -179,6 +179,31 @@ describe('DirectorySync.renameAgent', () => {
     expect(agentHandleConflict(row)).toBe(false);
   });
 
+  it('accepting the provisional handle the directory gave clears the conflict', async () => {
+    const relay = new FakeThreadsRelay();
+    const other = relay.device({ deviceId: 'dev_other' });
+    await other.registerAgent({
+      agentId: 'aaaaaaaa-0000-4000-8000-000000000001', clientOpId: op('reg'), handle: 'muse', name: 'Muse', vendor: 'v',
+      connectionId: relay.createConnection(),
+    });
+    const { m, sync } = setup({ relay });
+    m.feed.start();
+    const a = await seedLocalAgent(m, relay, { displayName: 'Muse' });
+    await sync.registerPending();
+    const provisional = agentRow(m, a.agentId).relay_handle!;
+    expect(provisional).toMatch(/^muse-[0-9a-f]{4}$/);
+    const patches = recordPatches(m);
+    expect(await sync.renameAgent(a.agentId, { handle: provisional }))
+      .toEqual({ handle: provisional, displayName: 'Muse', relayHandle: provisional });
+    expect(patches.map(({ clientOpId: _op, ...rest }) => rest)).toEqual([{ handle: provisional }]);
+    const row = agentRow(m, a.agentId);
+    expect(row).toMatchObject({ handle: provisional, relay_handle: provisional, directory_state: 'registered', directory_error: null });
+    expect(agentHandleConflict(row)).toBe(false);
+    // The feed does not bring the conflict back.
+    await m.feed.runNow();
+    expect(agentHandleConflict(agentRow(m, a.agentId))).toBe(false);
+  });
+
   it('a handle taken in the account is HandleTakenError and nothing changes here', async () => {
     const relay = new FakeThreadsRelay();
     const other = relay.device({ deviceId: 'dev_other' });
