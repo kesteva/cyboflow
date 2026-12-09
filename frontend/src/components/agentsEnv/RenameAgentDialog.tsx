@@ -41,6 +41,9 @@ export function RenameAgentDialog({
   const renameAgent = usePersistentAgentsStore((s) => s.renameAgent);
   const [name, setName] = useState(agent.displayName);
   const [handle, setHandle] = useState(agent.handle);
+  // What the dialog opened with. "Changed" is measured against this, not the live row: a rename from another
+  // computer while the dialog is open must not turn Rename on, nor be undone by fields the user never touched.
+  const [baseline, setBaseline] = useState({ displayName: agent.displayName, handle: agent.handle });
   const [busy, setBusy] = useState(false);
   const [nameError, setNameError] = useState<string | null>(null);
   const [handleError, setHandleError] = useState<string | null>(null);
@@ -50,6 +53,7 @@ export function RenameAgentDialog({
     if (!isOpen) return;
     setName(agent.displayName);
     setHandle(agent.handle);
+    setBaseline({ displayName: agent.displayName, handle: agent.handle });
     setBusy(false);
     setNameError(null);
     setHandleError(null);
@@ -60,8 +64,8 @@ export function RenameAgentDialog({
 
   const nextName = name.trim();
   const nextHandle = handle.trim();
-  const nameChanged = nextName !== agent.displayName;
-  const handleChanged = nextHandle !== agent.handle;
+  const nameChanged = nextName !== baseline.displayName;
+  const handleChanged = nextHandle !== baseline.handle;
   const nameClientError = nameChanged ? validateDisplayName(name) : null;
   const handleClientError = handleChanged && !isValidHandle(nextHandle) ? HANDLE_RULE_COPY : null;
   const canSubmit = (nameChanged || handleChanged) && nameClientError === null && handleClientError === null && !busy;

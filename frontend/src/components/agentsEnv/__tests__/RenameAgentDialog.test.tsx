@@ -117,6 +117,22 @@ describe('RenameAgentDialog', () => {
     await waitFor(() => expect(renameMutate).toHaveBeenLastCalledWith({ agentId: 'a1', displayName: 'Dots', handle: 'dots' }));
   });
 
+  it('a rename from another computer while open does not turn Rename on, and is not sent back', async () => {
+    const onClose = vi.fn();
+    const { rerender } = render(<RenameAgentDialog agent={makeAgent()} isOpen onClose={onClose} />);
+    rerender(<RenameAgentDialog agent={makeAgent({ displayName: 'Dot Prime', handle: 'dot-prime' })} isOpen onClose={onClose} />);
+    const submit = screen.getByTestId('rename-agent-submit');
+    expect((screen.getByTestId('rename-agent-name') as HTMLInputElement).value).toBe('My dot');
+    expect(submit).toBeDisabled();
+    fireEvent.submit(screen.getByTestId('rename-agent-form'));
+    expect(renameMutate).not.toHaveBeenCalled();
+    // Editing only the handle sends only the handle, not the stale name the dialog opened with.
+    fireEvent.change(screen.getByTestId('rename-agent-handle'), { target: { value: 'dots' } });
+    expect(submit).toBeEnabled();
+    fireEvent.click(submit);
+    await waitFor(() => expect(renameMutate).toHaveBeenCalledWith({ agentId: 'a1', handle: 'dots' }));
+  });
+
   it('a taken handle shows under the handle field and keeps the dialog open', async () => {
     renameMutate.mockResolvedValue({ ok: false, error: 'handle_taken', message: 'x', field: 'handle' });
     const { handle, submit, onClose } = mount();
