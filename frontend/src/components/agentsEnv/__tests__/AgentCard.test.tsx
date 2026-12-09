@@ -320,6 +320,25 @@ describe('AgentCard', () => {
       expect(renameMutate).not.toHaveBeenCalled();
     });
 
+    it('every agent, conflicted or not, offers Rename…, which opens the dialog and renames nothing on its own', async () => {
+      for (const agent of [makeAgent(), conflicted(), makeAgent({ adopted: true, accountHandle: 'my-dot' })]) {
+        const { unmount } = render(<AgentCard agent={agent} {...handlers()} />);
+        expect(screen.getByTestId('agent-rename')).toHaveTextContent('Rename…');
+        unmount();
+      }
+      render(<AgentCard agent={makeAgent()} {...handlers()} />);
+      expect(screen.queryByTestId('rename-agent-dialog')).toBeNull();
+      fireEvent.click(screen.getByTestId('agent-rename'));
+      expect(screen.getByTestId('rename-agent-dialog')).toBeInTheDocument();
+      expect((screen.getByTestId('rename-agent-name') as HTMLInputElement).value).toBe('My dot');
+      expect(renameMutate).not.toHaveBeenCalled();
+      fireEvent.change(screen.getByTestId('rename-agent-name'), { target: { value: 'Dot Prime' } });
+      expect(renameMutate).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByTestId('rename-agent-submit'));
+      await waitFor(() => expect(renameMutate).toHaveBeenCalledWith({ agentId: 'a1', displayName: 'Dot Prime' }));
+      await waitFor(() => expect(screen.queryByTestId('rename-agent-dialog')).toBeNull());
+    });
+
     it('an adopted agent that is connected: its card shows the mirrored connection, Pairing details (for a new code) and no Reconnect', () => {
       const lastSeenAt = new Date(Date.now() - 60_000).toISOString();
       render(<AgentCard agent={makeAgent({ adopted: true, connection: makeConnection({ lastSeenAt, mirrored: true }) })} {...handlers()} />);
