@@ -6,6 +6,24 @@ The format is loosely based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [0.5.4] — 2026-12-09
+
+### Added
+
+- **Update-feed notices.** Each update check also reads a status file next to the update feed.
+  When it says your build can no longer update in place, the app skips the automatic update and
+  points you to the website instead: a dialog once per launch, an *Update manually* pill in the
+  sidebar, and a *Download from website* action in Settings and About.
+
+### Fixed
+
+- A sandboxed Codex agent can write to its run's artifacts folder (screenshots, prototypes).
+  Before, every artifact write stopped on an approval prompt.
+- A Sprint lane works on its own task. A Codex lane could pick up a sibling's task and be marked
+  integrated with no code of its own.
+- Two sessions created at the same moment with the same name no longer share one worktree.
+- A refused launch in the session wizard scrolls its error into view instead of failing silently.
+
 ## [0.5.3] — 2026-11-09
 
 ### Added
