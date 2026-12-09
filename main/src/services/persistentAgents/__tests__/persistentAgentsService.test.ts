@@ -304,6 +304,27 @@ describe('PersistentAgentsService', () => {
     expect(out.connectionId).toBe(other.connectionId);
   });
 
+  it('repairing the current connection of a registered, bound, locally created agent goes through the directory repair, never the connector', async () => {
+    const fake = createFakeConnector({ now: () => h.clock.now() });
+    h = makeHarness({ connectors: [fake], cutover: true });
+    const threads = stubThreads();
+    (threads.lifecycle.repair as ReturnType<typeof vi.fn>).mockImplementation(async (id: string) => ({
+      connectionId: h.store.getCurrentConnection(id)?.id ?? '', generation: 2, pairingCode: 'AMBER-RIVER-1001', token: null,
+    }));
+    const svc = makeService(ON, threads);
+    const { agentId, connectionId } = await svc.connect({ agent: { displayName: 'Dot', vendor: 'openai-dots' }, connection: BRIDGE });
+    h.raw.prepare(`UPDATE persistent_agents SET relay_generation = 1, directory_state = 'registered' WHERE id = ?`).run(agentId);
+    h.raw.prepare(`UPDATE persistent_agent_connections SET state = 'verified', bind_state = 'bound' WHERE id = ?`).run(connectionId);
+    const before = fake.calls.filter((c) => c.method === 'repairPairing').length;
+
+    const pairing = await svc.repairPairing({ connectionId });
+
+    expect(pairing.pairingCode).toBe('AMBER-RIVER-1001');
+    expect(pairing.connectionId).toBe(connectionId);
+    expect(threads.lifecycle.repair).toHaveBeenCalledWith(agentId);
+    expect(fake.calls.filter((c) => c.method === 'repairPairing')).toHaveLength(before);
+  });
+
   it('an adopted agent on a mirrored connection: Stop is refused here; Pairing, verify, Reconnect and Disconnect go through the account', async () => {
     // A connector that would accept Stop, to show the refusal comes from the mirror and not from the descriptor.
     const fake = createFakeConnector({ withControl: true, descriptor: { ...BRIDGE_FIXTURE_DEFINITION.capabilities, control: ['interrupt'] } });

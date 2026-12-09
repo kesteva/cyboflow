@@ -350,8 +350,13 @@ describe('AgentLifecycle: repair, disconnect, probe', () => {
     await other.repairAgent(agent.agentId, { clientOpId: op('rp'), expectGeneration: 1 });
     await expect(lifecycle.repair(agent.agentId)).rejects.toMatchObject({ name: 'ConnectorError', kind: 'conflict', code: 'generation_conflict' });
     expect(m.store.getAgentRow(agent.agentId)?.relay_generation).toBe(2);
+    const urlBefore = JSON.parse(m.store.getConnectionRow(agent.connectionId)?.remote_json ?? '{}').mcpUrl;
     const r = await lifecycle.repair(agent.agentId);
     expect(r).toMatchObject({ connectionId: agent.connectionId, generation: 3, token: null });
+    // The same connection keeps its id and connector URL.
+    expect(m.store.getCurrentConnection(agent.agentId)?.id).toBe(agent.connectionId);
+    expect(urlBefore).toEqual(expect.stringContaining('http'));
+    expect(JSON.parse(m.store.getConnectionRow(agent.connectionId)?.remote_json ?? '{}').mcpUrl).toBe(urlBefore);
     expect(r.pairingCode).toMatch(/\w/);
     const bodies = spy.calls.filter((c) => c.route === 'repairAgent').map((c) => (c.args[1] as { expectGeneration: number }).expectGeneration);
     expect(bodies).toEqual([1, 2]);
