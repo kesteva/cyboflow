@@ -223,6 +223,26 @@ staging), and know that switching them off again stops every send the same way.
 - Automated: `tests/agents-environments.spec.ts` (a blocking smoke test), `__tests__/agentsWiring.test.ts`,
   `IntegrationsSettings.test.tsx`.
 
+### M20. Rename an agent
+
+- [ ] On A, open `muse`'s card -> "Rename…". -> the dialog shows the name and handle filled in, Rename stays off
+  until something changes, and the scope line says the change reaches every computer signed in to the account.
+  Change the name to `Muse Prime` and press Rename. -> A shows `Muse Prime` on the card, the rail and the thread
+  header; within one feed tick B shows it too.
+- [ ] The reverse: on B (which adopted `muse`), rename it to `Muse` again. -> A, the computer that created it,
+  shows `Muse` within one feed tick.
+- [ ] On A, rename `duet`'s handle to `duet-two` (a member of `Launch plan` from M5). -> the card reads
+  `cf/duet-two/`, B follows it, the composer's `@` list in `Launch plan` offers `@duet-two`, and the next message
+  the vendors receive in that thread lists `@duet-two` in its roster. Older messages still read `@duet`.
+- [ ] Rename to a handle another agent of the account uses. -> "Another agent already uses this handle." shows
+  under Handle and the name is not changed either.
+- [ ] Sign out of cyboflow cloud (or start a data directory with no account) and rename an agent that was never
+  added to the account. -> the rename works and the scope line says it applies to this computer. Renaming an
+  agent of the account while signed out is refused with the sign-in copy.
+- Automated: `threads/__tests__/directorySync.test.ts`, `threads/__tests__/adoption.test.ts`,
+  `__tests__/persistentAgentsService.test.ts`; renderer: `RenameAgentDialog.test.tsx`, `AgentCard.test.tsx`.
+  **Look** at the dialog and the card after a rename.
+
 ## Recording the run
 
 For each pass note the build (`git rev-parse --short HEAD` of this checkout), the service's version, the date,
