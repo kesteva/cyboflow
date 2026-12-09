@@ -562,6 +562,7 @@ describe('ConnectAgentDialog: pairing', () => {
     });
 
     it('is absent while a switch is pending', async () => {
+      // The switch target is paired too, so only the pending-switch check can hide the button.
       seed(
         makeAgent({
           connection: pairedConn(),
@@ -570,7 +571,7 @@ describe('ConnectAgentDialog: pairing', () => {
             swapState: 'awaiting_verify',
             startedAt: '2026-10-07T10:00:00.000Z',
             waiting: null,
-            connection: makeConnection({ id: 'c2', state: 'pending', pairedClient: null }),
+            connection: pairedConn({ id: 'c2', state: 'pending' }),
           },
         }),
       );
