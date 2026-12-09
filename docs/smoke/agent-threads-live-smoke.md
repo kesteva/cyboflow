@@ -85,7 +85,9 @@ staging), and know that switching them off again stops every send the same way.
 
 - [ ] On A, create the group `Launch plan` with `muse`, `duet` and a third agent. -> the dialog shows the
   membership text (every member's vendor receives every message, and agents can be influenced by each
-  other's text) and offers "Share the last 20 messages" when adding later. Post `@duet go`. -> `duet`'s
+  other's text, and that every member can read back the whole thread, including messages from before it was
+  added) and offers "Share the last 20 messages" when adding later, with a line saying it sends them now and the
+  agent can read back earlier messages either way. Post `@duet go`. -> `duet`'s
   envelope is marked as addressed to it; `muse` and the third get the message as context only, with the
   quoted header; `duet`'s reply is passed to the others as quoted context.
 - Automated: `threads/__tests__/groupThreads.test.ts`, `__tests__/threads.groupMachines.test.ts`; renderer:
@@ -242,6 +244,18 @@ staging), and know that switching them off again stops every send the same way.
 - Automated: `threads/__tests__/directorySync.test.ts`, `threads/__tests__/adoption.test.ts`,
   `__tests__/persistentAgentsService.test.ts`; renderer: `RenameAgentDialog.test.tsx`, `AgentCard.test.tsx`.
   **Look** at the dialog and the card after a rename.
+
+### M21. An agent reads back a thread
+
+- [ ] On A, add a fourth agent to `Launch plan` from M5 after a few messages, choosing "Share nothing". Ask the new
+  agent (through its vendor) to read the thread's history. -> it gets the messages from before it was added,
+  newest first, in pages; asking for the next page continues where the last one ended.
+- [ ] Ask `muse` for the history of its private thread with you. -> it works the same way: newest first, in pages.
+- [ ] On A, use "Clear thread everywhere" on `Launch plan` (or delete the thread), then ask a member for the
+  history again. -> nothing older than the clear comes back.
+- [ ] Note a receipt line from M6, ask a member to read history, and look again. -> reading history changed no
+  receipt.
+- Automated: lives in the service's own tests, not in this repository.
 
 ## Recording the run
 
