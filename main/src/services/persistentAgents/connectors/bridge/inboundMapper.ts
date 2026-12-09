@@ -10,7 +10,7 @@ import {
   type BridgeCursor,
   type BridgeRemoteV1,
 } from './bridgeRemote';
-import { gapNoteText } from './copy';
+import { PAIR_CONFIRMED_NOTE, gapNoteText } from './copy';
 import {
   BRIDGE_LINK_RE,
   BRIDGE_MAX_LINK_CHARS,
@@ -137,13 +137,18 @@ export function mapInboundPage(input: MapInput): MapOutput {
     const common = { remoteEventId: id, body, links, remoteCreatedAt: created.iso, relaySeq: seq, relayEpoch: page.epoch };
 
     if (kind === 'system' && id.startsWith('sys:')) {
-      messages.push({ ...common, author: 'relay', kind: 'system' });
       if (id.startsWith('sys:paired:')) {
+        messages.push({ ...common, author: 'relay', kind: 'system' });
         refreshPairedClient = true;
         evidence.push(created);
       } else if (id.startsWith('sys:pair:')) {
+        // The relay's text asks for a message to finish verifying, which an ordinary post does not do here (see
+        // PAIR_CONFIRMED_NOTE): the desktop's own wording is shown instead.
+        messages.push({ ...common, body: PAIR_CONFIRMED_NOTE, author: 'relay', kind: 'system' });
         evidence.push(created);
         if (remote.pairCalledAt === null && remotePatch.pairCalledAt === undefined) remotePatch.pairCalledAt = created.iso;
+      } else {
+        messages.push({ ...common, author: 'relay', kind: 'system' });
       }
       continue;
     }
