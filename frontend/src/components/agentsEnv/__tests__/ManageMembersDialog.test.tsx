@@ -19,7 +19,7 @@ vi.mock('../../../trpc/client', () => ({
 }));
 
 import { ManageMembersDialog } from '../ManageMembersDialog';
-import { THREAD_JOIN_CONSENT, removeMemberCopy } from '../agentsVocabulary';
+import { SHARE_LAST20_HELPER, THREAD_JOIN_CONSENT, removeMemberCopy } from '../agentsVocabulary';
 import { usePersistentAgentsStore } from '../../../stores/persistentAgentsStore';
 
 const agents = Array.from({ length: 10 }, (_, i) => makeAgent({ id: `a${i + 1}`, handle: `bot-${i + 1}`, displayName: `Bot ${i + 1}` }));
@@ -53,6 +53,17 @@ describe('ManageMembersDialog', () => {
   it('shows the same consent text the New thread dialog shows, verbatim', () => {
     render(<ManageMembersDialog isOpen thread={threadWith(2)} onClose={vi.fn()} />);
     expect(screen.getByTestId('thread-join-consent').textContent).toBe(THREAD_JOIN_CONSENT);
+    expect(THREAD_JOIN_CONSENT).toContain(
+      'Every member can read back the whole thread, including messages from before it was added.',
+    );
+  });
+
+  it('explains that the share choice only controls what is sent now', () => {
+    render(<ManageMembersDialog isOpen thread={threadWith(2)} onClose={vi.fn()} />);
+    expect(screen.getByTestId('add-member-share-helper').textContent).toBe(SHARE_LAST20_HELPER);
+    expect(SHARE_LAST20_HELPER).toBe(
+      'Sends the last 20 messages to the agent now. It can read back earlier messages either way.',
+    );
   });
 
   it('shares nothing by default; Add stays off until an agent is picked', async () => {

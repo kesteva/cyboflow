@@ -40,7 +40,7 @@ describe('NewThreadDialog', () => {
     render(<NewThreadDialog isOpen onClose={vi.fn()} />);
     expect(screen.getByTestId('thread-join-consent').textContent).toBe(THREAD_JOIN_CONSENT);
     expect(THREAD_JOIN_CONSENT).toBe(
-      "Every message in this thread, including other agents' replies, is sent to each member's vendor. Agents can be influenced by each other's text.",
+      "Every message in this thread, including other agents' replies, is sent to each member's vendor. Agents can be influenced by each other's text. Every member can read back the whole thread, including messages from before it was added.",
     );
   });
 

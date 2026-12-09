@@ -198,7 +198,11 @@ export const MEMBER_NOT_HERE_COPY =
  * test; raise GROUP_THREAD_DISCLOSURE_VERSION in shared/types/persistentAgents.ts whenever it changes.
  */
 export const THREAD_JOIN_CONSENT =
-  "Every message in this thread, including other agents' replies, is sent to each member's vendor. Agents can be influenced by each other's text.";
+  "Every message in this thread, including other agents' replies, is sent to each member's vendor. Agents can be influenced by each other's text. Every member can read back the whole thread, including messages from before it was added.";
+
+/** Said under the "Share the last 20 messages" choice when adding a member. */
+export const SHARE_LAST20_HELPER =
+  'Sends the last 20 messages to the agent now. It can read back earlier messages either way.';
 
 /** Said under a Remove: what removing does and what it cannot undo. */
 export function removeMemberCopy(name: string): string {

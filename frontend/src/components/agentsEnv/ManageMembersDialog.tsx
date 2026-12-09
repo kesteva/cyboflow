@@ -7,7 +7,7 @@ import {
   type ThreadJoinShare,
 } from '../../../../shared/types/persistentAgents';
 import { usePersistentAgentsStore } from '../../stores/persistentAgentsStore';
-import { MEMBER_LIMIT_HINT, THREAD_JOIN_CONSENT, failureCopyAndUnlock } from './agentsVocabulary';
+import { MEMBER_LIMIT_HINT, SHARE_LAST20_HELPER, THREAD_JOIN_CONSENT, failureCopyAndUnlock } from './agentsVocabulary';
 import { VendorAvatar } from './VendorAvatar';
 import type { AgentViewT, ThreadSummaryT } from './types';
 
@@ -99,6 +99,11 @@ function AddMemberForm({
                       />
                       {c.label}
                     </label>
+                    {c.value === 'last20' && (
+                      <p data-testid="add-member-share-helper" className="ml-6 text-[11px] text-text-secondary">
+                        {SHARE_LAST20_HELPER}
+                      </p>
+                    )}
                   </li>
                 ))}
               </ul>
