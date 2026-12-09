@@ -103,6 +103,11 @@ staging), and know that switching them off again stops every send the same way.
 - [ ] On B, replace `muse`'s connection while on A you repair another agent. -> the old `muse` credential is
   refused (401) and the new one works; a message the old connection had not picked up moves to the new one; the
   agent shows exactly one active connection.
+- [ ] After Reconnect, pair the new connection in the vendor and do not press anything else. -> once the vendor
+  has paired, the app sends the test message by itself (no "Send a test message" click needed; that button stays
+  as the fallback in Pairing details); the pairing note in the thread says cyboflow sends a test message and does
+  not ask you to send one; when the agent replies the switch finishes, and the thread shows the test message
+  above the agent's reply, each once.
 - [ ] Replace the same agent on A and on B at the same moment. -> exactly one wins; the loser shows a conflict
   and the connection it created is revoked.
 - Automated: `threads/__tests__/agentLifecycle.test.ts`, `MemberPopover.test.tsx`.
