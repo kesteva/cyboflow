@@ -206,6 +206,7 @@ export const RELAY_TOOL_NAMES = [
   'get_brief',
   'ack_brief',
   'report_delivery',
+  'read_history',
 ] as const;
 export type RelayToolName = (typeof RELAY_TOOL_NAMES)[number];
 
@@ -233,6 +234,13 @@ export interface ReportDeliveryInput {
   summary?: string;
   brief_id?: string;
 }
+/** read_history (protocol 2 vendor surface; listed only while threads are on). */
+export interface ReadHistoryInput {
+  /** The thread to read; omitted = the agent's private home thread. */
+  thread_id?: string;
+  /** The `cursor` of the previous page, to read older messages. */
+  before_cursor?: string;
+}
 
 export interface RelayToolInputs {
   pair: PairInput;
@@ -243,6 +251,7 @@ export interface RelayToolInputs {
   ack_brief: AckBriefInput;
   /** Takes the optional thread arguments too (RelayThreadArguments; protocol 2 vendor surface). */
   report_delivery: ReportDeliveryThreadInput;
+  read_history: ReadHistoryInput;
 }
 
 export interface RelayToolSchema {
@@ -359,6 +368,25 @@ export const RELAY_TOOLS: readonly RelayToolDefinition[] = [
         ...RELAY_THREAD_TOOL_PROPERTIES,
       },
       required: ['pr_url'],
+      additionalProperties: false,
+    },
+  },
+  {
+    // Protocol 2 vendor surface: listed only while threads are on (RelayVendorHistoryPage).
+    name: 'read_history',
+    description:
+      'Read back earlier messages of a thread you are in, newest first, including messages from before you joined it. Omit thread_id for your private thread with the user. Pass the returned cursor as before_cursor to read older messages, until more is false. Also lists the threads you are in.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        thread_id: {
+          type: 'string',
+          maxLength: 128,
+          description: 'The thread to read (a thread.id from a message or from threads). Omit it to read your private thread with the user.',
+        },
+        before_cursor: { type: 'string', maxLength: 128, description: 'The cursor returned by the previous call, to read older messages.' },
+      },
+      required: [],
       additionalProperties: false,
     },
   },
@@ -493,6 +521,13 @@ export const THREAD_MESSAGE_MAX_BYTES = 60 * 1024;
 export const THREAD_COMPOSED_MAX_BYTES = 128 * 1024;
 /** One vendor read page: serialized items; always holds at least one item. */
 export const VENDOR_READ_PAGE_MAX_BYTES = 64 * 1024;
+/**
+ * One read_history page: at most this many items, and VENDOR_READ_PAGE_MAX_BYTES of them (a single item above that is
+ * served alone). A page may hold no item while more is true; only more = false ends the history.
+ */
+export const VENDOR_HISTORY_PAGE_MAX_ITEMS = 50;
+/** The most threads a read_history page lists (most recently active first). */
+export const VENDOR_HISTORY_THREADS_MAX = 50;
 /** Any desktop page (history, sync, feed). */
 export const THREADS_PAGE_MAX_BYTES = 1024 * 1024;
 /** Each message quoted in a digest is cut to this. */
@@ -1810,4 +1845,52 @@ export interface RelayVendorReadPage {
   /** Call read_messages again until this is false. */
   more: boolean;
   items: RelayVendorReadItem[];
+}
+
+/**
+ * One message of a read_history page, framed for this recipient as a delivery of it would be (body), except that a
+ * message the recipient wrote itself says it is its own, in a home thread too, with the structured fields a
+ * RelayThreadEnvelope carries.
+ * message_id can be passed back as in_reply_to.
+ */
+export interface RelayVendorHistoryItem {
+  /** The record id. */
+  message_id: string;
+  thread: RelayEnvelopeThread;
+  sender: RelayEnvelopeSender;
+  addressed: RelayEnvelopeAddressed;
+  /**
+   * The framed text, at most THREAD_COMPOSED_MAX_BYTES. In a home thread the user's messages are the body unchanged,
+   * and the recipient's own are its own sender line and the quoted body, as in a group thread.
+   */
+  body: string;
+  /** The record's links (a delivery report's PR URL included). */
+  links: string[];
+  /** ISO-8601 timestamp: when the message was written. */
+  createdAt: string;
+}
+
+/**
+ * The read_history tool and GET /c/:connectionId/history?thread_id=&before_cursor= on a bound connection (protocol 2
+ * vendor surface; both exist only while threads are on). Pages go backward in time: the first page holds the newest
+ * messages, newest first, and each later page (before_cursor = the previous cursor) older ones, until more is false.
+ * At most VENDOR_HISTORY_PAGE_MAX_ITEMS items and VENDOR_READ_PAGE_MAX_BYTES of serialized items (a single item above
+ * that is served alone). Each page examines a bounded number of records, so a page may hold no item while more is
+ * true: keep calling with the cursor, since only more = false ends the history. Readable: only a thread the agent is a member of now (else not_a_member, the same answer for
+ * a thread it left, a deleted thread and an unknown id), and there the whole thread, including the messages written
+ * before it joined or while it was not a member. Never: system records, messages still held for it by the turn
+ * budget, or anything cleared, deleted, expired or unreadable. Reading changes no delivery, receipt or read
+ * marker. Every page also lists the threads the agent is a member of (at most VENDOR_HISTORY_THREADS_MAX, most
+ * recently active first). Serialize in this key order (a truncated tail keeps the cursor).
+ */
+export interface RelayVendorHistoryPage {
+  /**
+   * Pass back as before_cursor for older messages; null when more is false. Opaque. After a cyboflow server restore a
+   * cursor from before it reads from the newest message again, so a message already read may come back (same message_id).
+   */
+  cursor: string | null;
+  /** Call again with before_cursor until this is false (a page with no items does not end the history). */
+  more: boolean;
+  threads: RelayEnvelopeThread[];
+  items: RelayVendorHistoryItem[];
 }
