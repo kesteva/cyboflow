@@ -1,7 +1,8 @@
 /**
  * An agent's place in the account directory: which local agents still have to be registered, what a
  * registration answered (the generation, the directory's handle, a provisional handle when the requested one
- * was taken there), a refusal, and the rename that resolves a handle conflict.
+ * was taken there), a refusal, and a rename (of the name, the handle, or both; a handle rename also resolves a
+ * handle conflict).
  *
  * Local handles stay unique across this machine (they are the cf/<handle>/ branch prefix). The directory's
  * handle is unique within the account and kept apart, in relay_handle; when the two differ the agent shows as
@@ -20,7 +21,7 @@ import {
   type PairedClient,
   type ThreadsConnectionSummaryView,
 } from '../../../../../shared/types/relayProtocol';
-import { PERSISTENT_AGENT_HANDLE_RE, isOneOf } from '../../../../../shared/types/persistentAgents';
+import { PERSISTENT_AGENT_HANDLE_RE, agentDisplayNameError, isOneOf } from '../../../../../shared/types/persistentAgents';
 import { AgentNotFoundError, HandleTakenError, InvalidAgentInputError } from '../errors';
 import {
   HANDLE_CONFLICT_COPY,
@@ -166,35 +167,72 @@ export function recordAgentDirectoryError(core: StoreCore, agentId: string, mess
   });
 }
 
+/** The copy of a refused handle (field 'handle'). */
+export const HANDLE_RULE_ERROR_COPY = 'Use lowercase letters, digits and dashes for the handle.';
+
 /**
- * Rename an agent on this machine. `relay` is the directory entry the rename was accepted with (PATCH
- * /agents/:id answered), so the directory's handle and generation are recorded with it. Without it only the
- * local handle changes: an agent never registered, or one whose account handle another local agent uses (a local
- * placeholder), whose rename stays here; the handle the user picks then settles it (its reason is cleared).
- * Refuses a malformed handle or one another local agent uses.
+ * Check a rename before anything is written or sent: the handle against the handle rules, the name (trimmed)
+ * against the create rules. Returns the trimmed name; throws InvalidAgentInputError naming the field, or when
+ * neither is given.
  */
-export function renameAgentHandle(
-  core: StoreCore, identity: ThreadsIdentity | null, agentId: string,
-  input: { handle: string; relay?: DirectoryAgentView | null },
-): Promise<void> {
-  if (!PERSISTENT_AGENT_HANDLE_RE.test(input.handle) || !isAgentHandle(input.handle)) {
-    return Promise.reject(new InvalidAgentInputError('Use lowercase letters, digits and dashes for the handle.', { field: 'handle' }));
+export function checkAgentRename(input: { handle?: string; displayName?: string }): { handle?: string; displayName?: string } {
+  if (input.handle === undefined && input.displayName === undefined) {
+    throw new InvalidAgentInputError('Change the name or the handle.');
   }
+  if (input.handle !== undefined && (!PERSISTENT_AGENT_HANDLE_RE.test(input.handle) || !isAgentHandle(input.handle))) {
+    throw new InvalidAgentInputError(HANDLE_RULE_ERROR_COPY, { field: 'handle' });
+  }
+  if (input.displayName !== undefined) {
+    const problem = agentDisplayNameError(input.displayName);
+    if (problem !== null) throw new InvalidAgentInputError(problem, { field: 'displayName' });
+  }
+  return {
+    ...(input.handle !== undefined ? { handle: input.handle } : {}),
+    ...(input.displayName !== undefined ? { displayName: input.displayName.trim() } : {}),
+  };
+}
+
+/**
+ * Rename an agent on this machine: its handle, its name, or both, in one transaction (a refused handle leaves the
+ * name unchanged too). `relay` is the directory entry the rename was accepted with (PATCH /agents/:id answered),
+ * so the directory's handle and generation are recorded with it. Without it only the local columns change: an
+ * agent never registered, or one whose account handle another local agent uses (a local placeholder), whose
+ * handle rename stays here; the handle the user picks then settles it (its reason is cleared). Refuses a
+ * malformed handle or name, or a handle another local agent uses.
+ */
+export function renameAgent(
+  core: StoreCore, identity: ThreadsIdentity | null, agentId: string,
+  input: { handle?: string; displayName?: string; relay?: DirectoryAgentView | null },
+): Promise<void> {
+  let checked: { handle?: string; displayName?: string };
+  try {
+    checked = checkAgentRename(input);
+  } catch (err) {
+    return Promise.reject(err);
+  }
+  const { handle, displayName } = checked;
   return core.write(agentId, () => {
     const row = getAgentRow(core, agentId);
     if (!row) throw new AgentNotFoundError(agentId);
-    if (isHandleTakenLocally(core, input.handle, agentId)) throw new HandleTakenError(input.handle);
+    if (handle !== undefined && isHandleTakenLocally(core, handle, agentId)) throw new HandleTakenError(handle);
     const now = core.iso();
-    core.stmt(
-      `UPDATE persistent_agents
-          SET handle = ?, directory_error = CASE WHEN relay_handle IS NULL THEN directory_error ELSE NULL END, updated_at = ?
-        WHERE id = ?`,
-    ).run(input.handle, now, agentId);
+    if (handle !== undefined) {
+      core.stmt(
+        `UPDATE persistent_agents
+            SET handle = ?, directory_error = CASE WHEN relay_handle IS NULL THEN directory_error ELSE NULL END, updated_at = ?
+          WHERE id = ?`,
+      ).run(handle, now, agentId);
+    }
+    if (displayName !== undefined) {
+      core.stmt('UPDATE persistent_agents SET display_name = ?, updated_at = ? WHERE id = ?').run(displayName, now, agentId);
+    }
     if (input.relay && identity) {
       const fresh = getAgentRow(core, agentId) ?? row;
       writeDirectoryEntryInTxn(core, identity, fresh, input.relay, now);
     }
-    return { result: undefined, emits: [a('agents', agentId)] };
+    // A home thread is titled with its agent's name.
+    const emits = displayName !== undefined ? [a('agents', agentId), a('threads', agentId)] : [a('agents', agentId)];
+    return { result: undefined, emits };
   });
 }
 
@@ -386,7 +424,9 @@ export function adoptAgentInTxn(core: StoreCore, identity: ThreadsIdentity, agen
  * - A rename made in the directory (its handle changed since the last report, with no conflict) is followed here
  *   when the handle is free on this machine; otherwise the local handle stays and the agent shows as needing a
  *   rename.
- * - Archived in the directory: archived here. An adopted agent also follows a name change and an unarchive.
+ * - A name change made in the directory is followed here, whichever computer created the agent (the name has no
+ *   addressing or branch effect, so the directory's name is always taken).
+ * - Archived in the directory: archived here. An adopted agent also follows an unarchive.
  * - No connection (disconnected elsewhere): the current row is revoked, its remote revoke done.
  * - Another connection is now the agent's (replaced elsewhere, or this machine's own replace whose answer was
  *   lost): the current row is retired (revoked by the directory) and the row for that connection becomes current,
@@ -407,7 +447,7 @@ export function applyDirectoryChangesInTxn(
     core.stmt('UPDATE persistent_agents SET handle = ?, directory_error = NULL, updated_at = ? WHERE id = ?')
       .run(agent.handle, now, before.id);
   }
-  if (adopted && typeof agent.name === 'string' && agent.name.trim() !== '') {
+  if (typeof agent.name === 'string' && agent.name.trim() !== '') {
     core.stmt('UPDATE persistent_agents SET display_name = ?, updated_at = ? WHERE id = ?').run(cut(agent.name.trim(), 80), now, before.id);
   }
   if (agent.archived === true) {

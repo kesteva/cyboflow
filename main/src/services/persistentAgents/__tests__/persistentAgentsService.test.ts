@@ -34,7 +34,9 @@ function stubThreads(identity: ThreadsTransportIdentity | null = IDENTITY): Pers
     },
     directory: {
       registerPending: vi.fn(async () => ({ outcome: 'done' as const, registered: [], conflicts: [], refused: [] })),
-      renameAgent: vi.fn(async (_agentId: string, handle: string) => ({ handle, relayHandle: handle })),
+      renameAgent: vi.fn(async (_agentId: string, input: { handle?: string; displayName?: string }) => ({
+        handle: input.handle ?? 'same', displayName: input.displayName ?? 'Same', relayHandle: input.handle ?? 'same',
+      })),
     },
     lifecycle: {
       disconnect: vi.fn(async () => ({ connectionId: 'c', remoteRevoke: 'done' as const, offerForgetCredentialId: null, supersededBy: null })),
@@ -394,13 +396,33 @@ describe('PersistentAgentsService', () => {
     expect(svc.listAgents({ includeArchived: false }).map((v) => v.id)).toEqual([a.agentId, c.agentId, b.agentId]);
   });
 
-  it('renameAgent hands the new handle to the directory, and needs cyboflow cloud', async () => {
+  it('renameAgent renames an agent only on this computer here, with threads off or signed out', async () => {
     h = makeHarness({ connectors: [createFakeConnector()], cutover: true });
+    const { agentId } = await makeService(ON).connect({ agent: { displayName: 'Dot', vendor: 'openai-dots' }, connection: BRIDGE });
+    expect(await makeService(ON, null).renameAgent({ agentId, displayName: ' Dot Prime ' }))
+      .toEqual({ handle: 'dot', displayName: 'Dot Prime', relayHandle: null });
+    const signedOut = stubThreads(null);
+    expect(await makeService(ON, signedOut).renameAgent({ agentId, handle: 'dots' }))
+      .toEqual({ handle: 'dots', displayName: 'Dot Prime', relayHandle: null });
+    expect(signedOut.directory.renameAgent).not.toHaveBeenCalled();
+    expect(h.store.getAgentRow(agentId)).toMatchObject({ display_name: 'Dot Prime', handle: 'dots' });
+    await expect(makeService(ON, null).renameAgent({ agentId, displayName: '' }))
+      .rejects.toMatchObject({ name: 'InvalidAgentInputError', field: 'displayName' });
+    await expect(makeService(ON, null).renameAgent({ agentId: 'missing', handle: 'x' })).rejects.toMatchObject({ name: 'AgentNotFoundError' });
+  });
+
+  it('renameAgent hands an agent in the account directory to the directory, and needs cyboflow cloud for it', async () => {
+    h = makeHarness({ connectors: [createFakeConnector()], cutover: true });
+    const { agentId } = await makeService(ON).connect({ agent: { displayName: 'Dot', vendor: 'openai-dots' }, connection: BRIDGE });
+    h.raw.prepare(`UPDATE persistent_agents SET directory_state = 'registered', relay_generation = 1, relay_handle = 'dot' WHERE id = ?`).run(agentId);
     const threads = stubThreads();
     const svc = makeService(ON, threads);
-    expect(await svc.renameAgent({ agentId: 'a1', handle: 'fresh' })).toEqual({ handle: 'fresh', relayHandle: 'fresh' });
-    expect(threads.directory.renameAgent).toHaveBeenCalledWith('a1', 'fresh');
-    await expect(makeService(ON, null).renameAgent({ agentId: 'a1', handle: 'fresh' })).rejects.toMatchObject({ name: 'ConnectorError' });
+    expect(await svc.renameAgent({ agentId, displayName: 'Dot Prime', handle: 'fresh' }))
+      .toEqual({ handle: 'fresh', displayName: 'Dot Prime', relayHandle: 'fresh' });
+    expect(threads.directory.renameAgent).toHaveBeenCalledWith(agentId, { displayName: 'Dot Prime', handle: 'fresh' });
+    await expect(makeService(ON, null).renameAgent({ agentId, displayName: 'Dot Prime' })).rejects.toMatchObject({ name: 'ConnectorError' });
+    await expect(makeService(ON, stubThreads(null)).renameAgent({ agentId, handle: 'fresh' })).rejects.toMatchObject({ name: 'ConnectorError' });
+    expect(h.store.getAgentRow(agentId)).toMatchObject({ display_name: 'Dot', handle: 'dot' });
   });
 
   it('getThread carries the thread\'s closed gaps, and not the ranges it holds', async () => {

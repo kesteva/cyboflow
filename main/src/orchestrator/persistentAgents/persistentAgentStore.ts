@@ -109,7 +109,7 @@ export type { ThreadPageApplyResult } from './store/threadSyncWrites';
 export type { OrderedThreadMessage, ThreadHistoryState, ThreadMessagePage } from './store/threadReads';
 export type { ClaimedPost, NewPostInput, SettlePostOutcome, SettlePostResult } from './store/postWrites';
 export type { AgentToRegister } from './store/directoryWrites';
-export { HANDLE_CONFLICT_COPY } from './store/directoryWrites';
+export { HANDLE_CONFLICT_COPY, checkAgentRename } from './store/directoryWrites';
 export { REPLACE_LOST_COPY, THREADS_REPLACE_FROM } from './store/lifecycleWrites';
 export type { BindCandidate, LegacyAmbiguousOutcome, LegacyAmbiguousSettle, LegacyProbeSent } from './store/cutoverWrites';
 export { CUTOVER_UNCONFIRMED_COPY } from './store/cutoverWrites';
@@ -519,11 +519,15 @@ export class PersistentAgentStore {
     return directoryWrites.recordAgentDirectoryError(this.core, agentId, message);
   }
 
-  /** Rename on this machine; with `relay`, the directory entry the rename was accepted with is recorded too. */
-  renameAgentHandle(
-    identity: ThreadsIdentity | null, agentId: string, input: { handle: string; relay?: DirectoryAgentView | null },
+  /**
+   * Rename on this machine (the handle, the name, or both, in one transaction); with `relay`, the directory entry
+   * the rename was accepted with is recorded too.
+   */
+  renameAgent(
+    identity: ThreadsIdentity | null, agentId: string,
+    input: { handle?: string; displayName?: string; relay?: DirectoryAgentView | null },
   ): Promise<void> {
-    return directoryWrites.renameAgentHandle(this.core, identity, agentId, input);
+    return directoryWrites.renameAgent(this.core, identity, agentId, input);
   }
 
   // ---- Connection lifecycle through the directory (store/lifecycleWrites.ts) --------------------------

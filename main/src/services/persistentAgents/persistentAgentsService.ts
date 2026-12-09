@@ -23,7 +23,7 @@ import type {
   PersistentAgentsFacade,
 } from '../../orchestrator/persistentAgentsBridge';
 import type { PersistentAgentStore } from '../../orchestrator/persistentAgents/persistentAgentStore';
-import { isValidLink } from '../../orchestrator/persistentAgents/persistentAgentStore';
+import { checkAgentRename, isValidLink } from '../../orchestrator/persistentAgents/persistentAgentStore';
 import {
   isDirectoryAgent, parseSystemView, toConnectionHandle, type AgentRow, type DeleteLedgerRow, type ThreadsIdentity,
 } from '../../orchestrator/persistentAgents/rows';
@@ -72,6 +72,7 @@ import {
   type CredentialView,
   type GetThreadInput,
   type RenameAgentInput,
+  type RenameAgentOutcome,
   type MarkReadInput,
   type PairingPayload,
   type PersistentAgentsStatus,
@@ -622,12 +623,27 @@ export class PersistentAgentsService implements PersistentAgentsFacade {
   }
 
   /**
-   * "Rename to use": the agent's new handle, in the account directory first and then on this computer; for a
-   * clash with another agent on this computer only (a local placeholder), on this computer alone.
+   * Rename an agent: its name, its handle, or both ("Rename to use" sends the handle alone). An agent only on this
+   * computer (never registered in the account directory) is renamed here, with no cyboflow cloud needed; its
+   * registration later sends the new values. An agent in the account directory is renamed there first and then
+   * on this computer, so it needs the account signed in (the two never diverge); the handle of a clash with
+   * another agent on this computer only (a local placeholder) stays here.
    */
-  async renameAgent(input: RenameAgentInput): Promise<{ handle: string; relayHandle: string | null }> {
+  async renameAgent(input: RenameAgentInput): Promise<RenameAgentOutcome> {
     this.guard();
-    return this.threadWorkers().directory.renameAgent(input.agentId, input.handle);
+    const row = this.deps.store.getAgentRow(input.agentId);
+    if (!row) throw new AgentNotFoundError(input.agentId);
+    const fields = {
+      ...(input.handle !== undefined ? { handle: input.handle } : {}),
+      ...(input.displayName !== undefined ? { displayName: input.displayName } : {}),
+    };
+    if ((row.directory_state ?? 'local') === 'local') {
+      const checked = checkAgentRename(fields);
+      // The store refuses a handle another agent on this computer uses (HandleTakenError), in the same transaction.
+      await this.deps.store.renameAgent(null, input.agentId, checked);
+      return { handle: checked.handle ?? row.handle, displayName: checked.displayName ?? row.display_name, relayHandle: null };
+    }
+    return this.threadWorkers().directory.renameAgent(input.agentId, fields);
   }
 
   async control(input: { agentId: string; verb: ControlVerb }): Promise<void> {

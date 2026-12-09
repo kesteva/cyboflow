@@ -134,8 +134,8 @@ export interface PersistentAgentsState {
   switchConnection: (agentId: string, input: ConnectionInputT) => Promise<SwitchResult | LocalFailure>;
   cancelSwitch: (agentId: string) => Promise<OkResultT | LocalFailure>;
   archiveAgent: (agentId: string) => Promise<OkResultT | LocalFailure>;
-  /** "Rename to use": never called without the user pressing the button. */
-  renameAgent: (agentId: string, input: { handle: string }) => Promise<OkResultT | LocalFailure>;
+  /** Rename (name and/or handle; "Rename to use" sends the handle): never called without the user pressing the button. */
+  renameAgent: (agentId: string, input: { displayName?: string; handle?: string }) => Promise<OkResultT | LocalFailure>;
   /** Resume mode: the cached pairing payload for a connection, or null. Never throws. */
   getPairing: (connectionId: string) => Promise<PairingPayloadT | null>;
   repairPairing: (connectionId: string) => Promise<RepairPairingResult | LocalFailure>;
@@ -722,7 +722,11 @@ export const usePersistentAgentsStore = create<PersistentAgentsState>((set, get)
       mutate(() => trpc.cyboflow.persistentAgents.archiveAgent.mutate({ agentId }), MUTATION_FALLBACK),
 
     renameAgent: (agentId, input) =>
-      mutate(() => trpc.cyboflow.persistentAgents.renameAgent.mutate({ agentId, handle: input.handle }), MUTATION_FALLBACK),
+      mutate(() => trpc.cyboflow.persistentAgents.renameAgent.mutate({
+        agentId,
+        ...(input.displayName !== undefined ? { displayName: input.displayName } : {}),
+        ...(input.handle !== undefined ? { handle: input.handle } : {}),
+      }), MUTATION_FALLBACK),
 
     getPairing: async (connectionId) => {
       try {
