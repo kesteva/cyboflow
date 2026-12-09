@@ -105,7 +105,8 @@ describe('selectThreadBanner', () => {
     expect(b?.kind).toBe('stale');
     expect(b?.tone).toBe('warning');
     expect(b?.copy).toContain('Quiet since');
-    expect(b?.copy).toContain('Open ChatGPT and ask it to check its cyboflow messages.');
+    expect(b?.copy).toContain('Open ChatGPT and ask it to check its cyboflow messages. If it was signed out, get a new pairing code.');
+    expect(b?.action).toBe('pairing');
   });
 
   it('11: rate limited while the limit is in the future', () => {

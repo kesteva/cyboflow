@@ -54,6 +54,9 @@ export function BridgePairingCard(props: BridgePairingCardProps): React.JSX.Elem
   const remaining =
     countdownActive && pairing?.pairingExpiresAt != null ? pairingRemainingMs(pairing.pairingExpiresAt, now) : 0;
   const [confirmToken, setConfirmToken] = useState(false);
+  const [confirmRepair, setConfirmRepair] = useState(false);
+  const canRepair = mcp && paired !== null && connection?.state !== 'revoked' && agent?.pendingSwitch == null;
+  const repairApp = vendor === 'openai-dots' ? 'ChatGPT' : vendor === 'anthropic-duet' ? 'Claude' : null;
   const url = pairing?.mcpUrl ?? connection?.endpoints?.mcpUrl ?? null;
   const brief = pairing?.instructionBrief ?? null;
 
@@ -136,6 +139,19 @@ export function BridgePairingCard(props: BridgePairingCardProps): React.JSX.Elem
                 </Button>
               </div>
             ))}
+          {canRepair && (
+            <div>
+              <Button
+                variant="ghost"
+                size="sm"
+                data-testid="pairing-repair"
+                loading={busy === 'repair'}
+                onClick={() => setConfirmRepair(true)}
+              >
+                New pairing code…
+              </Button>
+            </div>
+          )}
         </>
       ) : (
         <>
@@ -230,6 +246,15 @@ export function BridgePairingCard(props: BridgePairingCardProps): React.JSX.Elem
           </Button>
         </div>
       )}
+
+      <ConfirmDialog
+        isOpen={confirmRepair}
+        onClose={() => setConfirmRepair(false)}
+        onConfirm={props.onNewCode}
+        title="Get a new pairing code?"
+        message={`${repairApp ?? 'Your agent'} is signed out of this connection right away. The connector URL stays the same: in ${repairApp ?? 'your agent'}, reconnect the connector and enter the new code when it asks.`}
+        confirmText="Get new code"
+      />
 
       <ConfirmDialog
         isOpen={confirmToken}

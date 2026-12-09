@@ -103,8 +103,8 @@ export function selectThreadBanner(args: {
     return {
       kind: 'stale',
       tone: 'warning',
-      copy: `${quiet} · messages wait on the bridge. Open ${vendorAppName(agent.vendor)} and ask it to check its cyboflow messages.`,
-      action: null,
+      copy: `${quiet} · messages wait on the bridge. Open ${vendorAppName(agent.vendor)} and ask it to check its cyboflow messages. If it was signed out, get a new pairing code.`,
+      action: isBridge ? 'pairing' : null,
     };
   }
   if (c.rateLimitedUntil !== null && parseTimestamp(c.rateLimitedUntil).getTime() > now) {

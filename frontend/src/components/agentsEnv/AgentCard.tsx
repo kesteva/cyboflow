@@ -85,7 +85,7 @@ export function canReconnect(agent: AgentViewT): boolean {
 export function hasPairingDetails(agent: AgentViewT): boolean {
   const c = agent.connection;
   return (
-    (c !== null && c.kind === 'bridge' && c.state === 'pending') ||
+    (c !== null && c.kind === 'bridge' && c.state !== 'revoked' && agent.pendingSwitch === null) ||
     agent.pendingSwitch?.connection.kind === 'bridge'
   );
 }
