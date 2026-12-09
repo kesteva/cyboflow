@@ -114,9 +114,17 @@ staging), and know that switching them off again stops every send the same way.
 
 ### M8. Repair keeps the threads
 
-- [ ] Repair `duet`. -> the vendor's old credentials stop working, the threads and every message stay, and
-  neither machine shows a duplicate.
-- Automated: `threads/__tests__/agentLifecycle.test.ts`.
+- [ ] On A, open `duet` (already paired and verified) -> Pairing details -> "New pairing code…" -> confirm
+  "Get a new pairing code?". -> the connector URL is unchanged and a new pairing code with its countdown shows;
+  the vendor's old credentials stop working.
+- [ ] In the vendor app, reconnect the same connector and enter the new code. Then post in `duet`'s thread. ->
+  the thread shows the connection as verified, the earlier messages are all still there, and the new message
+  arrives once.
+- [ ] Check machine B. -> it follows the new generation (the same connection, now verified) and neither machine
+  shows a duplicate message.
+- [ ] Let `duet` read as quiet (or sign it out in the vendor app), then use the stale banner's pairing action. ->
+  the banner ends with "If it was signed out, get a new pairing code." and its action opens Pairing details.
+- Automated: `threads/__tests__/agentLifecycle.test.ts`, `ConnectAgentDialog.test.tsx`.
 
 ### M9. The history option
 
