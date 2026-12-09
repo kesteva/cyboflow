@@ -109,6 +109,13 @@ describe('selectThreadBanner', () => {
     expect(b?.action).toBe('pairing');
   });
 
+  it('10b: stale on relay-http points at a new token, not a pairing code', () => {
+    const b = pick({ state: 'stale', transport: 'relay-http', lastSeenAt: '2026-10-05T09:30:00.000Z' });
+    expect(b?.copy).toContain('ask it to check its cyboflow messages. If its token stopped working, issue a new one in Pairing details.');
+    expect(b?.copy).not.toContain('pairing code');
+    expect(b?.action).toBe('pairing');
+  });
+
   it('11: rate limited while the limit is in the future', () => {
     expect(pick({ rateLimitedUntil: '2026-10-07T12:05:00.000Z' })).toEqual({
       kind: 'rate_limited',
