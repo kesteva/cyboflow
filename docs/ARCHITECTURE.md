@@ -803,8 +803,9 @@ restored, and every bound and marker compares in write order (`compareWriteOrder
   "outcome unknown" with Resend and is never re-sent on its own. Nothing is re-uploaded.
 - **Group threads** (one log; every member receives every message): creating a thread of
   several agents or adding a member needs `acknowledgedGroupDisclosureVersion =
-  GROUP_THREAD_DISCLOSURE_VERSION` (the dialogs say that each member's vendor receives every
-  message, other agents' replies included). A post names the agents it addresses by id (none =
+  GROUP_THREAD_DISCLOSURE_VERSION` (2; the dialogs say that each member's vendor receives every
+  message, other agents' replies included, and that every member can read back the thread's messages
+  the account still holds, including ones from before it was added). A post names the agents it addresses by id (none =
   everyone); an agent's reply addresses the members it @-mentions. The turn limit (default 6, 0–20)
   is applied by cyboflow cloud: the desktop mirrors the round, turns used, pause and held count and
   never computes the budget. **Continue** names the round this machine shows, so two machines

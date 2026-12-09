@@ -40,8 +40,10 @@ describe('NewThreadDialog', () => {
     render(<NewThreadDialog isOpen onClose={vi.fn()} />);
     expect(screen.getByTestId('thread-join-consent').textContent).toBe(THREAD_JOIN_CONSENT);
     expect(THREAD_JOIN_CONSENT).toBe(
-      "Every message in this thread, including other agents' replies, is sent to each member's vendor. Agents can be influenced by each other's text. Every member can read back the whole thread, including messages from before it was added.",
+      "Every message in this thread, including other agents' replies, is sent to each member's vendor. Agents can be influenced by each other's text. Every member can read back the messages of this thread that your account still holds, including ones from before it was added.",
     );
+    // The acknowledged version stands for this exact text: a wording change raises it (and this pin) together.
+    expect(GROUP_THREAD_DISCLOSURE_VERSION).toBe(2);
   });
 
   it('cannot be created with no agent picked', () => {

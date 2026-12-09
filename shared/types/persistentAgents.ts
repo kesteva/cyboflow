@@ -773,11 +773,12 @@ export interface SendInput extends ThreadRef { text: string; links?: string[]; m
 export interface MarkReadInput extends ThreadRef { upTo?: string }
 /**
  * The version of the group-membership disclosure the create and add dialogs show (their text lives in the renderer):
- * every message in a group thread, other agents' replies included, goes to each member's vendor, and agents can be
- * influenced by each other's text. Creating a thread of several agents, or adding a member, is accepted only with
+ * every message in a group thread, other agents' replies included, goes to each member's vendor, agents can be
+ * influenced by each other's text, and every member can read back the thread's messages the account still holds
+ * (version 2 added that last point). Creating a thread of several agents, or adding a member, is accepted only with
  * acknowledgedGroupDisclosureVersion equal to it; raise it whenever what the dialogs disclose changes.
  */
-export const GROUP_THREAD_DISCLOSURE_VERSION = 1;
+export const GROUP_THREAD_DISCLOSURE_VERSION = 2;
 /**
  * Create a thread on cyboflow cloud; threadId (a client-minted `th_` id) repeats an earlier create instead. Several
  * members need acknowledgedGroupDisclosureVersion = GROUP_THREAD_DISCLOSURE_VERSION.

@@ -54,7 +54,7 @@ describe('ManageMembersDialog', () => {
     render(<ManageMembersDialog isOpen thread={threadWith(2)} onClose={vi.fn()} />);
     expect(screen.getByTestId('thread-join-consent').textContent).toBe(THREAD_JOIN_CONSENT);
     expect(THREAD_JOIN_CONSENT).toContain(
-      'Every member can read back the whole thread, including messages from before it was added.',
+      'Every member can read back the messages of this thread that your account still holds, including ones from before it was added.',
     );
   });
 
@@ -62,7 +62,7 @@ describe('ManageMembersDialog', () => {
     render(<ManageMembersDialog isOpen thread={threadWith(2)} onClose={vi.fn()} />);
     expect(screen.getByTestId('add-member-share-helper').textContent).toBe(SHARE_LAST20_HELPER);
     expect(SHARE_LAST20_HELPER).toBe(
-      'Sends the last 20 messages to the agent now. It can read back earlier messages either way.',
+      'Sends the last 20 messages to the agent now. It can read back the messages your account still holds either way.',
     );
   });
 

@@ -85,9 +85,9 @@ staging), and know that switching them off again stops every send the same way.
 
 - [ ] On A, create the group `Launch plan` with `muse`, `duet` and a third agent. -> the dialog shows the
   membership text (every member's vendor receives every message, and agents can be influenced by each
-  other's text, and that every member can read back the whole thread, including messages from before it was
-  added) and offers "Share the last 20 messages" when adding later, with a line saying it sends them now and the
-  agent can read back earlier messages either way. Post `@duet go`. -> `duet`'s
+  other's text, and that every member can read back the messages of this thread that your account still holds,
+  including ones from before it was added) and offers "Share the last 20 messages" when adding later, with a line
+  saying it sends them now and the agent can read back the messages your account still holds either way. Post `@duet go`. -> `duet`'s
   envelope is marked as addressed to it; `muse` and the third get the message as context only, with the
   quoted header; `duet`'s reply is passed to the others as quoted context.
 - Automated: `threads/__tests__/groupThreads.test.ts`, `__tests__/threads.groupMachines.test.ts`; renderer:
