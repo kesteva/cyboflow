@@ -9,14 +9,20 @@ interface FeedDeprecatedDialogProps {
   onClose: () => void;
   notice: FeedDeprecationNotice;
   currentVersion: string;
+  /** Re-run the update check (the notice may have been withdrawn). Does not close the dialog. */
+  onCheckAgain: () => void;
+  /** A re-check started from this dialog is in flight. */
+  checking: boolean;
 }
 
 /**
  * Shown when the update feed can no longer update this install (e.g. a signing
  * change). The only way forward is a manual download from the website.
  * `notice.message` comes from a remote file, so it is rendered as plain text.
+ * "Check again" re-runs the check in place; if the notice was withdrawn the host
+ * unmounts this dialog.
  */
-export function FeedDeprecatedDialog({ isOpen, onClose, notice, currentVersion }: FeedDeprecatedDialogProps) {
+export function FeedDeprecatedDialog({ isOpen, onClose, notice, currentVersion, onCheckAgain, checking }: FeedDeprecatedDialogProps) {
   const intro =
     notice.message ??
     (currentVersion
@@ -37,6 +43,9 @@ export function FeedDeprecatedDialog({ isOpen, onClose, notice, currentVersion }
         </p>
       </ModalBody>
       <ModalFooter>
+        <Button variant="ghost" onClick={onCheckAgain} disabled={checking}>
+          {checking ? 'Checking…' : 'Check again'}
+        </Button>
         <Button variant="secondary" onClick={onClose}>
           Later
         </Button>

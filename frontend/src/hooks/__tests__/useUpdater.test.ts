@@ -10,7 +10,7 @@ import { renderHook, act } from '@testing-library/react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import type { UpdaterEvent, UpdateCheckResult } from '../../../../shared/types/updater';
 import type { FeedDeprecationNotice } from '../../../../shared/types/updater';
-import { useUpdater, openFeedDownloadPage } from '../useUpdater';
+import { useUpdater, openFeedDownloadPage, _resetHeldFeedNoticeForTesting } from '../useUpdater';
 
 let emit: (event: UpdaterEvent) => void = () => undefined;
 const openExternal = vi.fn().mockResolvedValue(undefined);
@@ -18,6 +18,7 @@ const notice: FeedDeprecationNotice = { before: '0.6.0', downloadUrl: 'https://c
 const check = vi.fn<() => Promise<{ success: boolean; data?: UpdateCheckResult; error?: string }>>();
 
 beforeEach(() => {
+  _resetHeldFeedNoticeForTesting();
   check.mockReset();
   openExternal.mockClear();
   Object.defineProperty(window, 'electronAPI', {
@@ -136,6 +137,53 @@ describe('useUpdater', () => {
     it('openFeedDownloadPage opens the notice URL externally', () => {
       openFeedDownloadPage(notice);
       expect(openExternal).toHaveBeenCalledWith('https://cyboflow.com/download');
+    });
+  });
+
+  describe('feed-deprecated lifecycle', () => {
+    it('a hook mounted after another learned of a notice starts deprecated', () => {
+      const first = renderHook(() => useUpdater());
+      act(() => emit({ kind: 'feed-deprecated', notice }));
+      expect(first.result.current.state).toEqual({ status: 'feed-deprecated', notice });
+      const second = renderHook(() => useUpdater());
+      expect(second.result.current.state).toEqual({ status: 'feed-deprecated', notice });
+    });
+
+    it('reset() returns to feed-deprecated while a notice is held', () => {
+      const { result } = renderHook(() => useUpdater());
+      act(() => emit({ kind: 'feed-deprecated', notice }));
+      act(() => result.current.reset());
+      expect(result.current.state).toEqual({ status: 'feed-deprecated', notice });
+    });
+
+    it('check() from deprecated is rechecking in flight and settles up-to-date without a notice', async () => {
+      let resolve: (v: { success: boolean; data: UpdateCheckResult }) => void = () => undefined;
+      check.mockReturnValue(new Promise((r) => { resolve = r; }));
+      const { result } = renderHook(() => useUpdater());
+      act(() => emit({ kind: 'feed-deprecated', notice }));
+      let pending: Promise<void> = Promise.resolve();
+      act(() => { pending = result.current.check(); });
+      expect(result.current.state).toEqual({ status: 'feed-deprecated', notice, rechecking: true });
+      await act(async () => {
+        resolve({ success: true, data: { supported: true, currentVersion: '0.5.0', updateAvailable: false } });
+        await pending;
+      });
+      expect(result.current.state).toEqual({ status: 'up-to-date' });
+    });
+
+    it('a failed check from deprecated stays deprecated', async () => {
+      check.mockResolvedValue({ success: false, error: 'offline' });
+      const { result } = renderHook(() => useUpdater());
+      act(() => emit({ kind: 'feed-deprecated', notice }));
+      await act(() => result.current.check());
+      expect(result.current.state).toEqual({ status: 'feed-deprecated', notice });
+    });
+
+    it('a feed-restored event returns a deprecated instance to idle', () => {
+      const { result } = renderHook(() => useUpdater());
+      act(() => emit({ kind: 'feed-deprecated', notice }));
+      act(() => emit({ kind: 'feed-restored' }));
+      expect(result.current.state).toEqual({ status: 'idle' });
     });
   });
 });

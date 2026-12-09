@@ -220,13 +220,23 @@ export function AboutDialog({ isOpen, onClose }: AboutDialogProps) {
                   <span>Restart to update</span>
                 </button>
               ) : update.status === 'feed-deprecated' ? (
-                <button
-                  onClick={() => openFeedDownloadPage(update.notice)}
-                  className="flex items-center space-x-1.5 px-3 py-1.5 text-sm font-medium rounded-md bg-interactive text-text-on-interactive hover:bg-interactive-hover transition-colors"
-                >
-                  <ExternalLink className="w-4 h-4" />
-                  <span>Download from website</span>
-                </button>
+                <div className="flex items-center gap-2">
+                  <button
+                    onClick={checkForUpdates}
+                    disabled={update.rechecking === true}
+                    className="flex items-center space-x-1.5 px-3 py-1.5 text-sm font-medium rounded-md border border-border-primary text-text-secondary hover:text-text-primary hover:bg-surface-hover transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                  >
+                    <RefreshCw className={`w-4 h-4 ${update.rechecking ? 'animate-spin' : ''}`} />
+                    <span>{update.rechecking ? 'Checking…' : 'Check again'}</span>
+                  </button>
+                  <button
+                    onClick={() => openFeedDownloadPage(update.notice)}
+                    className="flex items-center space-x-1.5 px-3 py-1.5 text-sm font-medium rounded-md bg-interactive text-text-on-interactive hover:bg-interactive-hover transition-colors"
+                  >
+                    <ExternalLink className="w-4 h-4" />
+                    <span>Download from website</span>
+                  </button>
+                </div>
               ) : (
                 <button
                   onClick={checkForUpdates}

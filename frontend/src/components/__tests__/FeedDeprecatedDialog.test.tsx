@@ -13,8 +13,23 @@ beforeEach(() => {
   Object.defineProperty(window, 'electronAPI', { writable: true, value: { openExternal } });
 });
 
-function renderDialog(n: FeedDeprecationNotice, version = '0.5.1', onClose = vi.fn()) {
-  render(<FeedDeprecatedDialog isOpen onClose={onClose} notice={n} currentVersion={version} />);
+function renderDialog(
+  n: FeedDeprecationNotice,
+  version = '0.5.1',
+  onClose = vi.fn(),
+  onCheckAgain = vi.fn(),
+  checking = false,
+) {
+  render(
+    <FeedDeprecatedDialog
+      isOpen
+      onClose={onClose}
+      notice={n}
+      currentVersion={version}
+      onCheckAgain={onCheckAgain}
+      checking={checking}
+    />,
+  );
   return onClose;
 }
 
@@ -55,5 +70,20 @@ describe('FeedDeprecatedDialog', () => {
     fireEvent.click(screen.getByText('Later'));
     expect(openExternal).not.toHaveBeenCalled();
     expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('Check again calls onCheckAgain and does not close', () => {
+    const onClose = vi.fn();
+    const onCheckAgain = vi.fn();
+    renderDialog(notice, '0.5.1', onClose, onCheckAgain);
+    fireEvent.click(screen.getByText('Check again'));
+    expect(onCheckAgain).toHaveBeenCalledTimes(1);
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it('Check again is disabled and reads Checking… while checking', () => {
+    renderDialog(notice, '0.5.1', vi.fn(), vi.fn(), true);
+    expect(screen.getByText('Checking…').closest('button')).toBeDisabled();
+    expect(screen.queryByText('Check again')).not.toBeInTheDocument();
   });
 });

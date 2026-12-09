@@ -166,6 +166,9 @@ export const Sidebar = memo(function Sidebar({
   useEffect(() => {
     // Once per launch; afterwards the pill below is the way back in.
     if (feedDeprecated && claimFeedDeprecatedPrompt()) setShowFeedDeprecated(true);
+    // Leaving the state (notice withdrawn) closes the dialog so a later
+    // re-deprecation in the same session does not silently reopen it.
+    if (!feedDeprecated) setShowFeedDeprecated(false);
   }, [feedDeprecated]);
   // The footer's middle segment: a renamed session reads far better than the
   // `hidden-comet-20260901` worktree slug it was generated as, so it wins when
@@ -674,6 +677,8 @@ export const Sidebar = memo(function Sidebar({
           onClose={() => setShowFeedDeprecated(false)}
           notice={updateState.notice}
           currentVersion={version}
+          onCheckAgain={() => void checkForUpdate()}
+          checking={updateState.rechecking === true}
         />
       )}
 

@@ -17,7 +17,24 @@ export type UpdateUiState =
   | { status: 'up-to-date' }
   | { status: 'unsupported' }
   | { status: 'error'; message: string }
-  | { status: 'feed-deprecated'; notice: FeedDeprecationNotice };
+  // `rechecking` is present (true) only while a check started from this state
+  // is in flight.
+  | { status: 'feed-deprecated'; notice: FeedDeprecationNotice; rechecking?: true };
+
+// The last feed-deprecation notice any instance learned of. The one shared bit
+// across otherwise per-instance state machines: a surface mounted after launch
+// (Settings → Updates, About) must open already-deprecated instead of showing
+// the ordinary "Check for updates" button.
+let heldNotice: FeedDeprecationNotice | null = null;
+
+/** Test hook: forget the held notice so cases don't leak into each other. */
+export function _resetHeldFeedNoticeForTesting(): void {
+  heldNotice = null;
+}
+
+function initialState(): UpdateUiState {
+  return heldNotice ? { status: 'feed-deprecated', notice: heldNotice } : { status: 'idle' };
+}
 
 /** Open the website download page named by a feed-deprecation notice. */
 export function openFeedDownloadPage(notice: FeedDeprecationNotice): void {
@@ -46,10 +63,11 @@ export function useUpdater(): Updater {
   // Intentionally per-instance (accepted, not a shared store): each consumer
   // (Sidebar, UpdateSettings) runs its own state machine, kept eventually
   // consistent via the 'updater:event' broadcast below. The discrete check()
-  // verdict is deliberately instance-local. A shared Zustand store isn't
-  // justified for two low-frequency consumers whose only shared signal is that
-  // event stream.
-  const [state, setState] = useState<UpdateUiState>({ status: 'idle' });
+  // verdict is deliberately instance-local. The one shared bit is the module-
+  // level `heldNotice`: a surface mounted after launch has missed the
+  // 'feed-deprecated' event, so it seeds its initial state from it. A shared
+  // Zustand store isn't justified for the rest.
+  const [state, setState] = useState<UpdateUiState>(initialState);
 
   // Stream the async download lifecycle; the discrete check verdict is settled
   // by check() below.
@@ -58,7 +76,17 @@ export function useUpdater(): Updater {
       switch (event.kind) {
         case 'feed-deprecated':
           // Overrides any other state: nothing the feed offers can install.
-          setState({ status: 'feed-deprecated', notice: event.notice });
+          heldNotice = event.notice;
+          setState((prev) =>
+            prev.status === 'feed-deprecated' && prev.rechecking
+              ? { status: 'feed-deprecated', notice: event.notice, rechecking: true }
+              : { status: 'feed-deprecated', notice: event.notice },
+          );
+          break;
+        case 'feed-restored':
+          // The instance that is rechecking settles its own verdict in check().
+          heldNotice = null;
+          setState((prev) => (prev.status === 'feed-deprecated' && !prev.rechecking ? { status: 'idle' } : prev));
           break;
         case 'download-progress':
           setState((prev) =>
@@ -84,18 +112,24 @@ export function useUpdater(): Updater {
   }, []);
 
   const check = async () => {
-    setState({ status: 'checking' });
+    setState((prev) => (prev.status === 'feed-deprecated' ? { ...prev, rechecking: true } : { status: 'checking' }));
+    // A failed check cannot tell us the notice was withdrawn: stay deprecated.
+    const failed = (message: string): UpdateUiState =>
+      heldNotice ? { status: 'feed-deprecated', notice: heldNotice } : { status: 'error', message };
     try {
       const result = await window.electronAPI.updater.check();
       if (!result.success || !result.data) {
-        setState({ status: 'error', message: result.error || 'Update check failed' });
+        setState(failed(result.error || 'Update check failed'));
         return;
       }
       if (!result.data.supported) {
+        heldNotice = null;
         setState({ status: 'unsupported' });
       } else if (result.data.feedDeprecation) {
+        heldNotice = result.data.feedDeprecation;
         setState({ status: 'feed-deprecated', notice: result.data.feedDeprecation });
       } else if (result.data.updateAvailable && result.data.latestVersion) {
+        heldNotice = null;
         // A scheduled check may already have staged this version; then the
         // only step left is the restart.
         const staged = result.data.downloadedVersion === result.data.latestVersion;
@@ -105,10 +139,11 @@ export function useUpdater(): Updater {
             : { status: 'available', version: result.data.latestVersion },
         );
       } else {
+        heldNotice = null;
         setState({ status: 'up-to-date' });
       }
     } catch (error) {
-      setState({ status: 'error', message: error instanceof Error ? error.message : 'Update check failed' });
+      setState(failed(error instanceof Error ? error.message : 'Update check failed'));
     }
   };
 
@@ -124,7 +159,7 @@ export function useUpdater(): Updater {
     void window.electronAPI.updater.install();
   };
 
-  const reset = () => setState({ status: 'idle' });
+  const reset = () => setState(initialState());
 
   return { state, check, download, install, reset };
 }
