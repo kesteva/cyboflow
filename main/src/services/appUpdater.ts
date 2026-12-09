@@ -309,6 +309,7 @@ export class AppUpdater {
   private async refreshFeedStatus(): Promise<void> {
     const config = this.feedStatus;
     if (!config) return;
+    const hadNotice = this.feedDeprecation !== null;
     try {
       const body = await this.runWithRecovery('feed status', async () => {
         // Read the slot inside the closure: a recovery swaps the executor.
@@ -342,6 +343,13 @@ export class AppUpdater {
           `[AppUpdater] feed-status read failed (${this.messageOf(error)}) — keeping previous state`,
         );
       }
+    }
+    if (hadNotice && !this.feedDeprecation) {
+      this.emit({ kind: 'feed-restored' });
+      this.loggedFeedDeprecationBefore = null;
+      this.logger?.info(
+        '[AppUpdater] feed-deprecation notice withdrawn — auto-update re-enabled',
+      );
     }
     const notice = this.feedDeprecation;
     if (notice) {

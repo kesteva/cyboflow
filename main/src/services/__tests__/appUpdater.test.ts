@@ -705,6 +705,35 @@ describe('AppUpdater feed-status deprecation', () => {
     expect(mockAutoUpdater.checkForUpdates).toHaveBeenCalledTimes(1);
   });
 
+  it('emits feed-restored when a held notice is withdrawn, then checks normally', async () => {
+    nodeRequest.mockResolvedValueOnce(body({ before: '0.5.5' }));
+    const { updater, send } = makeFeedHarness();
+    await updater.check();
+    send.mockClear();
+    nodeRequest.mockRejectedValueOnce(Object.assign(new Error('404 Not Found'), { statusCode: 404 }));
+    const result = await updater.check();
+    expect(send).toHaveBeenCalledWith('updater:event', { kind: 'feed-restored' });
+    expect(result).not.toHaveProperty('feedDeprecation');
+    expect(mockAutoUpdater.checkForUpdates).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not emit feed-restored on a non-404 failure with a held notice', async () => {
+    nodeRequest.mockResolvedValueOnce(body({ before: '0.5.5' }));
+    const { updater, send } = makeFeedHarness();
+    await updater.check();
+    send.mockClear();
+    nodeRequest.mockRejectedValueOnce(Object.assign(new Error('503'), { statusCode: 503 }));
+    await updater.check();
+    expect(send).not.toHaveBeenCalledWith('updater:event', { kind: 'feed-restored' });
+  });
+
+  it('does not emit feed-restored when there was never a notice', async () => {
+    nodeRequest.mockRejectedValue(Object.assign(new Error('404 Not Found'), { statusCode: 404 }));
+    const { updater, send } = makeFeedHarness();
+    await updater.check();
+    expect(send).not.toHaveBeenCalledWith('updater:event', { kind: 'feed-restored' });
+  });
+
   it('keeps a held notice across a non-404 failure', async () => {
     nodeRequest.mockResolvedValueOnce(body({ before: '0.5.5' }));
     const { updater } = makeFeedHarness();

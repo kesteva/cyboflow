@@ -33,6 +33,11 @@ export interface FeedDeprecationNotice {
  */
 export type UpdaterEvent =
   | { kind: 'feed-deprecated'; notice: FeedDeprecationNotice }
+  /**
+   * Emitted when a previously held feed-deprecation notice no longer applies
+   * (withdrawn), so every renderer surface leaves the deprecated state.
+   */
+  | { kind: 'feed-restored' }
   | { kind: 'checking' }
   | { kind: 'available'; version: string; releaseDate?: string; releaseNotes?: string }
   | { kind: 'not-available'; version: string }
