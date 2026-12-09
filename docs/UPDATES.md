@@ -233,10 +233,16 @@ the running platform and the installed version is **strictly below** `before`:
 - a warning dialog opens once per launch — *"This version can't update itself"*
   — with **Download latest version**, which opens `downloadUrl` in the browser;
 - the bottom-left version line becomes a persistent **Update manually →** pill,
-  and Settings → Updates / About offer **Download from website**.
+  and Settings → Updates / About offer **Download from website**. Settings →
+  Updates and About open already deprecated (the renderer remembers the notice).
+- every one of those surfaces (dialog, Settings → Updates, About) also has a
+  **Check again** button that re-runs the check in place.
 
 No file (a 404) is the normal state and means no notice. A failed fetch keeps
 whatever the app last knew, so a flaky network neither raises nor clears one.
+A withdrawn notice (404) clears on the next check (boot, the daily scheduled
+check, or **Check again**) without a relaunch: the main process emits
+`feed-restored` and every surface leaves the deprecated state.
 
 ### Publishing a notice
 
