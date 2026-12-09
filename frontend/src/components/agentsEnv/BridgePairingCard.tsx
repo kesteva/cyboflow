@@ -55,7 +55,19 @@ export function BridgePairingCard(props: BridgePairingCardProps): React.JSX.Elem
     countdownActive && pairing?.pairingExpiresAt != null ? pairingRemainingMs(pairing.pairingExpiresAt, now) : 0;
   const [confirmToken, setConfirmToken] = useState(false);
   const [confirmRepair, setConfirmRepair] = useState(false);
-  const canRepair = mcp && paired !== null && connection?.state !== 'revoked' && agent?.pendingSwitch == null;
+  // The unconfirmed code row is for a connection still being paired (or a code already in hand). A working
+  // connection (verified, stale) gets the confirmed path even when its paired client is unknown here: a new code
+  // signs the vendor out.
+  const showCodeRow = paired === null && (code !== null || connection?.state === 'pending');
+  const newCodeNeedsConfirm = connection != null && connection.state !== 'pending';
+  const onNewCodeClick = newCodeNeedsConfirm ? () => setConfirmRepair(true) : props.onNewCode;
+  const canRepair =
+    mcp &&
+    connection != null &&
+    !showCodeRow &&
+    connection.state !== 'revoked' &&
+    agent?.pendingSwitch == null &&
+    (paired !== null || connection.state !== 'pending');
   const repairApp = vendor === 'openai-dots' ? 'ChatGPT' : vendor === 'anthropic-duet' ? 'Claude' : null;
   const url = pairing?.mcpUrl ?? connection?.endpoints?.mcpUrl ?? null;
   const brief = pairing?.instructionBrief ?? null;
@@ -85,7 +97,7 @@ export function BridgePairingCard(props: BridgePairingCardProps): React.JSX.Elem
               <CopyButton text={url} testId="pairing-copy-url" />
             </div>
           )}
-          {paired === null &&
+          {showCodeRow &&
             (pairing === null || code === null ? (
               <div>
                 <Button
@@ -115,7 +127,7 @@ export function BridgePairingCard(props: BridgePairingCardProps): React.JSX.Elem
                   size="sm"
                   data-testid="pairing-new-code"
                   loading={busy === 'repair'}
-                  onClick={props.onNewCode}
+                  onClick={onNewCodeClick}
                 >
                   New code
                 </Button>
@@ -133,7 +145,7 @@ export function BridgePairingCard(props: BridgePairingCardProps): React.JSX.Elem
                   size="sm"
                   data-testid="pairing-new-code"
                   loading={busy === 'repair'}
-                  onClick={props.onNewCode}
+                  onClick={onNewCodeClick}
                 >
                   New code
                 </Button>

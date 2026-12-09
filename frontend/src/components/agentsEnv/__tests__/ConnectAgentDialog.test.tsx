@@ -539,6 +539,21 @@ describe('ConnectAgentDialog: pairing', () => {
       expect(await screen.findByRole('alert')).toHaveTextContent('This agent or connection no longer exists.');
     });
 
+    it.each(['verified', 'stale'] as const)(
+      'a %s connection whose paired client is unknown here still gets the confirmed path',
+      async (state) => {
+        seed(makeAgent({ connection: makeConnection({ state, pairedClient: null }) }));
+        open({ resumeAgentId: 'a1' });
+        await waitFor(() => expect(getPairingQuery).toHaveBeenCalledWith({ connectionId: 'conn-1' }));
+        fireEvent.click(await screen.findByTestId('pairing-repair'));
+        expect(screen.queryByTestId('pairing-new-code')).toBeNull();
+        expect(repairMutate).not.toHaveBeenCalled();
+        expect(screen.getByText('Get a new pairing code?')).toBeInTheDocument();
+        fireEvent.click(screen.getByRole('button', { name: 'Get new code' }));
+        await waitFor(() => expect(repairMutate).toHaveBeenCalledWith({ connectionId: 'conn-1' }));
+      },
+    );
+
     it('is absent for a revoked connection', async () => {
       seed(makeAgent({ connection: pairedConn({ state: 'revoked' }) }));
       open({ resumeAgentId: 'a1' });
