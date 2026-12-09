@@ -456,3 +456,78 @@ describe('verify: the protocol-1 probe of a connection not bound yet', () => {
     expect(probes(fake)).toHaveLength(0);
   });
 });
+
+describe('probeAfterPairing: the verification probe sent once the vendor paired', () => {
+  const probes = (fake: ReturnType<typeof createFakeConnector>): ReconcileItem[] => fake.calls
+    .filter((c) => c.method === 'reconcile')
+    .flatMap((c) => c.args[0] as ReconcileItem[])
+    .filter((i) => i.messageId.startsWith('probe:'));
+  const verifies = (fake: ReturnType<typeof createFakeConnector>): number => fake.calls.filter((c) => c.method === 'verify').length;
+  /** What the Bridge connector answers for a paired connection that is not verified yet. */
+  const pairedVerify = (fake: ReturnType<typeof createFakeConnector>): void => {
+    fake.script.pushVerify({ facts: [], probe: { body: 'Reply with lantern.' } });
+  };
+
+  it('a swap target awaiting verification gets exactly one probe; a second trigger inside the window sends none', async () => {
+    const fake = createFakeConnector({ now: () => h.clock.now() });
+    h = makeHarness({ connectors: [fake] });
+    fake.script.setDefaultReconcile('found');
+    const { agentId } = await connectBridge();
+    const n = await startSwitch(agentId);
+    expect(conn(n)).toMatchObject({ swap_state: 'awaiting_verify', state: 'pending', is_current: 0 });
+    pairedVerify(fake);
+    expect(await h.connections.probeAfterPairing(n)).toBe(true);
+    expect(probes(fake)).toHaveLength(1);
+    expect(fake.calls.filter((c) => c.method === 'reconcile').every((c) => c.handle?.connectionId === n)).toBe(true);
+
+    h.clock.advance(60_000);
+    pairedVerify(fake);
+    expect(await h.connections.probeAfterPairing(n)).toBe(false);
+    expect(probes(fake)).toHaveLength(1);
+    // Inside the window the relay is not even asked.
+    expect(verifies(fake)).toBe(1);
+  });
+
+  it('the pending current connection made on this computer gets one; a failed send releases the window for the next trigger', async () => {
+    const fake = createFakeConnector({ now: () => h.clock.now() });
+    h = makeHarness({ connectors: [fake] });
+    const { connectionId } = await connectBridge();
+    fake.script.pushReconcile(new ConnectorError('retryable', 'relay down'));
+    pairedVerify(fake);
+    expect(await h.connections.probeAfterPairing(connectionId)).toBe(false);
+    fake.script.setDefaultReconcile('found');
+    pairedVerify(fake);
+    expect(await h.connections.probeAfterPairing(connectionId)).toBe(true);
+    expect(probes(fake)).toHaveLength(2);
+  });
+
+  it('none for a directory mirror, a revoked, verified or bound connection, or one that is not current and not a swap target', async () => {
+    const fake = createFakeConnector({ now: () => h.clock.now() });
+    h = makeHarness({ connectors: [fake] });
+    fake.script.setDefaultReconcile('found');
+    const cases: Array<Record<string, unknown>> = [
+      { remote_json: JSON.stringify({ directoryMirror: true }) },
+      { state: 'revoked' },
+      { state: 'verified' },
+      { bind_state: 'bound' },
+      { is_current: 0 },
+    ];
+    for (const cols of cases) {
+      const { connectionId } = await connectBridge(`Dot ${Object.keys(cols)[0]}`);
+      setConn(connectionId, cols);
+      pairedVerify(fake);
+      expect(await h.connections.probeAfterPairing(connectionId)).toBe(false);
+    }
+    expect(verifies(fake)).toBe(0);
+    expect(probes(fake)).toHaveLength(0);
+  });
+
+  it('a failing verify never throws', async () => {
+    const fake = createFakeConnector({ now: () => h.clock.now() });
+    h = makeHarness({ connectors: [fake] });
+    const { connectionId } = await connectBridge();
+    fake.script.pushVerify(new ConnectorError('retryable', 'relay down'));
+    await expect(h.connections.probeAfterPairing(connectionId)).resolves.toBe(false);
+    expect(await h.connections.probeAfterPairing('missing')).toBe(false);
+  });
+});

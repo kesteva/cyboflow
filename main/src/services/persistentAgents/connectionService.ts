@@ -14,8 +14,10 @@
  * Pairing payloads are cached in memory only, always without the one-time token / brief.
  */
 import type { LoggerLike } from '../../orchestrator/types';
-import type { PersistentAgentStore, ProtocolOneProbe } from '../../orchestrator/persistentAgents/persistentAgentStore';
-import { parseCapabilities, parseRemote, parseVerifyFacts, type ConnectionRow, type NewConnectionRow } from '../../orchestrator/persistentAgents/rows';
+import { PROBE_WINDOW_MS, type PersistentAgentStore, type ProtocolOneProbe } from '../../orchestrator/persistentAgents/persistentAgentStore';
+import {
+  PROBE_SENT_AT_KEY, parseCapabilities, parseRemote, parseVerifyFacts, type ConnectionRow, type NewConnectionRow,
+} from '../../orchestrator/persistentAgents/rows';
 import {
   PERSISTENT_AGENT_MAX_DISPLAY_NAME,
   PERSISTENT_AGENT_PAIRING_TTL_MS,
@@ -308,6 +310,37 @@ export class ConnectionService {
       facts,
       probeQueued,
     };
+  }
+
+  /**
+   * The vendor just paired with (or confirmed the pairing of) a connection, as a read of its mailbox showed: send
+   * the verification probe at once, so the user does not have to find "Send a test message". Only for a connection
+   * of this computer that still needs its round trip and gets it from the probe: a swap target awaiting
+   * verification, or the agent's current connection while it is pending. Never for a directory mirror, a revoked,
+   * verified or bound connection, or while a probe sent in the last PROBE_WINDOW_MS is still outstanding (verify
+   * also enforces the window). Never throws; returns whether a probe was sent.
+   */
+  async probeAfterPairing(connectionId: string): Promise<boolean> {
+    const row = this.deps.store.getConnectionRow(connectionId);
+    if (!row || row.kind !== 'bridge' || row.state !== 'pending' || row.connect_state !== null || row.remote_id === null) return false;
+    if ((row.bind_state ?? 'unbound') !== 'unbound') return false;
+    const remote = parseRemote(row.remote_json);
+    if (remote.directoryMirror === true) return false;
+    const needsRoundTrip = row.swap_state === 'awaiting_verify' || (row.is_current === 1 && row.swap_state === null);
+    if (!needsRoundTrip) return false;
+    const sentAt = remote[PROBE_SENT_AT_KEY];
+    const last = typeof sentAt === 'string' ? Date.parse(sentAt) : Number.NaN;
+    if (Number.isFinite(last) && this.nowMs() - last < PROBE_WINDOW_MS) return false;
+    try {
+      const v = await this.verify(connectionId);
+      if (v.probeQueued) this.deps.logger.info('[persistent-agents] verification probe sent after pairing', { connectionId });
+      return v.probeQueued;
+    } catch (err) {
+      this.deps.logger.info('[persistent-agents] verification probe after pairing not sent', {
+        connectionId, error: err instanceof ConnectorError ? err.kind : err instanceof Error ? err.name : 'unknown',
+      });
+      return false;
+    }
   }
 
   /**

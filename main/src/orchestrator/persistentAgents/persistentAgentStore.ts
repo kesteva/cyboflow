@@ -101,6 +101,7 @@ export {
 export { UNDELIVERABLE_COPY } from './store/storeCore';
 export type { AgentConnectionsData, AgentListData, CredentialReferenceRow } from './store/reads';
 export type { DisconnectAgentResult, ProtocolOneProbe, RemoteRevokeRecord } from './store/connectionWrites';
+export { PROBE_WINDOW_MS } from './store/connectionWrites';
 export type { FeedPageApplyResult, SnapshotApplyResult } from './store/feedWrites';
 export type { DeleteAcceptResult, DeleteReplayEntry, DeleteReplayRequest } from './store/deleteLedgerWrites';
 export { DELETE_LEDGER_REPLAY_WINDOW_MS, deleteReplayRequest, ledgerBound } from './store/deleteLedgerWrites';
