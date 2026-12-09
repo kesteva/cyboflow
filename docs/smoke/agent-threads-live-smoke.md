@@ -124,8 +124,10 @@ staging), and know that switching them off again stops every send the same way.
   arrives once.
 - [ ] Check machine B. -> it follows the new generation (the same connection, now verified) and neither machine
   shows a duplicate message.
-- [ ] Let `duet` read as quiet (or sign it out in the vendor app), then use the stale banner's pairing action. ->
-  the banner ends with "If it was signed out, get a new pairing code." and its action opens Pairing details.
+- [ ] Let `duet` turn quiet: a Bridge connection turns quiet only after more than 24 hours with nothing from its
+  vendor (signing it out in the vendor app does not do it), so leave `duet` idle and run this step a day later.
+  Then use the stale banner's pairing action. -> the banner ends with "If it was signed out, get a new pairing
+  code." and its action opens Pairing details with "New pairing code…" behind a confirm.
 - Automated: `threads/__tests__/agentLifecycle.test.ts`, `ConnectAgentDialog.test.tsx`.
 
 ### M9. The history option
@@ -238,9 +240,12 @@ staging), and know that switching them off again stops every send the same way.
   the vendors receive in that thread lists `@duet-two` in its roster. Older messages still read `@duet`.
 - [ ] Rename to a handle another agent of the account uses. -> "Another agent already uses this handle." shows
   under Handle and the name is not changed either.
-- [ ] Sign out of cyboflow cloud (or start a data directory with no account) and rename an agent that was never
-  added to the account. -> the rename works and the scope line says it applies to this computer. Renaming an
-  agent of the account while signed out is refused with the sign-in copy.
+- [ ] Make an agent the account never had: quit A, relaunch it with `CYBOFLOW_DISABLE_AGENT_THREADS=1` in front
+  of its launch line, and connect a new agent `scratch` (with agent threads switched off it is not added to the
+  account). Sign out of cyboflow cloud and rename `scratch` to `Scratch Two`. -> the rename works and the scope
+  line says it applies to this computer. Renaming `muse` while signed out is refused with the sign-in copy.
+- [ ] Quit A, relaunch it with its usual launch line and sign in again. -> `scratch` is added to the account
+  as `Scratch Two`, and B shows it under that name.
 - Automated: `threads/__tests__/directorySync.test.ts`, `threads/__tests__/adoption.test.ts`,
   `__tests__/persistentAgentsService.test.ts`; renderer: `RenameAgentDialog.test.tsx`, `AgentCard.test.tsx`.
   **Look** at the dialog and the card after a rename.
