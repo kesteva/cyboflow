@@ -100,11 +100,17 @@ export function selectThreadBanner(args: {
   if (c.state === 'stale') {
     const since = c.lastSeenAt !== null ? formatClock(c.lastSeenAt, new Date(now)) : '';
     const quiet = since !== '' ? `Quiet since ${since}` : 'Quiet';
+    // What to do if checking in is not enough depends on how it reaches cyboflow: a pairing code or a token.
+    const repairHint = !isBridge
+      ? ''
+      : c.transport === 'relay-http'
+        ? ' If its token stopped working, issue a new one in Pairing details.'
+        : ' If it was signed out, get a new pairing code.';
     return {
       kind: 'stale',
       tone: 'warning',
-      copy: `${quiet} · messages wait on the bridge. Open ${vendorAppName(agent.vendor)} and ask it to check its cyboflow messages.`,
-      action: null,
+      copy: `${quiet} · messages wait on the bridge. Open ${vendorAppName(agent.vendor)} and ask it to check its cyboflow messages.${repairHint}`,
+      action: isBridge ? 'pairing' : null,
     };
   }
   if (c.rateLimitedUntil !== null && parseTimestamp(c.rateLimitedUntil).getTime() > now) {

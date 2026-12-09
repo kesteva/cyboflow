@@ -19,6 +19,7 @@ export const THREADS_MIGRATIONS = [
   '157_persistent_agent_threads_cutover.sql',
   '158_persistent_agent_delete_replay.sql',
   '159_persistent_agent_home_threads_opened.sql',
+  '160_persistent_agent_directory_name_owed.sql',
 ] as const;
 
 /** The cut-over copy (a pre-cut-over database is seeded before it runs). */

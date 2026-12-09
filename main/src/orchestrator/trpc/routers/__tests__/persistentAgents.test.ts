@@ -35,6 +35,8 @@ import {
   type AgentThreadSummaryView,
   type AgentThreadUpdateInput,
   type AgentThreadsHistoryView,
+  type RenameAgentInput,
+  type RenameAgentOutcome,
   type DeleteLedgerState,
   type SetHistoryInput,
   type AgentThreadsStatusView,
@@ -93,7 +95,7 @@ class FakeFacade implements PersistentAgentsFacade {
   async cancelSwitch(_input: { agentId: string }): Promise<void> { return unexpected(); }
   async disconnect(_input: { agentId: string }): Promise<DisconnectOutcome> { return unexpected(); }
   async archiveAgent(_input: { agentId: string }): Promise<void> { return unexpected(); }
-  async renameAgent(_input: { agentId: string; handle: string }): Promise<{ handle: string; relayHandle: string | null }> { return unexpected(); }
+  async renameAgent(_input: RenameAgentInput): Promise<RenameAgentOutcome> { return unexpected(); }
   async control(): Promise<void> { return unexpected(); }
   async markRead(_input: MarkReadInput): Promise<{ unread: number }> { return unexpected(); }
   listCredentials(): CredentialView[] { return unexpected(); }
@@ -571,11 +573,11 @@ describe('mutations through the router', () => {
 
   it('renameAgent passes the agent and handle to the facade and returns {ok:true}; a taken handle names the field', async () => {
     const facade = new FakeFacade();
-    const seen: Array<{ agentId: string; handle: string }> = [];
+    const seen: RenameAgentInput[] = [];
     facade.renameAgent = async (input) => {
       seen.push(input);
       if (input.handle === 'taken') throw named('HandleTakenError', 'taken');
-      return { handle: input.handle, relayHandle: input.handle };
+      return { handle: input.handle ?? 'h', displayName: input.displayName ?? 'N', relayHandle: input.handle ?? 'h' };
     };
     setPersistentAgentsFacade(facade);
     const pa = caller();
@@ -583,6 +585,29 @@ describe('mutations through the router', () => {
     expect(await pa.renameAgent({ agentId: 'a1', handle: 'taken' }))
       .toEqual({ error: 'handle_taken', message: 'Another agent already uses this handle.', field: 'handle', ok: false });
     expect(seen).toEqual([{ agentId: 'a1', handle: 'fresh' }, { agentId: 'a1', handle: 'taken' }]);
+  });
+
+  it('renameAgent takes a name alone or with a handle; nothing to change is refused; a refused name names its field', async () => {
+    const facade = new FakeFacade();
+    const seen: RenameAgentInput[] = [];
+    facade.renameAgent = async (input) => {
+      seen.push(input);
+      if (input.displayName === 'bad') throw named('InvalidAgentInputError', 'Keep the name under 80 characters.', { field: 'displayName' });
+      return { handle: input.handle ?? 'h', displayName: input.displayName ?? 'N', relayHandle: null };
+    };
+    setPersistentAgentsFacade(facade);
+    const pa = caller();
+    expect(await pa.renameAgent({ agentId: 'a1', displayName: 'Muse Prime' })).toEqual({ ok: true });
+    expect(await pa.renameAgent({ agentId: 'a1', displayName: 'Scout', handle: 'scout' })).toEqual({ ok: true });
+    expect(await pa.renameAgent({ agentId: 'a1', displayName: 'bad' }))
+      .toEqual({ ok: false, error: 'invalid_input', message: 'Keep the name under 80 characters.', field: 'displayName' });
+    expect(await codeOf(pa.renameAgent({ agentId: 'a1' }))).toBe('BAD_REQUEST');
+    expect(await codeOf(pa.renameAgent({ agentId: 'a1', displayName: '' }))).toBe('BAD_REQUEST');
+    expect(seen).toEqual([
+      { agentId: 'a1', displayName: 'Muse Prime' },
+      { agentId: 'a1', displayName: 'Scout', handle: 'scout' },
+      { agentId: 'a1', displayName: 'bad' },
+    ]);
   });
 
   it('forgetCredential converts the outcome and defaults detach to false', async () => {

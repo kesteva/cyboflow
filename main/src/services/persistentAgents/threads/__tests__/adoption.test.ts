@@ -130,7 +130,7 @@ describe('directory adoption', () => {
     expect(b.store.getAgentRow(agent.agentId)).toMatchObject({ handle: row.handle, directory_error: row.directory_error });
     // Rename to use, on B: only B's handle changes. Nothing goes to the account, so A (which owns "muse") keeps it.
     const from = relay.requests.length;
-    expect(await directoryOf(b).renameAgent(agent.agentId, 'muse-b')).toEqual({ handle: 'muse-b', relayHandle: 'muse' });
+    expect(await directoryOf(b).renameAgent(agent.agentId, { handle: 'muse-b' })).toEqual({ handle: 'muse-b', displayName: 'Muse!', relayHandle: 'muse' });
     expect(relay.requests.slice(from).filter((r) => r.route === 'patchAgent')).toEqual([]);
     const renamed = b.store.getAgentRow(agent.agentId)!;
     expect(renamed).toMatchObject({ handle: 'muse-b', relay_handle: 'muse', directory_error: null });
@@ -143,6 +143,39 @@ describe('directory adoption', () => {
     expect(a.store.getAgentRow(agent.agentId)).toMatchObject({ handle: 'muse', relay_handle: 'muse' });
   });
 
+  it('a name change made on B reaches A, the computer that created the agent, and the reverse', async () => {
+    const { relay, a, b } = await twoMachines();
+    const agent = await agentOnA(relay, a);
+    await b.feed.runNow();
+    await directoryOf(b).renameAgent(agent.agentId, { displayName: 'Muse from B' });
+    await a.feed.runNow();
+    expect(a.store.getAgentRow(agent.agentId)).toMatchObject({ display_name: 'Muse from B', handle: 'muse', directory_state: 'registered' });
+    await directoryOf(a).renameAgent(agent.agentId, { displayName: 'Muse from A' });
+    await b.feed.runNow();
+    expect(b.store.getAgentRow(agent.agentId)).toMatchObject({ display_name: 'Muse from A', handle: 'muse', directory_state: 'adopted' });
+  });
+
+  it('a placeholder agent\'s name goes to the account while its handle stays on this computer', async () => {
+    const { relay, a, b } = await twoMachines();
+    await seedLocalAgent(b, relay, { displayName: 'Muse', accountId: 'acct_other' });
+    const agent = await agentOnA(relay, a);
+    await b.feed.runNow();
+    const placeholder = b.store.getAgentRow(agent.agentId)!.handle;
+    // The name alone: it reaches the account, and the placeholder still asks for a rename here.
+    await directoryOf(b).renameAgent(agent.agentId, { displayName: 'Muse B' });
+    expect(agentRegistration(b.store.getAgentRow(agent.agentId)!)).toBe('local_placeholder');
+    expect(b.store.getAgentRow(agent.agentId)).toMatchObject({ handle: placeholder, display_name: 'Muse B' });
+    // Both: one request carrying the name; the handle is B's alone.
+    const from = relay.requests.length;
+    expect(await directoryOf(b).renameAgent(agent.agentId, { displayName: 'Muse Bee', handle: 'muse-b' }))
+      .toEqual({ handle: 'muse-b', displayName: 'Muse Bee', relayHandle: 'muse' });
+    expect(relay.requests.slice(from).filter((r) => r.route === 'patchAgent')).toHaveLength(1);
+    expect(b.store.getAgentRow(agent.agentId)).toMatchObject({ handle: 'muse-b', display_name: 'Muse Bee', relay_handle: 'muse', directory_error: null });
+    expect(agentRegistration(b.store.getAgentRow(agent.agentId)!)).toBe('ok');
+    await a.feed.runNow();
+    expect(a.store.getAgentRow(agent.agentId)).toMatchObject({ handle: 'muse', relay_handle: 'muse', display_name: 'Muse Bee' });
+  });
+
   it('a rename on another computer to a handle this computer uses asks for a rename here, which stays here', async () => {
     const { relay, a, b } = await twoMachines();
     await seedLocalAgent(b, relay, { displayName: 'Scout', accountId: 'acct_other' });
@@ -150,13 +183,13 @@ describe('directory adoption', () => {
     await b.feed.runNow();
     expect(agentRegistration(b.store.getAgentRow(agent.agentId)!)).toBe('ok');
     // A renames the agent in the account to "scout", which B already uses for another agent.
-    await directoryOf(a).renameAgent(agent.agentId, 'scout');
+    await directoryOf(a).renameAgent(agent.agentId, { handle: 'scout' });
     await b.feed.runNow();
     const row = b.store.getAgentRow(agent.agentId)!;
     expect(row).toMatchObject({ handle: 'muse', relay_handle: 'scout' });
     expect(agentRegistration(row)).toBe('local_placeholder');
     const from = relay.requests.length;
-    await directoryOf(b).renameAgent(agent.agentId, 'scout-b');
+    await directoryOf(b).renameAgent(agent.agentId, { handle: 'scout-b' });
     expect(relay.requests.slice(from).filter((r) => r.route === 'patchAgent')).toEqual([]);
     expect(agentRegistration(b.store.getAgentRow(agent.agentId)!)).toBe('ok');
     await a.feed.runNow();
@@ -173,7 +206,7 @@ describe('directory adoption', () => {
     expect(row.directory_state).toBe('adopted');
     expect(row.relay_handle).toMatch(/^muse-[0-9a-f]{4}$/);
     expect(agentRegistration(row)).toBe('handle_conflict');
-    await directoryOf(b).renameAgent(ours.agentId, 'muse-two');
+    await directoryOf(b).renameAgent(ours.agentId, { handle: 'muse-two' });
     expect(relay.requests.filter((r) => r.route === 'patchAgent')).toHaveLength(1);
     expect(agentRegistration(b.store.getAgentRow(ours.agentId)!)).toBe('ok');
     await a.feed.runNow();

@@ -253,6 +253,16 @@ export const PERSISTENT_AGENT_LINK_RE = /^https?:\/\/\S+$/;
 /** cf/<handle>/ branch prefix. */
 export const PERSISTENT_AGENT_HANDLE_RE = /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/;
 export const PERSISTENT_AGENT_MAX_DISPLAY_NAME = 80;
+// eslint-disable-next-line no-control-regex
+const DISPLAY_NAME_CONTROL_RE = /[\u0000-\u001f\u007f]/;
+/** Why an agent's name (checked trimmed) is refused, or null when it is fine: empty, too long, a control character. */
+export function agentDisplayNameError(name: string): string | null {
+  const t = name.trim();
+  if (t === '') return 'Give the agent a name.';
+  if (t.length > PERSISTENT_AGENT_MAX_DISPLAY_NAME) return `Keep the name under ${PERSISTENT_AGENT_MAX_DISPLAY_NAME} characters.`;
+  if (DISPLAY_NAME_CONTROL_RE.test(t)) return "The name can't contain control characters.";
+  return null;
+}
 export const HEALTH_GREEN_MAX_AGE_MS = 15 * 60_000;      // < 15 min → green
 export const HEALTH_AMBER_MAX_AGE_MS = 24 * 3_600_000;   // ≤ 24 h → amber
 export const BRIDGE_STALE_AFTER_MS = 24 * 3_600_000;     // > 24 h with no inbound evidence → 'stale'
@@ -749,8 +759,13 @@ export interface ConnectorView { definition: ConnectorDefinition; availability: 
 
 // ==== Router inputs that are also facade inputs ============================================
 
-/** "Rename to use": the handle an agent uses for its `cf/<handle>/` branch prefix. */
-export interface RenameAgentInput { agentId: string; handle: string }
+/**
+ * Rename an agent: its name (shown on its card and as the sender of its messages) and/or its handle (its @handle
+ * and `cf/<handle>/` branch prefix). At least one is given; "Rename to use" sends the handle alone.
+ */
+export interface RenameAgentInput { agentId: string; displayName?: string; handle?: string }
+/** What a rename left: the agent's name and handle here, and the directory's handle (null while not registered). */
+export interface RenameAgentOutcome { displayName: string; handle: string; relayHandle: string | null }
 /** A thread is named by threadId; agentId names an agent's home thread (its id is the agent id). One is required. */
 export interface ThreadRef { threadId?: string; agentId?: string }
 export interface GetThreadInput extends ThreadRef { before?: string; limit: number }
@@ -758,11 +773,12 @@ export interface SendInput extends ThreadRef { text: string; links?: string[]; m
 export interface MarkReadInput extends ThreadRef { upTo?: string }
 /**
  * The version of the group-membership disclosure the create and add dialogs show (their text lives in the renderer):
- * every message in a group thread, other agents' replies included, goes to each member's vendor, and agents can be
- * influenced by each other's text. Creating a thread of several agents, or adding a member, is accepted only with
+ * every message in a group thread, other agents' replies included, goes to each member's vendor, agents can be
+ * influenced by each other's text, and every member can read back the thread's messages the account still holds
+ * (version 2 added that last point). Creating a thread of several agents, or adding a member, is accepted only with
  * acknowledgedGroupDisclosureVersion equal to it; raise it whenever what the dialogs disclose changes.
  */
-export const GROUP_THREAD_DISCLOSURE_VERSION = 1;
+export const GROUP_THREAD_DISCLOSURE_VERSION = 2;
 /**
  * Create a thread on cyboflow cloud; threadId (a client-minted `th_` id) repeats an earlier create instead. Several
  * members need acknowledgedGroupDisclosureVersion = GROUP_THREAD_DISCLOSURE_VERSION.

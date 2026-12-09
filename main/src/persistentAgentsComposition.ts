@@ -190,6 +190,14 @@ export function composePersistentAgents(deps: PersistentAgentsCompositionDeps): 
       runBind();
       threads?.feed.kick();
     },
+    // The vendor paired: send the verification probe without waiting for the user to ask (the connection service
+    // decides whether this connection gets one). A failure only means the manual "Send a test message" is needed.
+    onPairingConfirmed: (id) => {
+      if (!running()) return;
+      void conn().probeAfterPairing(id).catch((err: unknown) => {
+        logger.warn('[persistent-agents] verification probe after pairing failed', { connectionId: id, error: errorName(err) });
+      });
+    },
   });
 
   const ctx: ConnectorWiringContext = {

@@ -14,8 +14,10 @@
  * Pairing payloads are cached in memory only, always without the one-time token / brief.
  */
 import type { LoggerLike } from '../../orchestrator/types';
-import type { PersistentAgentStore, ProtocolOneProbe } from '../../orchestrator/persistentAgents/persistentAgentStore';
-import { parseCapabilities, parseRemote, parseVerifyFacts, type ConnectionRow, type NewConnectionRow } from '../../orchestrator/persistentAgents/rows';
+import { PROBE_WINDOW_MS, type PersistentAgentStore, type ProtocolOneProbe } from '../../orchestrator/persistentAgents/persistentAgentStore';
+import {
+  PROBE_SENT_AT_KEY, parseCapabilities, parseRemote, parseVerifyFacts, type ConnectionRow, type NewConnectionRow,
+} from '../../orchestrator/persistentAgents/rows';
 import {
   PERSISTENT_AGENT_MAX_DISPLAY_NAME,
   PERSISTENT_AGENT_PAIRING_TTL_MS,
@@ -311,11 +313,44 @@ export class ConnectionService {
   }
 
   /**
+   * The vendor just paired with (or confirmed the pairing of) a connection, as a read of its mailbox showed: send
+   * the verification probe at once, so the user does not have to find "Send a test message". Only for a connection
+   * of this computer that still needs its round trip and gets it from the probe: a swap target awaiting
+   * verification, or the agent's current connection while it is pending. Never for a directory mirror, a revoked,
+   * verified or bound connection, or while a probe sent in the last PROBE_WINDOW_MS is still outstanding (verify
+   * also enforces the window). Never throws; returns whether a probe was sent.
+   */
+  async probeAfterPairing(connectionId: string): Promise<boolean> {
+    const row = this.deps.store.getConnectionRow(connectionId);
+    if (!row || row.kind !== 'bridge' || row.state !== 'pending' || row.connect_state !== null || row.remote_id === null) return false;
+    if ((row.bind_state ?? 'unbound') !== 'unbound') return false;
+    const remote = parseRemote(row.remote_json);
+    if (remote.directoryMirror === true) return false;
+    const needsRoundTrip = row.swap_state === 'awaiting_verify' || (row.is_current === 1 && row.swap_state === null);
+    if (!needsRoundTrip) return false;
+    const sentAt = remote[PROBE_SENT_AT_KEY];
+    const last = typeof sentAt === 'string' ? Date.parse(sentAt) : Number.NaN;
+    if (Number.isFinite(last) && this.nowMs() - last < PROBE_WINDOW_MS) return false;
+    try {
+      const v = await this.verify(connectionId);
+      if (v.probeQueued) this.deps.logger.info('[persistent-agents] verification probe sent after pairing', { connectionId });
+      return v.probeQueued;
+    } catch (err) {
+      this.deps.logger.info('[persistent-agents] verification probe after pairing not sent', {
+        connectionId, error: err instanceof ConnectorError ? err.kind : err instanceof Error ? err.name : 'unknown',
+      });
+      return false;
+    }
+  }
+
+  /**
    * Send a verification probe to a connection that is not bound to agent threads yet, through the connector's
    * idempotent protocol-1 outbound path (the reconcile re-post: the probe's id is its envelope id). It is not a
    * user post (those are held until the bind): it is the envelope whose pickup, followed by a reply, is the
    * connection's round-trip evidence. Returns whether the relay took it; a failure releases the probe window so
-   * the next verify tries again, and a 426 connection_bound records the connection as bound elsewhere.
+   * the next verify tries again, and a 426 connection_bound records the connection as bound elsewhere. A probe the
+   * relay took is written into the agent's home thread at once (store.recordLegacyProbe), before any reply to it
+   * can be mirrored, so the thread shows the test message above the reply.
    */
   private async sendProtocolOneProbe(connector: AgentConnector, h: ConnectionHandle, probe: ProtocolOneProbe): Promise<boolean> {
     const item: ReconcileItem = {
@@ -324,7 +359,16 @@ export class ConnectionService {
     };
     try {
       const [res] = await connector.reconcile(h, [item], item.createdAt, { signal: AbortSignal.timeout(CALL_TIMEOUT_MS) });
-      if (res?.outcome === 'found') return true;
+      if (res?.outcome === 'found') {
+        await this.deps.store.recordLegacyProbe(h.connectionId, {
+          messageId: probe.messageId, body: probe.body, at: item.createdAt, sentAt: res.receipt.acceptedAt,
+        }).catch((err: unknown) => {
+          this.deps.logger.warn('[persistent-agents] verification probe sent but not recorded in the thread', {
+            connectionId: h.connectionId, error: err instanceof Error ? err.name : 'unknown',
+          });
+        });
+        return true;
+      }
       this.deps.logger.warn('[persistent-agents] verification probe refused', { connectionId: h.connectionId });
     } catch (err) {
       if (isConnectionBound(err)) await this.deps.store.recordConnectionBindState(h.connectionId, 'importing').catch(() => false);

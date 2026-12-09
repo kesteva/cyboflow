@@ -828,6 +828,16 @@ describe('persistentAgentsStore: mutations', () => {
     expect(await store.getState().renameAgent('a1', { handle: 'x' })).toMatchObject({ ok: false, error: 'unknown', message: 'down' });
   });
 
+  it('renameAgent sends a name alone, or a name and a handle, and refreshes on ok', async () => {
+    const before = listAgentsQuery.mock.calls.length;
+    expect(await store.getState().renameAgent('a1', { displayName: 'Muse Prime' })).toEqual({ ok: true });
+    expect(renameAgentMutate).toHaveBeenLastCalledWith({ agentId: 'a1', displayName: 'Muse Prime' });
+    await advance(0);
+    expect(listAgentsQuery.mock.calls.length).toBe(before + 1);
+    expect(await store.getState().renameAgent('a1', { displayName: 'Scout', handle: 'scout' })).toEqual({ ok: true });
+    expect(renameAgentMutate).toHaveBeenLastCalledWith({ agentId: 'a1', displayName: 'Scout', handle: 'scout' });
+  });
+
   it('does not refresh agents when the mutation reports a non-not_found failure', async () => {
     archiveMutate.mockResolvedValue({ ok: false, error: 'invalid', message: 'bad' });
     const before = listAgentsQuery.mock.calls.length;

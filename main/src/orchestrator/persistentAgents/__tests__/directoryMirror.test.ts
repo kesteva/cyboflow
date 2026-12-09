@@ -104,3 +104,25 @@ describe('directory connection summary mirror', () => {
     expect([mirror.remote_id, mirror.state]).toEqual(['c_unknown', 'verified']);
   });
 });
+
+describe('directory name follow', () => {
+  async function applyNamed(name: string, from: number, generation: number) {
+    return store.applyThreadsFeedPage(IDENTITY, {
+      cursor: cursor(1, from + 1), more: false,
+      rows: [{ type: 'agent', changeSeq: from + 1, agent: directoryAgent(AGENT_A, { generation, name, connection: conn() }) }],
+    }, { cursor: cursor(1, from) });
+  }
+
+  it('an agent this machine registered (not adopted) takes a name changed in the directory', async () => {
+    await applySnapshot(conn(), 2);
+    await applyNamed('Duet Prime', 1, 2);
+    expect(store.getAgentRow(AGENT_A)).toMatchObject({ display_name: 'Duet Prime', handle: 'duet', directory_state: 'registered' });
+  });
+
+  it('a stale report (a generation below the held one) does not change the name', async () => {
+    await applySnapshot(conn(), 2);
+    await applyNamed('Duet Prime', 1, 2);
+    await applyNamed('Duet Old', 2, 1);
+    expect(store.getAgentRow(AGENT_A)?.display_name).toBe('Duet Prime');
+  });
+});

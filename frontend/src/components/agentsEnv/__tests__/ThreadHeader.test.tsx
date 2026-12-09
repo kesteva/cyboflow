@@ -109,12 +109,14 @@ describe('ThreadHeader', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent("Couldn't stop it: This agent can't be stopped from cyboflow.");
   });
 
-  it('Pairing details only for a pending bridge connection', () => {
+  it('Pairing details for a bridge connection that is not revoked', () => {
     const p = props();
     const { rerender } = render(<Header agent={makeAgent({ connection: makeConnection({ state: 'pending' }) })} {...p} />);
     fireEvent.click(screen.getByTestId('thread-pairing-details'));
     expect(p.onOpenPairing).toHaveBeenCalledWith('a1');
     rerender(<Header agent={makeAgent()} {...p} />);
+    expect(screen.getByTestId('thread-pairing-details')).toBeInTheDocument();
+    rerender(<Header agent={makeAgent({ connection: makeConnection({ state: 'revoked' }) })} {...p} />);
     expect(screen.queryByTestId('thread-pairing-details')).toBeNull();
   });
 

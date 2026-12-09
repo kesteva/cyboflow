@@ -11,6 +11,7 @@ import type { ThreadsIdentity } from '../rows';
 import { BRIDGE_DESCRIPTOR } from '../../../../../shared/types/__tests__/persistentAgentsFixtures';
 import { emptyBatch, makeClock } from '../../../services/persistentAgents/__tests__/fakeConnector';
 import { makeThreadsTestDb } from '../../../services/persistentAgents/__tests__/threadsFixtures';
+import { recId, recordView, snapshot, summary } from './threadWireFixtures';
 
 const ID: ThreadsIdentity = { origin: 'https://cloud.test', accountId: 'acct_1' };
 let raw: Database.Database;
@@ -101,6 +102,76 @@ describe('applyLegacyPull (the read-only mirror)', () => {
     expect(res.fenced).toBe(true);
     expect(res.insertedMessageIds).toHaveLength(1);
     expect(store.getConnectionRow(connectionId)?.inbound_cursor).toBeNull();
+  });
+});
+
+describe('recordLegacyProbe (a verification probe the relay took)', () => {
+  const PROBE = 'probe:00000000-0000-4000-8000-0000000000aa';
+  const probeSent = (over: Partial<{ messageId: string; at: string }> = {}) => ({
+    messageId: PROBE, body: 'This is cyboflow checking the connection.', at: '2026-12-02T11:59:31.000Z',
+    sentAt: '2026-12-02T11:59:31.500Z', ...over,
+  });
+
+  it('writes one pre-cut-over outbound probe row keyed by the envelope id: not unread, not an ambiguous send, never twice', async () => {
+    const { agentId, connectionId } = await seed();
+    expect(await store.recordLegacyProbe(connectionId, probeSent())).toBe(PROBE);
+    expect(row(PROBE)).toMatchObject({
+      thread_id: agentId, band: 0, order_key: 1, client_op_id: PROBE, record_kind: 'message', sender_kind: 'user',
+      body: 'This is cyboflow checking the connection.', at: '2026-12-02T11:59:31.000Z', legacy_direction: 'out',
+      legacy_author: 'user', legacy_kind: 'text', legacy_connection_id: connectionId, legacy_send_state: 'on_bridge',
+      legacy_remote_event_id: PROBE, legacy_sent_at: '2026-12-02T11:59:31.500Z', is_probe: 1, record_id: null,
+      post_state: null, account_id: ID.accountId, origin: ID.origin,
+    });
+    expect(store.homeThreadUnread(agentId)).toBe(0);
+    expect(store.listLegacyAmbiguous(agentId)).toEqual([]);
+    // The same probe again (a repeated answer, a retry inside the window) writes nothing.
+    expect(await store.recordLegacyProbe(connectionId, probeSent())).toBeNull();
+    expect(raw.prepare('SELECT COUNT(*) AS n FROM persistent_agent_thread_messages WHERE thread_id = ?').get(agentId)).toEqual({ n: 1 });
+    // A pickup receipt names the envelope id: it lands on the probe row.
+    await store.applyLegacyPull(connectionId, emptyBatch({
+      receipts: [{ localMessageId: PROBE, remoteEventId: `rcpt:picked_up:${PROBE}`, event: 'picked_up', at: '2026-12-02T11:59:40.000Z' }],
+    }));
+    expect(row(PROBE)).toMatchObject({ legacy_picked_up_at: '2026-12-02T11:59:40.000Z', legacy_send_state: 'on_bridge' });
+  });
+
+  it('a probe an import already brought is not written again', async () => {
+    const { agentId, connectionId } = await seed();
+    raw.prepare(
+      `INSERT INTO persistent_agent_thread_messages (id, thread_id, band, order_key, record_id, epoch, seq, record_kind, sender_kind, body,
+         imported_from, created_at, updated_at)
+       VALUES ('imp', ?, 1, 1, 'rec_aaaaaaaaaaaaaaaaaaaaaaaaab', 1, 1, 'message', 'user', 'probe', ?, 'x', 'x')`,
+    ).run(agentId, PROBE);
+    expect(await store.recordLegacyProbe(connectionId, probeSent())).toBeNull();
+    expect(raw.prepare('SELECT COUNT(*) AS n FROM persistent_agent_thread_messages WHERE thread_id = ?').get(agentId)).toEqual({ n: 1 });
+  });
+
+  it('the incident: the reply mirrored right after the probe, then an import that lists the reply BEFORE the probe, shows probe then reply, once each', async () => {
+    const { agentId, connectionId } = await seed({ registered: true });
+    await store.applyThreadsSnapshot(ID, snapshot(1, 1, { threads: [summary(agentId)] }), { cursor: null });
+    await store.recordLegacyProbe(connectionId, probeSent());
+    const mirrored = await store.applyLegacyPull(connectionId, emptyBatch({
+      messages: [{ remoteEventId: 'reply-1', author: 'agent', kind: 'text', body: 'lantern', links: [], remoteCreatedAt: '2026-12-02T11:59:48.000Z' }],
+    }));
+    expect(mirrored.insertedMessageIds).toHaveLength(1);
+    // The bind's import: the reply at the earlier relay position, the probe after it.
+    const r = await store.applyThreadSyncPage(ID, agentId, {
+      threadId: agentId, epoch: 1, gaps: [], deliveries: [], recordsThroughSeq: 2, deliveriesThrough: 0, head: { epoch: 1, seq: 2 },
+      deliveriesHead: 0, more: false,
+      records: [
+        recordView(agentId, 1, { sender: { kind: 'agent', agentId }, body: 'lantern', importedFrom: 'reply-1' }),
+        recordView(agentId, 2, {
+          sender: { kind: 'user', agentId: null }, addressed: { all: true, agentIds: [] }, clientOpId: PROBE, importedFrom: PROBE,
+          body: 'This is cyboflow checking the connection.',
+        }),
+      ],
+    }, { epoch: 1, afterSeq: 0, deliveriesSince: 0 });
+    expect(r).toMatchObject({ applied: true });
+    const page = store.getThreadMessagePage(agentId, null, 50).rows.map((m) => [m.row.id, m.row.body, m.row.record_id]);
+    expect(page).toEqual([
+      [PROBE, 'This is cyboflow checking the connection.', recId(2)],
+      [mirrored.insertedMessageIds[0], 'lantern', recId(1)],
+    ]);
+    expect(row(PROBE)).toMatchObject({ band: 0, is_probe: 1, seq: 2 });
   });
 });
 

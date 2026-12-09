@@ -16,11 +16,12 @@ afterEach(() => {
   h?.raw.close();
 });
 
-function setup(): { fake: FakeConnector; mirror: LegacyInboundMirror; verified: string[]; bound: string[] } {
+function setup(): { fake: FakeConnector; mirror: LegacyInboundMirror; verified: string[]; bound: string[]; paired: string[] } {
   const fake = createFakeConnector();
   h = makeHarness({ connectors: [fake], cutover: true });
   const verified: string[] = [];
   const bound: string[] = [];
+  const paired: string[] = [];
   const mirror = new LegacyInboundMirror({
     store: h.store, registry: h.registry, buildHandle: h.buildHandle, budget: h.budget, isRunning: () => true,
     now: h.clock.now, logger: h.logger, captureSeamError: () => undefined,
@@ -32,10 +33,11 @@ function setup(): { fake: FakeConnector; mirror: LegacyInboundMirror; verified: 
       onConnectionGone: async () => undefined,
     },
     onBound: (id) => bound.push(id),
+    onPairingConfirmed: (id) => paired.push(id),
   });
   mirrors.push(mirror);
   mirror.start();
-  return { fake, mirror, verified, bound };
+  return { fake, mirror, verified, bound, paired };
 }
 
 async function connect(): Promise<{ agentId: string; connectionId: string }> {
@@ -84,6 +86,33 @@ describe('LegacyInboundMirror', () => {
     mirror.kick(connectionId);
     await new Promise((r) => setTimeout(r, 5));
     expect(pulls(fake)).toHaveLength(0);
+  });
+
+  it('reports the pairing once: the read that first carries the confirmation or the paired client, not the reads after it', async () => {
+    const { fake, mirror, paired } = setup();
+    const { connectionId } = await connect();
+    // The connector puts the confirmation in the patch only while it is not stored yet: later reads carry none.
+    fake.script.pushPull(emptyBatch({ messages: [reply('sys:pair:1', 'paired')], nextCursor: 'c1', remotePatch: { pairCalledAt: '2026-12-02T11:00:00.000Z' } }));
+    fake.script.pushPull(emptyBatch({ messages: [reply('env-2', 'two')], nextCursor: 'c2' }));
+    fake.script.pushPull(emptyBatch({ nextCursor: 'c2', remotePatch: { firstInboundAt: '2026-12-02T11:01:00.000Z' } }));
+    for (let i = 1; i <= 3; i += 1) {
+      mirror.kick(connectionId);
+      await vi.waitFor(() => expect(pulls(fake)).toHaveLength(i));
+      await vi.waitFor(() => expect(mirror._entries().get(connectionId)?.inFlight).toBeNull());
+    }
+    expect(paired).toEqual([connectionId]);
+    expect(h.store.getConnectionRow(connectionId)?.remote_json).toContain('"pairCalledAt":"2026-12-02T11:00:00.000Z"');
+  });
+
+  it('a newly paired client counts as the pairing too (also on the drain before a revoke); a null one does not', async () => {
+    const { fake, mirror, paired } = setup();
+    const { connectionId } = await connect();
+    fake.script.pushPull(emptyBatch({ nextCursor: 'c1', remotePatch: { pairedClient: null } }));
+    fake.script.pushPull(emptyBatch({ nextCursor: 'c2', remotePatch: { pairedClient: { name: 'Claude', redirectHost: 'claude.ai', pairedAt: 1 } } }));
+    expect(await mirror.drainNow(connectionId)).toEqual({ pages: 1, complete: true });
+    expect(paired).toEqual([]);
+    expect(await mirror.drainNow(connectionId)).toEqual({ pages: 1, complete: true });
+    expect(paired).toEqual([connectionId]);
   });
 
   it('drainNow reads what the mailbox still holds, read-only', async () => {

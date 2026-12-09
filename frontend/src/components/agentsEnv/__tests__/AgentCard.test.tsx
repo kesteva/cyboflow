@@ -127,12 +127,16 @@ describe('AgentCard', () => {
   });
 
 
-  it('Pairing details only for a pending Bridge connection or a pending Bridge switch', () => {
+  it('Pairing details for a Bridge connection that is not revoked (and has no switch), or a pending Bridge switch', () => {
     const h = handlers();
     const { rerender } = render(<AgentCard agent={makeAgent({ connection: makeConnection({ state: 'pending' }) })} {...h} />);
     fireEvent.click(screen.getByRole('button', { name: 'Pairing details' }));
     expect(h.onOpenPairing).toHaveBeenCalledWith('a1');
-    rerender(<AgentCard agent={makeAgent()} {...h} />);
+    for (const state of ['verified', 'stale'] as const) {
+      rerender(<AgentCard agent={makeAgent({ connection: makeConnection({ state }) })} {...h} />);
+      expect(screen.getByRole('button', { name: 'Pairing details' })).toBeInTheDocument();
+    }
+    rerender(<AgentCard agent={makeAgent({ connection: makeConnection({ state: 'revoked' }) })} {...h} />);
     expect(screen.queryByRole('button', { name: 'Pairing details' })).toBeNull();
     rerender(
       <AgentCard
@@ -316,11 +320,30 @@ describe('AgentCard', () => {
       expect(renameMutate).not.toHaveBeenCalled();
     });
 
-    it('an adopted agent needs no pairing: its card shows the mirrored connection and no pairing or reconnect action', () => {
+    it('every agent, conflicted or not, offers Rename…, which opens the dialog and renames nothing on its own', async () => {
+      for (const agent of [makeAgent(), conflicted(), makeAgent({ adopted: true, accountHandle: 'my-dot' })]) {
+        const { unmount } = render(<AgentCard agent={agent} {...handlers()} />);
+        expect(screen.getByTestId('agent-rename')).toHaveTextContent('Rename…');
+        unmount();
+      }
+      render(<AgentCard agent={makeAgent()} {...handlers()} />);
+      expect(screen.queryByTestId('rename-agent-dialog')).toBeNull();
+      fireEvent.click(screen.getByTestId('agent-rename'));
+      expect(screen.getByTestId('rename-agent-dialog')).toBeInTheDocument();
+      expect((screen.getByTestId('rename-agent-name') as HTMLInputElement).value).toBe('My dot');
+      expect(renameMutate).not.toHaveBeenCalled();
+      fireEvent.change(screen.getByTestId('rename-agent-name'), { target: { value: 'Dot Prime' } });
+      expect(renameMutate).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByTestId('rename-agent-submit'));
+      await waitFor(() => expect(renameMutate).toHaveBeenCalledWith({ agentId: 'a1', displayName: 'Dot Prime' }));
+      await waitFor(() => expect(screen.queryByTestId('rename-agent-dialog')).toBeNull());
+    });
+
+    it('an adopted agent that is connected: its card shows the mirrored connection, Pairing details (for a new code) and no Reconnect', () => {
       const lastSeenAt = new Date(Date.now() - 60_000).toISOString();
       render(<AgentCard agent={makeAgent({ adopted: true, connection: makeConnection({ lastSeenAt, mirrored: true }) })} {...handlers()} />);
       expect(screen.getByText('Connected via cyboflow Bridge · last seen 1m ago')).toBeInTheDocument();
-      expect(screen.queryByTestId('agent-pairing-details')).toBeNull();
+      expect(screen.getByTestId('agent-pairing-details')).toBeInTheDocument();
       expect(screen.queryByTestId('agent-reconnect')).toBeNull();
       expect(screen.queryByTestId('agent-handle-conflict')).toBeNull();
     });
@@ -342,7 +365,7 @@ describe('AgentCard', () => {
       expect(h.onOpenPairing).toHaveBeenCalledWith('a1');
     });
 
-    it('an adopted agent not heard from in days reads as stale, with Disconnect and no Reconnect or Pairing', () => {
+    it('an adopted agent not heard from in days reads as stale, with Disconnect and Pairing details and no Reconnect', () => {
       const lastSeenAt = new Date(Date.now() - 3 * 24 * 3_600_000).toISOString();
       render(
         <AgentCard
@@ -353,7 +376,7 @@ describe('AgentCard', () => {
       expect(screen.getByText(/^Quiet since /)).toBeInTheDocument();
       expect(screen.getByTestId('agent-disconnect')).toBeInTheDocument();
       expect(screen.queryByTestId('agent-reconnect')).toBeNull();
-      expect(screen.queryByTestId('agent-pairing-details')).toBeNull();
+      expect(screen.getByTestId('agent-pairing-details')).toBeInTheDocument();
     });
   });
 

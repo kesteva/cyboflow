@@ -258,6 +258,56 @@ export function applyLegacyPull(
   });
 }
 
+/** A verification probe the relay took on a connection that is not bound yet (see recordLegacyProbe). */
+export interface LegacyProbeSent {
+  /** Its protocol-1 envelope id (`probe:<id>`): the row's id, the id its receipts name and the id an import names. */
+  messageId: string;
+  body: string;
+  /** When it was sent (the envelope's creation time). */
+  at: string;
+  /** When the relay accepted it. */
+  sentAt: string;
+}
+
+/**
+ * The verification probe the relay just took, written as a pre-cut-over outbound row of the agent's home thread
+ * (band 0, is_probe = 1), on the same queue as the read-only mirror: the agent's reply can only be mirrored after
+ * this row, so the thread lists the probe first. The row is keyed by the envelope id like a mirrored row, so a
+ * later cut-over import links to it (threadApply) instead of adding a second copy, a pickup receipt lands on it,
+ * and a repeat (the same probe again) writes nothing. An outbound row never counts as unread, and is_probe = 1
+ * keeps it out of the ambiguous-send settling. Returns the row id, or null when nothing was written.
+ */
+export function recordLegacyProbe(core: StoreCore, connectionId: string, probe: LegacyProbeSent): Promise<string | null> {
+  return core.write<string | null>(queueKeyForConnection(core, connectionId), () => {
+    const conn = getConnectionRow(core, connectionId);
+    const agent = conn ? getAgentRow(core, conn.agent_id) : null;
+    if (!conn || !agent || probe.messageId === '') return { result: null, emits: [] };
+    const now = core.iso();
+    ensureHomeThreadInTxn(core, agent.id, null, now);
+    const thread = getThreadRow(core, agent.id);
+    if (!thread) return { result: null, emits: [] };
+    const held = core.stmt(
+      `SELECT 1 FROM persistent_agent_thread_messages
+        WHERE id = ? OR (thread_id = ? AND (legacy_remote_event_id = ? OR imported_from = ? OR client_op_id = ?)) LIMIT 1`,
+    ).get(probe.messageId, thread.id, probe.messageId, probe.messageId, probe.messageId);
+    if (held !== undefined) return { result: null, emits: [] };
+    const stamp = rowStamp(agent, conn);
+    core.stmt(
+      `INSERT INTO persistent_agent_thread_messages
+         (id, thread_id, account_id, origin, band, order_key, client_op_id, record_kind, sender_kind, addressed_all,
+          addressed_json, body, links_json, at, legacy_direction, legacy_author, legacy_kind, legacy_connection_id,
+          legacy_send_state, legacy_remote_event_id, legacy_sent_at, is_probe, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ${THREAD_BAND_LEGACY}, ?, ?, 'message', 'user', 1, '[]', ?, '[]', ?, 'out', 'user', 'text', ?,
+               'on_bridge', ?, ?, 1, ?, ?)`,
+    ).run(
+      probe.messageId, thread.id, stamp?.accountId ?? null, stamp?.origin ?? null, nextLegacyOrderKey(core, thread.id),
+      probe.messageId, probe.body, normalizeIso(probe.at, now), connectionId, probe.messageId, normalizeIso(probe.sentAt, now),
+      now, now,
+    );
+    return { result: probe.messageId, emits: [threadEmit(thread, 'messages', [probe.messageId])] };
+  });
+}
+
 const MAX_SUMMARY_CHARS = 500;
 const MAX_PAYLOAD_BYTES = 16_384;
 const PAYLOAD_PREVIEW_CHARS = 16_000;

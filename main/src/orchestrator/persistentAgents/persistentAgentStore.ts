@@ -101,6 +101,7 @@ export {
 export { UNDELIVERABLE_COPY } from './store/storeCore';
 export type { AgentConnectionsData, AgentListData, CredentialReferenceRow } from './store/reads';
 export type { DisconnectAgentResult, ProtocolOneProbe, RemoteRevokeRecord } from './store/connectionWrites';
+export { PROBE_WINDOW_MS } from './store/connectionWrites';
 export type { FeedPageApplyResult, SnapshotApplyResult } from './store/feedWrites';
 export type { DeleteAcceptResult, DeleteReplayEntry, DeleteReplayRequest } from './store/deleteLedgerWrites';
 export { DELETE_LEDGER_REPLAY_WINDOW_MS, deleteReplayRequest, ledgerBound } from './store/deleteLedgerWrites';
@@ -108,9 +109,9 @@ export type { ThreadPageApplyResult } from './store/threadSyncWrites';
 export type { OrderedThreadMessage, ThreadHistoryState, ThreadMessagePage } from './store/threadReads';
 export type { ClaimedPost, NewPostInput, SettlePostOutcome, SettlePostResult } from './store/postWrites';
 export type { AgentToRegister } from './store/directoryWrites';
-export { HANDLE_CONFLICT_COPY } from './store/directoryWrites';
+export { HANDLE_CONFLICT_COPY, checkAgentRename } from './store/directoryWrites';
 export { REPLACE_LOST_COPY, THREADS_REPLACE_FROM } from './store/lifecycleWrites';
-export type { BindCandidate, LegacyAmbiguousOutcome, LegacyAmbiguousSettle } from './store/cutoverWrites';
+export type { BindCandidate, LegacyAmbiguousOutcome, LegacyAmbiguousSettle, LegacyProbeSent } from './store/cutoverWrites';
 export { CUTOVER_UNCONFIRMED_COPY } from './store/cutoverWrites';
 
 export type PersistentAgentStoreOptions = StoreCoreOptions;
@@ -518,11 +519,25 @@ export class PersistentAgentStore {
     return directoryWrites.recordAgentDirectoryError(this.core, agentId, message);
   }
 
-  /** Rename on this machine; with `relay`, the directory entry the rename was accepted with is recorded too. */
-  renameAgentHandle(
-    identity: ThreadsIdentity | null, agentId: string, input: { handle: string; relay?: DirectoryAgentView | null },
+  /**
+   * Rename on this machine (the handle, the name, or both, in one transaction); with `relay`, the directory entry
+   * the rename was accepted with is recorded too.
+   */
+  renameAgent(
+    identity: ThreadsIdentity | null, agentId: string,
+    input: { handle?: string; displayName?: string; relay?: DirectoryAgentView | null },
   ): Promise<void> {
-    return directoryWrites.renameAgentHandle(this.core, identity, agentId, input);
+    return directoryWrites.renameAgent(this.core, identity, agentId, input);
+  }
+
+  /** Agents of this account in the directory that still owe it a name given here. */
+  listAgentsOwingDirectoryName(identity: ThreadsIdentity): string[] {
+    return directoryWrites.listAgentsOwingDirectoryName(this.core, identity);
+  }
+
+  /** The directory accepted `name` for this agent: no longer owed (only while the agent still has that name). */
+  clearDirectoryNameOwed(agentId: string, name: string): Promise<void> {
+    return directoryWrites.clearDirectoryNameOwed(this.core, agentId, name);
   }
 
   // ---- Connection lifecycle through the directory (store/lifecycleWrites.ts) --------------------------
@@ -567,6 +582,11 @@ export class PersistentAgentStore {
   /** One read-only pull mirrored into the agent's home thread, with the connection's facts (one transaction). */
   applyLegacyPull(connectionId: string, batch: InboundBatch, opts: { expectedRelayEpoch?: number | null } = {}): Promise<ApplyInboundResult> {
     return cutoverWrites.applyLegacyPull(this.core, connectionId, batch, opts);
+  }
+
+  /** A verification probe the relay took, as a pre-cut-over outbound row of the home thread (once per envelope id). */
+  recordLegacyProbe(connectionId: string, probe: cutoverWrites.LegacyProbeSent): Promise<string | null> {
+    return cutoverWrites.recordLegacyProbe(this.core, connectionId, probe);
   }
 
   /** A connection's bind state as this machine learned it (never lowered). */

@@ -85,7 +85,9 @@ staging), and know that switching them off again stops every send the same way.
 
 - [ ] On A, create the group `Launch plan` with `muse`, `duet` and a third agent. -> the dialog shows the
   membership text (every member's vendor receives every message, and agents can be influenced by each
-  other's text) and offers "Share the last 20 messages" when adding later. Post `@duet go`. -> `duet`'s
+  other's text, and that every member can read back the messages of this thread that your account still holds,
+  including ones from before it was added) and offers "Share the last 20 messages" when adding later, with a line
+  saying it sends them now and the agent can read back the messages your account still holds either way. Post `@duet go`. -> `duet`'s
   envelope is marked as addressed to it; `muse` and the third get the message as context only, with the
   quoted header; `duet`'s reply is passed to the others as quoted context.
 - Automated: `threads/__tests__/groupThreads.test.ts`, `__tests__/threads.groupMachines.test.ts`; renderer:
@@ -103,15 +105,30 @@ staging), and know that switching them off again stops every send the same way.
 - [ ] On B, replace `muse`'s connection while on A you repair another agent. -> the old `muse` credential is
   refused (401) and the new one works; a message the old connection had not picked up moves to the new one; the
   agent shows exactly one active connection.
+- [ ] After Reconnect, pair the new connection in the vendor and do not press anything else. -> once the vendor
+  has paired, the app sends the test message by itself (no "Send a test message" click needed; that button stays
+  as the fallback in Pairing details); the pairing note in the thread says cyboflow sends a test message and does
+  not ask you to send one; when the agent replies the switch finishes, and the thread shows the test message
+  above the agent's reply, each once.
 - [ ] Replace the same agent on A and on B at the same moment. -> exactly one wins; the loser shows a conflict
   and the connection it created is revoked.
 - Automated: `threads/__tests__/agentLifecycle.test.ts`, `MemberPopover.test.tsx`.
 
 ### M8. Repair keeps the threads
 
-- [ ] Repair `duet`. -> the vendor's old credentials stop working, the threads and every message stay, and
-  neither machine shows a duplicate.
-- Automated: `threads/__tests__/agentLifecycle.test.ts`.
+- [ ] On A, open `duet` (already paired and verified) -> Pairing details -> "New pairing code…" -> confirm
+  "Get a new pairing code?". -> the connector URL is unchanged and a new pairing code with its countdown shows;
+  the vendor's old credentials stop working.
+- [ ] In the vendor app, reconnect the same connector and enter the new code. Then post in `duet`'s thread. ->
+  the thread shows the connection as verified, the earlier messages are all still there, and the new message
+  arrives once.
+- [ ] Check machine B. -> it follows the new generation (the same connection, now verified) and neither machine
+  shows a duplicate message.
+- [ ] Let `duet` turn quiet: a Bridge connection turns quiet only after more than 24 hours with nothing from its
+  vendor (signing it out in the vendor app does not do it), so leave `duet` idle and run this step a day later.
+  Then use the stale banner's pairing action. -> the banner ends with "If it was signed out, get a new pairing
+  code." and its action opens Pairing details with "New pairing code…" behind a confirm.
+- Automated: `threads/__tests__/agentLifecycle.test.ts`, `ConnectAgentDialog.test.tsx`.
 
 ### M9. The history option
 
@@ -209,6 +226,41 @@ staging), and know that switching them off again stops every send the same way.
   New thread button, no history section in Settings, and no request to the service.
 - Automated: `tests/agents-environments.spec.ts` (a blocking smoke test), `__tests__/agentsWiring.test.ts`,
   `IntegrationsSettings.test.tsx`.
+
+### M20. Rename an agent
+
+- [ ] On A, open `muse`'s card -> "Rename…". -> the dialog shows the name and handle filled in, Rename stays off
+  until something changes, and the scope line says the change reaches every computer signed in to the account.
+  Change the name to `Muse Prime` and press Rename. -> A shows `Muse Prime` on the card, the rail and the thread
+  header; within one feed tick B shows it too.
+- [ ] The reverse: on B (which adopted `muse`), rename it to `Muse` again. -> A, the computer that created it,
+  shows `Muse` within one feed tick.
+- [ ] On A, rename `duet`'s handle to `duet-two` (a member of `Launch plan` from M5). -> the card reads
+  `cf/duet-two/`, B follows it, the composer's `@` list in `Launch plan` offers `@duet-two`, and the next message
+  the vendors receive in that thread lists `@duet-two` in its roster. Older messages still read `@duet`.
+- [ ] Rename to a handle another agent of the account uses. -> "Another agent already uses this handle." shows
+  under Handle and the name is not changed either.
+- [ ] Make an agent the account never had: quit A, relaunch it with `CYBOFLOW_DISABLE_AGENT_THREADS=1` in front
+  of its launch line, and connect a new agent `scratch` (with agent threads switched off it is not added to the
+  account). Sign out of cyboflow cloud and rename `scratch` to `Scratch Two`. -> the rename works and the scope
+  line says it applies to this computer. Renaming `muse` while signed out is refused with the sign-in copy.
+- [ ] Quit A, relaunch it with its usual launch line and sign in again. -> `scratch` is added to the account
+  as `Scratch Two`, and B shows it under that name.
+- Automated: `threads/__tests__/directorySync.test.ts`, `threads/__tests__/adoption.test.ts`,
+  `__tests__/persistentAgentsService.test.ts`; renderer: `RenameAgentDialog.test.tsx`, `AgentCard.test.tsx`.
+  **Look** at the dialog and the card after a rename.
+
+### M21. An agent reads back a thread
+
+- [ ] On A, add a fourth agent to `Launch plan` from M5 after a few messages, choosing "Share nothing". Ask the new
+  agent (through its vendor) to read the thread's history. -> it gets the messages from before it was added,
+  newest first, in pages; asking for the next page continues where the last one ended.
+- [ ] Ask `muse` for the history of its private thread with you. -> it works the same way: newest first, in pages.
+- [ ] On A, use "Clear thread everywhere" on `Launch plan` (or delete the thread), then ask a member for the
+  history again. -> nothing older than the clear comes back.
+- [ ] Note a receipt line from M6, ask a member to read history, and look again. -> reading history changed no
+  receipt.
+- Automated: lives in the service's own tests, not in this repository.
 
 ## Recording the run
 

@@ -149,7 +149,7 @@ describe('MemberPopover', () => {
       mount({ agent: adopted({ state: 'verified', lastSeenAt, verifiedAt: lastSeenAt }) });
       expect(screen.queryByTestId('thread-stop')).toBeNull();
       expect(screen.queryByTestId('thread-reconnect')).toBeNull();
-      expect(screen.queryByTestId('thread-pairing-details')).toBeNull();
+      expect(screen.getByTestId('thread-pairing-details')).toBeInTheDocument();
       expect(screen.getByTestId('thread-connection-line')).toHaveTextContent(/^Quiet since /);
       expect(screen.getByTestId('thread-chips')).toBeInTheDocument();
     });

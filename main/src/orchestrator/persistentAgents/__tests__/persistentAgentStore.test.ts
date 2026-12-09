@@ -117,6 +117,37 @@ describe('createAgent', () => {
   });
 });
 
+describe('renameAgent', () => {
+  const nameOf = (id: string) => store.getAgentRow(id)!;
+
+  it('renames the name only, the handle only, or both', async () => {
+    const { agentId } = await seedAgent();
+    await store.renameAgent(null, agentId, { displayName: '  Dot Prime  ' });
+    expect(nameOf(agentId)).toMatchObject({ display_name: 'Dot Prime', handle: 'dot-bot' });
+    await store.renameAgent(null, agentId, { handle: 'dots' });
+    expect(nameOf(agentId)).toMatchObject({ display_name: 'Dot Prime', handle: 'dots' });
+    await store.renameAgent(null, agentId, { displayName: 'Dash', handle: 'dash' });
+    expect(nameOf(agentId)).toMatchObject({ display_name: 'Dash', handle: 'dash' });
+  });
+
+  it('refuses an empty, too long or control-character name, naming the field, and changes nothing', async () => {
+    const { agentId } = await seedAgent();
+    for (const displayName of ['   ', 'x'.repeat(81), 'Dot\u0000Bot']) {
+      await expect(store.renameAgent(null, agentId, { displayName, handle: 'dots' }))
+        .rejects.toMatchObject({ name: 'InvalidAgentInputError', field: 'displayName' });
+    }
+    await expect(store.renameAgent(null, agentId, {})).rejects.toMatchObject({ name: 'InvalidAgentInputError' });
+    expect(nameOf(agentId)).toMatchObject({ display_name: 'Dot Bot', handle: 'dot-bot' });
+  });
+
+  it('a handle another agent uses is refused and leaves the name unchanged too', async () => {
+    const { agentId } = await seedAgent();
+    await seedAgent(BRIDGE_CONN, 'Scout');
+    await expect(store.renameAgent(null, agentId, { displayName: 'Dot Prime', handle: 'scout' })).rejects.toBeInstanceOf(HandleTakenError);
+    expect(nameOf(agentId)).toMatchObject({ display_name: 'Dot Bot', handle: 'dot-bot' });
+  });
+});
+
 describe('repair', () => {
   it('applyRepair resets the cursor', async () => {
     const { connectionId } = await seedAgent();

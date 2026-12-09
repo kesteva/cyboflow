@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { InboundPage, RelayEnvelope } from '../../../../../../../shared/types/relayProtocol';
 import { parseBridgeCursor, type BridgeRemoteV1 } from '../bridgeRemote';
+import { PAIR_CONFIRMED_NOTE } from '../copy';
 import { mapInboundPage } from '../inboundMapper';
 
 const NOW = Date.parse('2026-10-07T12:00:00.000Z');
@@ -172,6 +173,22 @@ describe('mapInboundPage', () => {
     const known = map(page(items), { remote: remote({ pairCalledAt: T(0), firstPickupAt: T(0), firstInboundAt: T(0) }) });
     expect(known.batch.remotePatch).toBeUndefined();
     expect(map(page([env({ relaySeq: 1 })])).refreshPairedClient).toBe(false);
+  });
+
+  it('the pairing-confirmed note shows the desktop wording (no "send it a message" claim); its evidence is still recorded', () => {
+    const out = map(page([
+      env({ relaySeq: 1, id: 'sys:pair:3', kind: 'system', body: 'The agent confirmed the connection (pair). Send it a message to finish verifying the round trip.', createdAt: T(5) }),
+      env({ relaySeq: 2, id: 'sys:paired:3', kind: 'system', body: 'Paired.', createdAt: T(4) }),
+    ]));
+    expect(out.batch.messages.map((m) => [m.remoteEventId, m.author, m.kind, m.body])).toEqual([
+      ['sys:pair:3', 'relay', 'system', PAIR_CONFIRMED_NOTE],
+      ['sys:paired:3', 'relay', 'system', 'Paired.'],
+    ]);
+    expect(PAIR_CONFIRMED_NOTE).toContain('Send a test message');
+    expect(PAIR_CONFIRMED_NOTE).not.toMatch(/send it a message|finish verifying|\u2014/i);
+    expect(out.batch.remotePatch).toEqual({ pairCalledAt: T(5) });
+    expect(out.batch.lastSeenAt).toBe(T(5));
+    expect(out.refreshPairedClient).toBe(true);
   });
 
   it('an empty page keeps the cursor at 0', () => {

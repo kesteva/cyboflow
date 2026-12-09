@@ -1,5 +1,5 @@
 /**
- * DirectorySync — puts this machine's agents in the account directory, and renames them.
+ * DirectorySync — puts this machine's agents in the account directory, and renames them (name and handle).
  *
  * Registration (POST /agents) creates the agent's directory entry and its home thread on cyboflow cloud. It never
  * fails on a handle: when the requested handle is taken in the account, the directory stores the agent under a
@@ -17,22 +17,29 @@
  *   original answer.
  * - A refusal (the connection cannot be used) is kept on the agent's row and the run moves on to the next agent;
  *   a transient failure ends the run (the next trigger retries).
- * - renameAgent() checks the handle and that no other agent on this machine uses it, renames the agent in the
- *   directory (PATCH /agents/:id; a handle taken there is refused as HandleTakenError), then on this machine.
- *   An agent never registered is renamed on this machine only; its registration then asks for the new handle.
- *   So is an agent whose account handle only clashes with another agent on this machine (a local placeholder):
- *   the account's handle is fine on every other computer, so renaming it there would be wrong.
+ * - renameAgent() renames an agent's name, handle, or both. It checks them and that no other agent on this
+ *   machine uses the handle, sends what changed to the directory in one request (PATCH /agents/:id; a handle
+ *   taken there is refused as HandleTakenError and nothing is renamed), then writes both on this machine.
+ *   An agent never registered is renamed on this machine only; its registration then asks for the new name and
+ *   handle. The handle of an agent whose account handle only clashes with another agent on this machine (a local
+ *   placeholder) is also renamed here only: the account's handle is fine on every other computer, so renaming it
+ *   there would be wrong. Its name still goes to the directory.
+ * - An agent renamed while its registration was in flight is registered under the old name. The new name is kept
+ *   as owed to the directory (the feed does not take the directory's older name over it) and sent once the
+ *   registration answered; if sending fails it stays owed and the next run sends it.
  *
  * Every call is pinned to the identity read when the work started, and a result that comes back after another
  * identity signed in is dropped.
  */
 import { randomUUID } from 'node:crypto';
-import { PERSISTENT_AGENT_HANDLE_RE } from '../../../../../shared/types/persistentAgents';
-import { isAgentHandle, type DirectoryAgentView } from '../../../../../shared/types/relayProtocol';
+import type { RenameAgentOutcome } from '../../../../../shared/types/persistentAgents';
+import type { DirectoryAgentView } from '../../../../../shared/types/relayProtocol';
 import type { LoggerLike } from '../../../orchestrator/types';
 import { agentRegistration } from '../../../orchestrator/persistentAgents/rows';
-import type { AgentToRegister, PersistentAgentStore } from '../../../orchestrator/persistentAgents/persistentAgentStore';
-import { AgentNotFoundError, HandleTakenError, InvalidAgentInputError } from '../errors';
+import {
+  checkAgentRename, type AgentToRegister, type PersistentAgentStore,
+} from '../../../orchestrator/persistentAgents/persistentAgentStore';
+import { AgentNotFoundError, HandleTakenError } from '../errors';
 import { ConnectorError } from '../connectorErrors';
 import {
   THREADS_ERROR_CODES as CODE,
@@ -56,8 +63,8 @@ export const REGISTRATION_REFUSED_COPY =
 
 export type DirectorySyncStore = Pick<
   PersistentAgentStore,
-  'listAgentsToRegister' | 'markAgentRegistered' | 'recordAgentDirectoryError' | 'renameAgentHandle'
-  | 'getAgentRow' | 'isHandleTakenLocally'
+  'listAgentsToRegister' | 'markAgentRegistered' | 'recordAgentDirectoryError' | 'renameAgent'
+  | 'getAgentRow' | 'isHandleTakenLocally' | 'listAgentsOwingDirectoryName' | 'clearDirectoryNameOwed'
 >;
 
 export interface DirectorySyncDeps {
@@ -85,12 +92,6 @@ export type DirectoryRunResult =
   }
   | { outcome: 'paused'; reason: ThreadsWorkPauseReason }
   | { outcome: 'failed'; code: string; retryAfterMs: number | null };
-
-export type RenameOutcome = {
-  handle: string;
-  /** The directory's handle after the rename (null for an agent not registered yet). */
-  relayHandle: string | null;
-};
 
 /** The clientOpId of an agent's registration over one connection (stable, so a repeat dedupes). */
 export function registrationOpId(agentId: string, relayConnectionId: string): string {
@@ -135,14 +136,23 @@ export class DirectorySync {
     const registered: string[] = [];
     const conflicts: string[] = [];
     const refused: string[] = [];
+    // An agent whose owed name was tried right after its registration is not tried again in the same run.
+    const triedName = new Set<string>();
     for (const agent of this.deps.store.listAgentsToRegister(storeIdentity(identity))) {
       const r = await this.registerOne(identity, agent);
       if (r.kind === 'stop') return r.result;
+      triedName.add(agent.agentId);
       if (r.kind === 'refused') refused.push(agent.agentId);
       else {
         registered.push(agent.agentId);
         if (r.conflict) conflicts.push(agent.agentId);
       }
+    }
+    // Names given here that an earlier run could not send.
+    for (const agentId of this.deps.store.listAgentsOwingDirectoryName(storeIdentity(identity))) {
+      if (triedName.has(agentId)) continue;
+      if (!stillSignedInAs(this.deps.transport, identity)) return { outcome: 'paused', reason: 'identity_changed' };
+      await this.sendOwedName(identity, agentId, null);
     }
     return { outcome: 'done', registered, conflicts, refused };
   }
@@ -175,6 +185,7 @@ export class DirectorySync {
     this.deps.logger.info('[persistent-agents] agent registered in the account directory', {
       agentId: agent.agentId, handleConflict: view.handleConflict !== null,
     });
+    await this.sendOwedName(identity, agent.agentId, view.name);
     this.deps.onRegistered?.(agent.agentId);
     return { kind: 'registered', conflict: view.handleConflict !== null };
   }
@@ -210,27 +221,63 @@ export class DirectorySync {
   }
 
   /**
-   * Rename an agent (the "Rename to use" path of a handle conflict, and any rename). Throws
-   * InvalidAgentInputError, HandleTakenError (on this machine or in the account), AgentNotFoundError, or a
-   * ConnectorError when the directory could not be reached.
+   * Send the name this machine owes the directory for an agent (renamed here while its registration was in flight).
+   * `directoryName` is the name the directory answered with, when known: equal to the agent's name, nothing is sent.
+   * It stops being owed only once the directory has it; a failure is logged and the next run sends it again.
    */
-  async renameAgent(agentId: string, handle: string): Promise<RenameOutcome> {
+  private async sendOwedName(identity: ThreadsTransportIdentity, agentId: string, directoryName: string | null): Promise<void> {
     const { store, transport } = this.deps;
-    if (!PERSISTENT_AGENT_HANDLE_RE.test(handle) || !isAgentHandle(handle)) {
-      throw new InvalidAgentInputError('Use lowercase letters, digits and dashes for the handle.', { field: 'handle' });
+    const row = store.getAgentRow(agentId);
+    if (!row || row.directory_name_owed !== 1) return;
+    const name = row.display_name;
+    if (typeof directoryName === 'string' && directoryName.trim() === name) {
+      await store.clearDirectoryNameOwed(agentId, name);
+      return;
     }
+    try {
+      await transport.patchAgent(agentId, { clientOpId: this.newOpId(), name }, pinnedTo(identity));
+    } catch (err) {
+      this.deps.logger.warn('[persistent-agents] a name given on this computer could not be sent to the account directory yet', {
+        agentId, error: errorName(err),
+      });
+      return;
+    }
+    await store.clearDirectoryNameOwed(agentId, name);
+    this.deps.logger.info('[persistent-agents] a name given on this computer was sent to the account directory', { agentId });
+  }
+
+  /**
+   * Rename an agent: its name, its handle, or both (the "Rename to use" path of a handle conflict sends the
+   * handle alone). The account directory gets what changed in one request (the handle only when it differs from
+   * the directory's, or always while the agent is in a handle conflict, so taking the provisional handle settles
+   * it), then this machine writes both. Throws InvalidAgentInputError, HandleTakenError (on this
+   * machine or in the account; nothing is renamed then), AgentNotFoundError, or a ConnectorError when the
+   * directory could not be reached.
+   */
+  async renameAgent(agentId: string, input: { handle?: string; displayName?: string }): Promise<RenameAgentOutcome> {
+    const { store, transport } = this.deps;
+    const { handle, displayName } = checkAgentRename(input);
     const row = store.getAgentRow(agentId);
     if (!row) throw new AgentNotFoundError(agentId);
-    if (store.isHandleTakenLocally(handle, agentId)) throw new HandleTakenError(handle);
+    if (handle !== undefined && store.isHandleTakenLocally(handle, agentId)) throw new HandleTakenError(handle);
+    const outcome = (relayHandle: string | null): RenameAgentOutcome => ({
+      handle: handle ?? row.handle, displayName: displayName ?? row.display_name, relayHandle,
+    });
     if ((row.directory_state ?? 'local') === 'local') {
-      await store.renameAgentHandle(null, agentId, { handle });
-      return { handle, relayHandle: null };
+      await store.renameAgent(null, agentId, { handle, displayName });
+      return outcome(null);
     }
-    if (agentRegistration(row) === 'local_placeholder') {
-      // A clash with another agent on this machine only: the rename stays here.
-      await store.renameAgentHandle(null, agentId, { handle });
-      this.deps.logger.info('[persistent-agents] agent renamed on this computer', { agentId });
-      return { handle, relayHandle: row.relay_handle ?? null };
+    const registration = agentRegistration(row);
+    const placeholder = registration === 'local_placeholder';
+    // A placeholder's handle clashes with another agent on this machine only: its handle rename stays here. In a
+    // handle conflict the handle is always sent, even the directory's provisional one: that is what settles it.
+    const sendHandle = handle !== undefined && !placeholder
+      && (registration === 'handle_conflict' || handle !== (row.relay_handle ?? row.handle)) ? handle : undefined;
+    const sendName = displayName !== undefined && displayName !== row.display_name ? displayName : undefined;
+    if (sendHandle === undefined && sendName === undefined) {
+      await store.renameAgent(null, agentId, { handle, displayName });
+      if (placeholder) this.deps.logger.info('[persistent-agents] agent renamed on this computer', { agentId });
+      return outcome(row.relay_handle ?? null);
     }
     const gate = this.gate();
     if (!gate.ok) {
@@ -242,14 +289,18 @@ export class DirectorySync {
     }
     let view: DirectoryAgentView;
     try {
-      view = await transport.patchAgent(agentId, { clientOpId: this.newOpId(), handle }, pinnedTo(identity));
+      view = await transport.patchAgent(agentId, {
+        clientOpId: this.newOpId(),
+        ...(sendHandle !== undefined ? { handle: sendHandle } : {}),
+        ...(sendName !== undefined ? { name: sendName } : {}),
+      }, pinnedTo(identity));
     } catch (err) {
-      if (isThreadsTransportError(err) && err.hasCode(CODE.handle_taken)) throw new HandleTakenError(handle);
+      if (sendHandle !== undefined && isThreadsTransportError(err) && err.hasCode(CODE.handle_taken)) throw new HandleTakenError(sendHandle);
       throw threadsActionError(err);
     }
-    await store.renameAgentHandle(storeIdentity(identity), agentId, { handle, relay: view });
-    this.deps.logger.info('[persistent-agents] agent renamed', { agentId });
-    return { handle, relayHandle: view.handle };
+    await store.renameAgent(storeIdentity(identity), agentId, { handle, displayName, relay: view });
+    this.deps.logger.info('[persistent-agents] agent renamed', { agentId, handle: sendHandle !== undefined, name: sendName !== undefined });
+    return outcome(view.handle);
   }
 
   private newOpId(): string {

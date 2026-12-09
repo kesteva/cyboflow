@@ -8,6 +8,7 @@ import { useNavigationStore } from '../../stores/navigationStore';
 import { usePersistentAgentsStore } from '../../stores/persistentAgentsStore';
 import { useCloudAccountStore } from '../../stores/cloudAccountStore';
 import { CapabilityChips } from './CapabilityChips';
+import { RenameAgentDialog } from './RenameAgentDialog';
 import { RenameToUseForm } from './RenameToUseForm';
 import { requestedHandle } from './agentsEnvFormat';
 import { HealthDot } from './HealthDot';
@@ -85,7 +86,7 @@ export function canReconnect(agent: AgentViewT): boolean {
 export function hasPairingDetails(agent: AgentViewT): boolean {
   const c = agent.connection;
   return (
-    (c !== null && c.kind === 'bridge' && c.state === 'pending') ||
+    (c !== null && c.kind === 'bridge' && c.state !== 'revoked' && agent.pendingSwitch === null) ||
     agent.pendingSwitch?.connection.kind === 'bridge'
   );
 }
@@ -128,6 +129,7 @@ export function AgentCard({
   const unread = usePersistentAgentsStore((s) => s.threadList.find((t) => t.id === agent.id)?.unreadCount ?? 0);
   const [confirm, setConfirm] = useState<'disconnect' | 'archive' | null>(null);
   const [renaming, setRenaming] = useState(false);
+  const [renameOpen, setRenameOpen] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -248,6 +250,9 @@ export function AgentCard({
             Disconnect…
           </Button>
         )}
+        <Button size="sm" variant="ghost" data-testid="agent-rename" onClick={() => setRenameOpen(true)}>
+          Rename…
+        </Button>
         <Button size="sm" variant="ghost" data-testid="agent-archive" onClick={() => setConfirm('archive')}>
           Archive…
         </Button>
@@ -264,6 +269,7 @@ export function AgentCard({
         </p>
       )}
 
+      <RenameAgentDialog agent={agent} isOpen={renameOpen} onClose={() => setRenameOpen(false)} />
       <ConfirmDialog
         isOpen={confirm === 'disconnect'}
         onClose={() => setConfirm(null)}

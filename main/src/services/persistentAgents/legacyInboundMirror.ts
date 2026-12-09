@@ -59,6 +59,11 @@ export interface LegacyInboundMirrorDeps {
   connections: LegacyMirrorConnections;
   /** The connection answered 426 connection_bound: its bind began (here or on another computer). */
   onBound?: (connectionId: string) => void;
+  /**
+   * A read stored the vendor's pairing for the first time (the read's remote patch carries the pairing
+   * confirmation or the paired client): the caller may send the verification probe now.
+   */
+  onPairingConfirmed?: (connectionId: string) => void;
   isRunning(): boolean;
   now: () => Date;
   setInterval: (fn: () => void, ms: number) => ReturnType<typeof setInterval>;
@@ -87,6 +92,16 @@ function parseMs(iso: string | null): number | null {
   if (!iso) return null;
   const t = Date.parse(iso);
   return Number.isNaN(t) ? null : t;
+}
+
+/**
+ * True when a stored read first recorded the vendor's pairing: the connector puts the pairing confirmation
+ * (pairCalledAt) or a newly paired client (pairedClient) in the remote patch only when it was not known yet.
+ */
+function carriesPairing(batch: InboundBatch): boolean {
+  const p = batch.remotePatch;
+  if (!p) return false;
+  return (typeof p.pairCalledAt === 'string' && p.pairCalledAt !== '') || (p.pairedClient !== undefined && p.pairedClient !== null);
 }
 
 /** True when a connector error is the relay's 426 connection_bound. */
@@ -205,6 +220,7 @@ export class LegacyInboundMirror {
         const res = await this.deps.store.applyLegacyPull(connectionId, batch, { expectedRelayEpoch: h.relayEpoch });
         pages += 1;
         if (res.becameVerified) this.verified(connectionId);
+        if (!res.fenced && carriesPairing(batch)) this.pairingConfirmed(connectionId);
         if (!res.fenced && !batch.hasMore) {
           complete = true;
           break;
@@ -237,6 +253,14 @@ export class LegacyInboundMirror {
       this.deps.connections.onConnectionVerified(connectionId);
     } catch (err) {
       this.deps.captureSeamError('connector-inbound', err, { errorKind: 'verified_listener' });
+    }
+  }
+
+  private pairingConfirmed(connectionId: string): void {
+    try {
+      this.deps.onPairingConfirmed?.(connectionId);
+    } catch (err) {
+      this.deps.captureSeamError('connector-inbound', err, { errorKind: 'pairing_listener' });
     }
   }
 
@@ -361,6 +385,7 @@ export class LegacyInboundMirror {
         return;
       }
       if (res.becameVerified) this.verified(id);
+      if (carriesPairing(batch)) this.pairingConfirmed(id);
       if (batch.remoteStatus) e.remoteStatus = batch.remoteStatus;
       const now = this.nowMs();
       e.rateLimitedUntilMs = 0;

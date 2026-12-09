@@ -6,7 +6,7 @@ import { isValidHandle } from './agentsEnvFormat';
 import { failureCopyAndUnlock } from './agentsVocabulary';
 import type { AgentViewT } from './types';
 
-const HANDLE_RULE_COPY = 'Use lowercase letters, digits and dashes (up to 32).';
+export const HANDLE_RULE_COPY = 'Use lowercase letters, digits and dashes (up to 32).';
 
 /**
  * "Rename to use": a new handle for an agent that works under a stand-in. `scope` says where the rename lands:

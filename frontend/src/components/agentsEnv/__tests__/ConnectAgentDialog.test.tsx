@@ -479,6 +479,108 @@ describe('ConnectAgentDialog: pairing', () => {
     expect(await screen.findByTestId('pairing-http-instructions')).toHaveTextContent('new brief cbh_new');
   });
 
+  describe('a new pairing code for a paired connection', () => {
+    const URL = 'https://relay.example/mcp/c1';
+    const pairedConn = (over: Partial<Parameters<typeof makeConnection>[0]> = {}) =>
+      makeConnection({
+        state: 'verified',
+        pairedClient: { name: 'ChatGPT', redirectHost: 'chatgpt.com', pairedAt: '2026-10-07T10:01:00.000Z' },
+        ...over,
+      });
+    const seed = (agent: AgentViewT): void => {
+      serverAgents = [agent];
+      usePersistentAgentsStore.setState({ agents: [agent] });
+    };
+
+    it('resume on a verified paired relay-mcp connection offers New pairing code…, not the code row button', async () => {
+      seed(makeAgent({ connection: pairedConn() }));
+      open({ resumeAgentId: 'a1' });
+      expect(await screen.findByTestId('pairing-repair')).toHaveTextContent('New pairing code…');
+      expect(screen.queryByTestId('pairing-new-code')).toBeNull();
+    });
+
+    it('click, confirm, repair with the connection id, then the new code shows and the URL is unchanged', async () => {
+      seed(makeAgent({ connection: pairedConn() }));
+      repairMutate.mockResolvedValue({ ok: true, pairing: pairing({ pairingCode: 'NEXT-OTTER-0007', mcpUrl: URL }) });
+      open({ resumeAgentId: 'a1' });
+      expect(await screen.findByTestId('pairing-mcp-url')).toHaveTextContent(URL);
+      fireEvent.click(await screen.findByTestId('pairing-repair'));
+      expect(repairMutate).not.toHaveBeenCalled();
+      expect(screen.getByText('Get a new pairing code?')).toBeInTheDocument();
+      expect(
+        screen.getByText(
+          'ChatGPT is signed out of this connection right away. The connector URL stays the same: in ChatGPT, reconnect the connector and enter the new code when it asks.',
+        ),
+      ).toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: 'Get new code' }));
+      await waitFor(() => expect(repairMutate).toHaveBeenCalledWith({ connectionId: 'conn-1' }));
+      // The repair lands: the row is unpaired and pending again.
+      act(() => usePersistentAgentsStore.setState({ agents: [makeAgent({ connection: makeConnection({ state: 'pending' }) })] }));
+      expect(await screen.findByTestId('pairing-code')).toHaveTextContent('NEXT-OTTER-0007');
+      expect(screen.getByTestId('pairing-mcp-url')).toHaveTextContent(URL);
+      expect(screen.queryByTestId('pairing-repair')).toBeNull();
+    });
+
+    it('cancelling the confirm calls nothing', async () => {
+      seed(makeAgent({ connection: pairedConn() }));
+      open({ resumeAgentId: 'a1' });
+      fireEvent.click(await screen.findByTestId('pairing-repair'));
+      fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+      expect(screen.queryByText('Get a new pairing code?')).toBeNull();
+      expect(repairMutate).not.toHaveBeenCalled();
+    });
+
+    it('a repair failure shows an alert', async () => {
+      seed(makeAgent({ connection: pairedConn() }));
+      repairMutate.mockResolvedValue({ ok: false, error: 'not_found', message: 'gone' });
+      open({ resumeAgentId: 'a1' });
+      fireEvent.click(await screen.findByTestId('pairing-repair'));
+      fireEvent.click(screen.getByRole('button', { name: 'Get new code' }));
+      expect(await screen.findByRole('alert')).toHaveTextContent('This agent or connection no longer exists.');
+    });
+
+    it.each(['verified', 'stale'] as const)(
+      'a %s connection whose paired client is unknown here still gets the confirmed path',
+      async (state) => {
+        seed(makeAgent({ connection: makeConnection({ state, pairedClient: null }) }));
+        open({ resumeAgentId: 'a1' });
+        await waitFor(() => expect(getPairingQuery).toHaveBeenCalledWith({ connectionId: 'conn-1' }));
+        fireEvent.click(await screen.findByTestId('pairing-repair'));
+        expect(screen.queryByTestId('pairing-new-code')).toBeNull();
+        expect(repairMutate).not.toHaveBeenCalled();
+        expect(screen.getByText('Get a new pairing code?')).toBeInTheDocument();
+        fireEvent.click(screen.getByRole('button', { name: 'Get new code' }));
+        await waitFor(() => expect(repairMutate).toHaveBeenCalledWith({ connectionId: 'conn-1' }));
+      },
+    );
+
+    it('is absent for a revoked connection', async () => {
+      seed(makeAgent({ connection: pairedConn({ state: 'revoked' }) }));
+      open({ resumeAgentId: 'a1' });
+      await screen.findByTestId('pairing-mcp-url');
+      expect(screen.queryByTestId('pairing-repair')).toBeNull();
+    });
+
+    it('is absent while a switch is pending', async () => {
+      // The switch target is paired too, so only the pending-switch check can hide the button.
+      seed(
+        makeAgent({
+          connection: pairedConn(),
+          pendingSwitch: {
+            connectionId: 'c2',
+            swapState: 'awaiting_verify',
+            startedAt: '2026-10-07T10:00:00.000Z',
+            waiting: null,
+            connection: pairedConn({ id: 'c2', state: 'pending' }),
+          },
+        }),
+      );
+      open({ resumeAgentId: 'a1' });
+      await screen.findByTestId('bridge-pairing-card');
+      expect(screen.queryByTestId('pairing-repair')).toBeNull();
+    });
+  });
+
   it('resume mode asks getPairing first and, with nothing cached, offers Get a pairing code', async () => {
     const agent = makeAgent({ connection: makeConnection({ state: 'pending' }) });
     serverAgents = [agent];

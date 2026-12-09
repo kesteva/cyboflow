@@ -54,6 +54,21 @@ export function BridgePairingCard(props: BridgePairingCardProps): React.JSX.Elem
   const remaining =
     countdownActive && pairing?.pairingExpiresAt != null ? pairingRemainingMs(pairing.pairingExpiresAt, now) : 0;
   const [confirmToken, setConfirmToken] = useState(false);
+  const [confirmRepair, setConfirmRepair] = useState(false);
+  // The unconfirmed code row is for a connection still being paired (or a code already in hand). A working
+  // connection (verified, stale) gets the confirmed path even when its paired client is unknown here: a new code
+  // signs the vendor out.
+  const showCodeRow = paired === null && (code !== null || connection?.state === 'pending');
+  const newCodeNeedsConfirm = connection != null && connection.state !== 'pending';
+  const onNewCodeClick = newCodeNeedsConfirm ? () => setConfirmRepair(true) : props.onNewCode;
+  const canRepair =
+    mcp &&
+    connection != null &&
+    !showCodeRow &&
+    connection.state !== 'revoked' &&
+    agent?.pendingSwitch == null &&
+    (paired !== null || connection.state !== 'pending');
+  const repairApp = vendor === 'openai-dots' ? 'ChatGPT' : vendor === 'anthropic-duet' ? 'Claude' : null;
   const url = pairing?.mcpUrl ?? connection?.endpoints?.mcpUrl ?? null;
   const brief = pairing?.instructionBrief ?? null;
 
@@ -82,7 +97,7 @@ export function BridgePairingCard(props: BridgePairingCardProps): React.JSX.Elem
               <CopyButton text={url} testId="pairing-copy-url" />
             </div>
           )}
-          {paired === null &&
+          {showCodeRow &&
             (pairing === null || code === null ? (
               <div>
                 <Button
@@ -112,7 +127,7 @@ export function BridgePairingCard(props: BridgePairingCardProps): React.JSX.Elem
                   size="sm"
                   data-testid="pairing-new-code"
                   loading={busy === 'repair'}
-                  onClick={props.onNewCode}
+                  onClick={onNewCodeClick}
                 >
                   New code
                 </Button>
@@ -130,12 +145,25 @@ export function BridgePairingCard(props: BridgePairingCardProps): React.JSX.Elem
                   size="sm"
                   data-testid="pairing-new-code"
                   loading={busy === 'repair'}
-                  onClick={props.onNewCode}
+                  onClick={onNewCodeClick}
                 >
                   New code
                 </Button>
               </div>
             ))}
+          {canRepair && (
+            <div>
+              <Button
+                variant="ghost"
+                size="sm"
+                data-testid="pairing-repair"
+                loading={busy === 'repair'}
+                onClick={() => setConfirmRepair(true)}
+              >
+                New pairing code…
+              </Button>
+            </div>
+          )}
         </>
       ) : (
         <>
@@ -230,6 +258,15 @@ export function BridgePairingCard(props: BridgePairingCardProps): React.JSX.Elem
           </Button>
         </div>
       )}
+
+      <ConfirmDialog
+        isOpen={confirmRepair}
+        onClose={() => setConfirmRepair(false)}
+        onConfirm={props.onNewCode}
+        title="Get a new pairing code?"
+        message={`${repairApp ?? 'Your agent'} is signed out of this connection right away. The connector URL stays the same: in ${repairApp ?? 'your agent'}, reconnect the connector and enter the new code when it asks.`}
+        confirmText="Get new code"
+      />
 
       <ConfirmDialog
         isOpen={confirmToken}
