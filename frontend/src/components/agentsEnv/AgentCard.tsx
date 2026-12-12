@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { Button } from '../ui/Button';
 import { ConfirmDialog } from '../ConfirmDialog';
 import { Chip } from '../landing/QueuePrimitives';
-import { deriveHealth } from '../../../../shared/types/persistentAgents';
+import { deriveHealth, type HealthView } from '../../../../shared/types/persistentAgents';
 import { useNow } from '../../hooks/useNow';
 import { useNavigationStore } from '../../stores/navigationStore';
 import { usePersistentAgentsStore } from '../../stores/persistentAgentsStore';
@@ -15,6 +15,7 @@ import { HealthDot } from './HealthDot';
 import { VendorAvatar } from './VendorAvatar';
 import { failureCopyAndUnlock, kindChipLabel } from './agentsVocabulary';
 import { unreadBadgeText } from './threadDerive';
+import { SWITCH_WAITING_COPY } from './ThreadBanner';
 import type { AgentViewT, ConnectionViewT, RetiredConnectionViewT } from './types';
 
 /** Health for a connection row (card, rail, thread header). */
@@ -37,6 +38,19 @@ export function healthFor(
     },
     new Date(now),
   );
+}
+
+/**
+ * The agent's health (card, rail, thread header, member controls). While a switch is pending it is the switch's
+ * status, never the old connection's (which may say "Token revoked" for a connection being replaced): the reason
+ * the switch gives, else SWITCH_WAITING_COPY, with a hollow dot. Otherwise the current connection's health; null
+ * with no connection.
+ */
+export function agentHealthFor(agent: AgentViewT, now: number): HealthView | null {
+  if (agent.pendingSwitch !== null) {
+    return { dot: 'hollow', copy: agent.pendingSwitch.waiting ?? SWITCH_WAITING_COPY, banner: null };
+  }
+  return agent.connection !== null ? healthFor(agent, agent.connection, now) : null;
 }
 
 /** One warning per retired connection whose remote revoke keeps failing. */
@@ -134,7 +148,7 @@ export function AgentCard({
   const [error, setError] = useState<string | null>(null);
 
   const c = agent.connection;
-  const health = c !== null ? healthFor(agent, c, now) : null;
+  const health = agentHealthFor(agent, now);
 
   const doDisconnect = async (): Promise<void> => {
     setError(null);

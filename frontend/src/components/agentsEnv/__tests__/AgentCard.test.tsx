@@ -32,6 +32,7 @@ vi.mock('../../../trpc/client', () => ({
 }));
 
 import { AgentCard, ARCHIVE_ACCOUNT_MESSAGE, archiveMessage } from '../AgentCard';
+import { SWITCH_WAITING_COPY } from '../ThreadBanner';
 import { AgentsTab } from '../AgentsTab';
 import { useNavigationStore } from '../../../stores/navigationStore';
 import { useCloudAccountStore } from '../../../stores/cloudAccountStore';
@@ -148,6 +149,35 @@ describe('AgentCard', () => {
       />,
     );
     expect(screen.getByRole('button', { name: 'Pairing details' })).toBeInTheDocument();
+  });
+
+  it('while a switch is pending the card shows its status with a hollow dot, never the old connection\'s "Token revoked"', () => {
+    const pendingSwitch = {
+      connectionId: 'c2', swapState: 'awaiting_verify' as const, startedAt: '2026-10-07T10:00:00.000Z', waiting: null,
+      connection: makeConnection({ id: 'c2', state: 'pending' }),
+    };
+    const h = handlers();
+    const { rerender } = render(
+      <AgentCard agent={makeAgent({ connection: makeConnection({ state: 'revoked' }), pendingSwitch })} {...h} />,
+    );
+    const card = screen.getByTestId('agent-card-a1');
+    expect(card).toHaveTextContent(SWITCH_WAITING_COPY);
+    expect(card).not.toHaveTextContent('Token revoked');
+    expect(dotOf()).toBe('hollow');
+    expect(screen.getByRole('img', { name: SWITCH_WAITING_COPY })).toBeInTheDocument();
+    // The switch's own reason, when it gives one.
+    rerender(
+      <AgentCard
+        agent={makeAgent({ connection: makeConnection({ state: 'revoked' }), pendingSwitch: { ...pendingSwitch, waiting: 'Reconnecting · finishing the switch to agent threads first.' } })}
+        {...h}
+      />,
+    );
+    expect(screen.getByTestId('agent-card-a1')).toHaveTextContent('Reconnecting · finishing the switch to agent threads first.');
+    expect(dotOf()).toBe('hollow');
+    // With the switch finished, the card shows the connection again.
+    rerender(<AgentCard agent={makeAgent({ connection: makeConnection({ state: 'revoked' }) })} {...h} />);
+    expect(screen.getByTestId('agent-card-a1')).toHaveTextContent('Token revoked');
+    expect(dotOf()).toBe('red');
   });
 
   it('Disconnect… asks first, then disconnects; a pending remote revoke is explained', async () => {

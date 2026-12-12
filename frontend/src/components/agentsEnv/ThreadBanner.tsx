@@ -31,6 +31,9 @@ export interface ThreadBanner {
 
 const BRIDGE_OFF_COPY = 'The Bridge is turned off on this computer; messages are not being collected.';
 
+/** A reconnect (a pending switch) waiting for its new connection, when the switch gives no reason of its own. */
+export const SWITCH_WAITING_COPY = 'Reconnecting · waiting for the new connection to verify.';
+
 /** Pure; first match in table order; null for a healthy connection. */
 export function selectThreadBanner(args: {
   agent: AgentViewT;
@@ -48,7 +51,8 @@ export function selectThreadBanner(args: {
       kind: 'revoked',
       tone: 'error',
       copy: "Token revoked. This agent can't receive messages.",
-      action: isBridge ? 'reconnect' : null,
+      // A reconnect already in flight is shown in the strip below; a second one would orphan its new connection.
+      action: isBridge && agent.pendingSwitch === null ? 'reconnect' : null,
     };
   }
   if (c.state === 'auth_failed') {
@@ -216,7 +220,7 @@ function AgentBanner({
         >
           <span>
             {who}
-            {agent.pendingSwitch?.waiting ?? 'Reconnecting · waiting for the new connection to verify.'}
+            {agent.pendingSwitch?.waiting ?? SWITCH_WAITING_COPY}
           </span>
           <Button variant="ghost" size="sm" onClick={() => onOpenPairing(agent.id)}>
             Pairing details

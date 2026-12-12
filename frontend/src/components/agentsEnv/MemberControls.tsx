@@ -3,7 +3,7 @@ import { Square } from 'lucide-react';
 import { Button } from '../ui/Button';
 import { useNow } from '../../hooks/useNow';
 import { usePersistentAgentsStore } from '../../stores/persistentAgentsStore';
-import { canReconnect, hasPairingDetails, healthFor } from './AgentCard';
+import { agentHealthFor, canReconnect, hasPairingDetails } from './AgentCard';
 import { CapabilityChips } from './CapabilityChips';
 import { HealthDot } from './HealthDot';
 import { failureCopyAndUnlock } from './agentsVocabulary';
@@ -35,7 +35,7 @@ export function MemberControls({
   const [error, setError] = useState<string | null>(null);
 
   const c = agent.connection;
-  const health = c !== null ? healthFor(agent, c, now) : null;
+  const health = agentHealthFor(agent, now);
   const canStop = c !== null && !c.mirrored && c.capabilities.descriptor.control.includes('interrupt');
   const stopLabel = c !== null && c.capabilities.observed.control !== undefined ? 'Stop' : 'Stop (not confirmed)';
 

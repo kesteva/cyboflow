@@ -2,7 +2,7 @@ import { useCallback, useState } from 'react';
 import { ArrowLeft } from 'lucide-react';
 import { IconButton } from '../ui/Button';
 import { useNow } from '../../hooks/useNow';
-import { healthFor } from './AgentCard';
+import { agentHealthFor } from './AgentCard';
 import { HealthDot } from './HealthDot';
 import { MemberControls } from './MemberControls';
 import { MemberPopover } from './MemberPopover';
@@ -90,7 +90,7 @@ export function ThreadHeader({
       <ul data-testid="thread-roster" aria-label="Members" className="mt-2 flex flex-wrap gap-2">
         {members.map(({ member, agent }) => {
           const name = member.displayName ?? member.handle ?? 'An agent';
-          const health = agent?.connection != null ? healthFor(agent, agent.connection, now) : null;
+          const health = agent != null ? agentHealthFor(agent, now) : null;
           const skipped = memberIsSkipped(agent);
           const open = openId === member.agentId;
           return (

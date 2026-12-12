@@ -24,7 +24,7 @@ vi.mock('../../../trpc/client', () => ({
   },
 }));
 
-import { ThreadBanner } from '../ThreadBanner';
+import { SWITCH_WAITING_COPY, ThreadBanner } from '../ThreadBanner';
 import { useCloudAccountStore } from '../../../stores/cloudAccountStore';
 
 const initial = useCloudAccountStore.getState();
@@ -98,6 +98,26 @@ describe('ThreadBanner with the inline cloud prompt', () => {
     render(<ThreadBanner members={[agent]} onOpenPairing={vi.fn()} onReconnect={onReconnect} />);
     fireEvent.click(screen.getByRole('button', { name: 'Reconnect…' }));
     expect(onReconnect).toHaveBeenCalledWith('a1');
+  });
+
+  it('a revoked connection with a reconnect already in flight offers no second Reconnect…, and shows the switch', () => {
+    const onReconnect = vi.fn();
+    const agent = makeAgent({
+      connection: makeConnection({ state: 'revoked' }),
+      pendingSwitch: {
+        connectionId: 'conn-2', swapState: 'awaiting_verify', startedAt: '2026-10-07T10:00:00.000Z', waiting: null,
+        connection: makeConnection({ id: 'conn-2', state: 'pending' }),
+      },
+    });
+    const onOpenPairing = vi.fn();
+    render(<ThreadBanner members={[agent]} onOpenPairing={onOpenPairing} onReconnect={onReconnect} />);
+    expect(screen.getByTestId('thread-banner')).toHaveAttribute('data-kind', 'revoked');
+    expect(screen.queryByRole('button', { name: 'Reconnect…' })).toBeNull();
+    expect(screen.queryByTestId('thread-banner-reconnect')).toBeNull();
+    expect(screen.getByTestId('thread-banner-switching')).toHaveTextContent(SWITCH_WAITING_COPY);
+    fireEvent.click(screen.getByRole('button', { name: 'Pairing details' }));
+    expect(onOpenPairing).toHaveBeenCalledWith('a1');
+    expect(onReconnect).not.toHaveBeenCalled();
   });
 
   it('a pending switch adds the reconnecting line, and a failing remote revoke adds its warning', () => {

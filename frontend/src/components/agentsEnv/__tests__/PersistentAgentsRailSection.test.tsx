@@ -25,6 +25,7 @@ vi.mock('../../../trpc/client', () => {
 });
 
 import { PersistentAgentsRailSection } from '../PersistentAgentsRailSection';
+import { SWITCH_WAITING_COPY } from '../ThreadBanner';
 import { useNavigationStore } from '../../../stores/navigationStore';
 import { usePersistentAgentsStore } from '../../../stores/persistentAgentsStore';
 
@@ -98,6 +99,23 @@ describe('PersistentAgentsRailSection', () => {
     expect(row).toHaveTextContent('dots · Bridge');
     expect(row.querySelector('[data-dot]')).not.toBeNull();
     expect(screen.queryByTestId('avatar-stack')).toBeNull();
+  });
+
+  it('a home thread row of an agent with a pending switch shows the switch status, not the old connection\'s', () => {
+    seed(
+      [makeAgent({
+        connection: makeConnection({ state: 'revoked' }),
+        pendingSwitch: {
+          connectionId: 'c2', swapState: 'awaiting_verify', startedAt: '2026-10-07T10:00:00.000Z', waiting: null,
+          connection: makeConnection({ id: 'c2', state: 'pending' }),
+        },
+      })],
+      [makeThread()],
+    );
+    render(<PersistentAgentsRailSection />);
+    const dot = screen.getByTestId('rail-thread-row-a1').querySelector('[data-dot]');
+    expect(dot?.getAttribute('data-dot')).toBe('hollow');
+    expect(dot?.getAttribute('aria-label')).toBe(SWITCH_WAITING_COPY);
   });
 
   it('a home thread still lists when this computer has no row for its agent yet', () => {
