@@ -148,16 +148,38 @@ describe('mapInboundPage', () => {
     expect(withEvidence.batch.lastSeenAt).toBe(T(40));
   });
 
-  it('round trip: pickup then reply in one page → observed; reply before pickup → none; stored firstPickupAt + later reply → observed', () => {
+  it('round trip: any agent-sent message is observed, with or without a recorded pickup and whatever its order', () => {
     const rcpt = (seq: number, at: number) => env({
       relaySeq: seq, id: `rcpt:picked_up:o${seq}`, kind: 'receipt', body: '', receipt: { refId: `o${seq}`, event: 'picked_up', at: T(at) },
     });
+    // Pickup then reply in one page.
     expect(map(page([rcpt(1, 10), env({ relaySeq: 2, createdAt: T(20) })])).batch.observed).toEqual(['round-trip']);
-    expect(map(page([env({ relaySeq: 1, createdAt: T(5) }), rcpt(2, 10)])).batch.observed).toEqual([]);
+    // Reply with no pickup anywhere, and text that is not the verification phrase.
+    expect(map(page([env({ relaySeq: 1, body: 'just chatting', createdAt: T(5) })])).batch.observed).toEqual(['round-trip']);
+    // Reply before the pickup in the same page.
+    expect(map(page([env({ relaySeq: 1, createdAt: T(5) }), rcpt(2, 10)])).batch.observed).toEqual(['round-trip']);
+    // Reply before a stored pickup, and after it.
+    expect(map(page([env({ relaySeq: 1, createdAt: T(5) })]), { remote: remote({ firstPickupAt: T(10) }) }).batch.observed)
+      .toEqual(['round-trip']);
     expect(map(page([env({ relaySeq: 1, createdAt: T(20) })]), { remote: remote({ firstPickupAt: T(10) }) }).batch.observed)
       .toEqual(['round-trip']);
-    expect(map(page([env({ relaySeq: 1, createdAt: T(5) })]), { remote: remote({ firstPickupAt: T(10) }) }).batch.observed)
-      .toEqual([]);
+    // A vendor system envelope without the relay prefix and a delivery report are agent messages too.
+    expect(map(page([env({ relaySeq: 1, id: 'vendor-1', kind: 'system' })])).batch.observed).toEqual(['round-trip']);
+    expect(map(page([env({ relaySeq: 1, kind: 'delivery_report', delivery: { prUrl: 'https://github.com/o/r/pull/1' } })])).batch.observed)
+      .toEqual(['round-trip']);
+  });
+
+  it('round trip: relay sys: notes, receipts and gap notes alone are not observed', () => {
+    const rcpt = env({
+      relaySeq: 3, id: 'rcpt:picked_up:o3', kind: 'receipt', body: '', receipt: { refId: 'o3', event: 'picked_up', at: T(3) },
+    });
+    expect(map(page([env({ relaySeq: 1, id: 'sys:note:1', kind: 'system' })])).batch.observed).toEqual([]);
+    expect(map(page([
+      env({ relaySeq: 1, id: 'sys:paired:1', kind: 'system' }),
+      env({ relaySeq: 2, id: 'sys:pair:1', kind: 'system' }),
+      rcpt,
+    ]), { remote: remote({ firstPickupAt: T(0) }) }).batch.observed).toEqual([]);
+    expect(map(page([], { gap: { from: 1, to: 4 }, head: 4 })).batch.observed).toEqual([]);
   });
 
   it('remotePatch: firstPickupAt/firstInboundAt only when null; pairCalledAt from sys:pair; refreshPairedClient on sys:paired', () => {

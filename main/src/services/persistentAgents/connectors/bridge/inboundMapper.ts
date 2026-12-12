@@ -195,12 +195,11 @@ export function mapInboundPage(input: MapInput): MapOutput {
     top = Math.max(top, gap.to);
   }
 
-  // Round trip: an agent reply at/after the first pickup.
+  // Round trip: any message the agent itself sent proves the connection works, whatever its text and whether or
+  // not a pickup was recorded first. Relay 'sys:' notes and gap notes are not agent messages and do not count.
   const observed: VerifiedFlag[] = [];
+  if (agentMessages.length > 0) observed.push('round-trip');
   const batchPickup = minStamp(pickups);
-  const storedPickupMs = remote.firstPickupAt !== null ? Date.parse(remote.firstPickupAt) : Number.NaN;
-  const pickupMs = !Number.isNaN(storedPickupMs) ? storedPickupMs : (batchPickup ? batchPickup.ms : null);
-  if (pickupMs !== null && agentMessages.some((m) => m.ms >= pickupMs)) observed.push('round-trip');
   if (remote.firstPickupAt === null && batchPickup) remotePatch.firstPickupAt = batchPickup.iso;
 
   const firstAgent = minStamp(agentMessages);

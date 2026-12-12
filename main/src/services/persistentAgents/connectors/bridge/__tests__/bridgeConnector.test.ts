@@ -184,16 +184,24 @@ describe('BridgeConnector: read-only pull', () => {
     expect(core.row(row.connectionId).remote.firstPickupAt).toEqual(expect.any(String));
   });
 
-  it('round trip verifies only after a pickup and a later agent reply', async () => {
+  it('a pickup alone does not verify; the agent\'s reply does', async () => {
     const h = make();
     const { row, relayId } = await connectAgent(h);
-    h.relay.vendorSend(relayId, { body: 'hello first' });
-    await h.core.drain(h.connector, row.connectionId);
-    expect(h.core.row(row.connectionId).state).toBe('pending');
     await repost(h, h.core.handle(row.connectionId), 'probe-1');
     h.relay.vendorReadOutbox(relayId);
+    await h.core.drain(h.connector, row.connectionId);
+    expect(h.core.row(row.connectionId).state).toBe('pending');
     await vi.advanceTimersByTimeAsync(1000);
     h.relay.vendorSend(relayId, { body: 'reply' });
+    await h.core.drain(h.connector, row.connectionId);
+    expect(h.core.row(row.connectionId).state).toBe('verified');
+  });
+
+  it('any message from the agent verifies, with no pickup before it', async () => {
+    const h = make();
+    const { row, relayId } = await connectAgent(h);
+    expect(h.core.row(row.connectionId).state).toBe('pending');
+    h.relay.vendorSend(relayId, { body: 'hello first' });
     await h.core.drain(h.connector, row.connectionId);
     expect(h.core.row(row.connectionId).state).toBe('verified');
   });
