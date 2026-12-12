@@ -9,9 +9,10 @@
  * agent and from one that only adopted it from the directory.
  *
  * - Replace: the new connection is created over protocol 1 on this machine (ConnectionService.switchConnection,
- *   unchanged), and waits for evidence that it works (awaiting_verify). Once it is verified, the swap goes to
- *   'activating' and asks the directory to replace (POST /agents/:id/replace, named by a clientOpId derived from
- *   the swap target, so a resume after a crash or a lost answer gets the original answer). The compare-and-set
+ *   unchanged), and waits for evidence that it works (awaiting_verify), so a working current connection is never
+ *   retired for one that may not work. Once it is verified, the swap goes to 'activating' and asks the directory to
+ *   replace (POST /agents/:id/replace, named by a clientOpId derived from the swap target, so a resume after a crash
+ *   or a lost answer gets the original answer). The compare-and-set
  *   names the generation the swap was STARTED under (recorded on the target), never one the feed raised since: a
  *   change another computer made while the new connection was pairing makes this replace lose, and the feed
  *   already fails a swap whose agent another computer replaced or disconnected. Accepted: the new row
@@ -27,6 +28,15 @@
  *   the bind operation itself, which any computer of the account may start), and the replace is tried again once
  *   it is bound, else by resumePending(). A transient failure leaves the swap in 'activating'; resumePending()
  *   retries it.
+ * - Early replace: when the agent has no live connection (none, or its current one is revoked), waiting for
+ *   verification protects nothing, so the replace runs as soon as the new Bridge connection exists remotely
+ *   (onSwapTargetCreated right after the switch creates it, and resumePending for a swap already waiting). The new
+ *   connection becomes current while still pending; the vendor pairs with it in the directory, and its round-trip
+ *   evidence comes from the directory's probe (ConnectionService.probeBoundAfterPairing). An early replace that does
+ *   not finish puts the swap back in awaiting_verify instead of leaving it 'activating' (the read-only pull keeps
+ *   reading the new connection, and Cancel reconnect still applies), and resumePending tries it again. There, a
+ *   connection_unavailable naming the NEW connection is not a loss (the swap stays parked and is retried); a
+ *   generation_conflict, not_found or gone loses exactly as above.
  * - Repair: the same connection re-pairs under a new generation (POST /agents/:id/repair). The pairing code comes
  *   back once, to this machine only.
  * - Disconnect: revoked here first (the store's disconnect), then POST /agents/:id/disconnect. A transient failure
@@ -51,7 +61,7 @@ import { parseRemote, swapBaseGenerationOf, type AgentRow, type ConnectionRow } 
 import type { DisconnectOutcome } from '../../../orchestrator/persistentAgentsBridge';
 import { AgentNotFoundError, AgentNotSendableError } from '../errors';
 import { ConnectorError } from '../connectorErrors';
-import { REVOKE_BACKOFF_MS, REVOKE_MAX_ATTEMPTS, REVOKE_PAUSED_RETRY_MS } from '../connectionService';
+import { DIRECTORY_PROBE_SENT_AT_KEY, REVOKE_BACKOFF_MS, REVOKE_MAX_ATTEMPTS, REVOKE_PAUSED_RETRY_MS } from '../connectionService';
 import {
   THREADS_ERROR_CODES as CODE,
   isThreadsTransportError,
@@ -74,6 +84,7 @@ export type AgentLifecycleStore = Pick<
   | 'getAgentRow' | 'getConnectionRow' | 'getCurrentConnection' | 'getSwapTarget' | 'listResumableSwaps'
   | 'beginThreadsReplace' | 'activateThreadsReplace' | 'failSwap' | 'recordAgentGeneration' | 'recordThreadsRepair'
   | 'disconnectAgent' | 'recordRemoteRevoke' | 'listRelayRevokesDue' | 'noteThreadsReplaceWaiting' | 'recordConnectionBindState'
+  | 'markSwapState' | 'patchRemote'
 >;
 
 export interface AgentLifecycleDeps {
@@ -173,6 +184,12 @@ function currentUnbound(n: ConnectionRow, err: unknown): string | null {
   return d.connectionId;
 }
 
+/** A replace refused because the directory cannot use the NEW connection n (connection_unavailable naming it). */
+function newConnectionUnavailable(n: ConnectionRow, err: ThreadsTransportError): boolean {
+  const d = err.detailsOf(CODE.connection_unavailable);
+  return d !== null && n.remote_id !== null && d.connectionId === n.remote_id;
+}
+
 function isRegistered(agent: AgentRow): agent is AgentRow & { relay_generation: number } {
   return typeof agent.relay_generation === 'number' && (agent.directory_state ?? 'local') !== 'local';
 }
@@ -227,6 +244,34 @@ export class AgentLifecycle {
     return this.replace(connectionId);
   }
 
+  /**
+   * True when the agent has no live connection an early replace could strand: no current connection, or a revoked
+   * one. A pending, verified or stale current connection (or any other state) is live: its swap waits for
+   * verification.
+   */
+  private nothingLive(agentId: string): boolean {
+    const cur = this.deps.store.getCurrentConnection(agentId);
+    return cur === null || cur.state === 'revoked';
+  }
+
+  /** Whether swap target `row` is replaced before it verified (an early replace; see the class doc). */
+  private replacesEarly(row: ConnectionRow): boolean {
+    return row.kind === 'bridge' && row.state !== 'verified' && this.nothingLive(row.agent_id);
+  }
+
+  /**
+   * A switch just created its new connection (ConnectionService.switchConnection): when the agent has no live
+   * connection, the replace runs now instead of after verification. Otherwise the swap waits as before.
+   */
+  async onSwapTargetCreated(n: string): Promise<ReplaceOutcome> {
+    const row = this.deps.store.getConnectionRow(n);
+    if (!row || row.swap_state !== 'awaiting_verify' || row.connect_state !== null || row.remote_id === null) {
+      return { outcome: 'skipped' };
+    }
+    if (!this.replacesEarly(row)) return { outcome: 'skipped' };
+    return this.replace(n);
+  }
+
   /** Replace the agent's connection with swap target `n` through the directory. One run per target at a time. */
   replace(n: string): Promise<ReplaceOutcome> {
     const existing = this.replaces.get(n);
@@ -243,14 +288,15 @@ export class AgentLifecycle {
 
   /**
    * Swaps a previous process (or a transient failure) left unfinished: every target in 'activating' or in one of
-   * the old local steps is replaced through the directory; one still awaiting_verify whose connection verified is
-   * advanced. Run at boot and periodically.
+   * the old local steps is replaced through the directory; one still awaiting_verify is advanced once its
+   * connection verified, or at once when its agent has no live connection (an early replace). Run at boot and
+   * periodically.
    */
   async resumePending(): Promise<ReplaceOutcome[]> {
     const out: ReplaceOutcome[] = [];
     for (const row of this.deps.store.listResumableSwaps()) {
       if (row.connect_state !== null || row.swap_state === null) continue;
-      if (row.swap_state === 'awaiting_verify' && row.state !== 'verified') continue;
+      if (row.swap_state === 'awaiting_verify' && row.state !== 'verified' && !this.replacesEarly(row)) continue;
       if (!(THREADS_REPLACE_FROM as readonly string[]).includes(row.swap_state)) continue;
       out.push(await this.replace(row.id));
     }
@@ -258,7 +304,7 @@ export class AgentLifecycle {
   }
 
   private async runReplace(n: string): Promise<ReplaceOutcome> {
-    const { store, transport } = this.deps;
+    const { store } = this.deps;
     const row = store.getConnectionRow(n);
     if (!row || row.swap_state === null || !(THREADS_REPLACE_FROM as readonly string[]).includes(row.swap_state)
       || row.remote_id === null) {
@@ -266,7 +312,29 @@ export class AgentLifecycle {
     }
     const agent = store.getAgentRow(row.agent_id);
     if (!agent || !isRegistered(agent)) return { outcome: 'not_registered' };
+    const early = this.replacesEarly(row);
+    if (early) {
+      // Checked before the swap moves: a signed-out pass must not flip a parked swap back and forth every time.
+      const gate = this.gate();
+      if (!gate.ok) return { outcome: 'retry', code: gate.reason, retryAfterMs: null };
+      if (!ownedBy(agent, gate.identity)) return { outcome: 'retry', code: 'other_account', retryAfterMs: null };
+    }
     if (!(await store.beginThreadsReplace(n))) return { outcome: 'skipped' };
+    const out = await this.attemptReplace(row, row.remote_id, agent, early);
+    // An early replace that did not finish goes back to waiting (see the class doc); resumePending retries it.
+    if (early && out.outcome === 'retry' && (await store.markSwapState(n, 'activating', 'awaiting_verify'))) {
+      this.deps.logger.info('[persistent-agents] early replace not finished; the switch waits and is retried', {
+        agentId: agent.id, connectionId: n, code: out.code,
+      });
+    }
+    return out;
+  }
+
+  private async attemptReplace(
+    row: ConnectionRow, newConnectionId: string, agent: AgentRow & { relay_generation: number }, early: boolean,
+  ): Promise<ReplaceOutcome> {
+    const { store, transport } = this.deps;
+    const n = row.id;
     const gate = this.gate();
     if (!gate.ok) return { outcome: 'retry', code: gate.reason, retryAfterMs: null };
     if (!ownedBy(agent, gate.identity)) return { outcome: 'retry', code: 'other_account', retryAfterMs: null };
@@ -275,12 +343,12 @@ export class AgentLifecycle {
       try {
         const res = await transport.replaceAgent(agent.id, {
           clientOpId: replaceOpId(n), expectGeneration: swapBaseGenerationOf(row) ?? agent.relay_generation,
-          newConnectionId: row.remote_id,
+          newConnectionId,
         }, pinnedTo(gate.identity));
         generation = res.generation;
       } catch (err) {
         const current = currentUnbound(row, err);
-        if (current === null) return this.replaceFailure(row, err);
+        if (current === null) return this.replaceFailure(row, err, early);
         // The agent's current connection must move onto agent threads first: keep n, bind the current one, retry.
         await store.noteThreadsReplaceWaiting(n, REPLACE_WAITING_FOR_BIND_COPY);
         if (attempt > 0 || !(await this.bindCurrent(agent, current, gate.identity))) {
@@ -343,7 +411,7 @@ export class AgentLifecycle {
     return { outcome: 'replaced', generation };
   }
 
-  private async replaceFailure(n: ConnectionRow, err: unknown): Promise<ReplaceOutcome> {
+  private async replaceFailure(n: ConnectionRow, err: unknown, early: boolean): Promise<ReplaceOutcome> {
     if (!isThreadsTransportError(err)) {
       this.deps.captureSeamError('threads-lifecycle', err, { errorKind: 'replace' });
       return { outcome: 'retry', code: 'unexpected', retryAfterMs: null };
@@ -355,6 +423,11 @@ export class AgentLifecycle {
       const g = conflict.generation;
       const held = this.deps.store.getAgentRow(n.agent_id)?.relay_generation ?? 0;
       return this.installReplaced(n, typeof g === 'number' && Number.isSafeInteger(g) && g >= 0 ? g : held);
+    }
+    // Before it verified, with no live connection to protect, a new connection the directory cannot use yet keeps
+    // its pairing: the swap waits and is tried again (the caller parks it). Revoking it would undo the pairing.
+    if (early && newConnectionUnavailable(n, err)) {
+      return { outcome: 'retry', code: err.code, retryAfterMs: err.retryAfterMs };
     }
     const lost = err.hasCode(CODE.generation_conflict) || err.hasCode(CODE.connection_unavailable)
       || err.kind === 'not_found' || err.kind === 'gone';
@@ -410,10 +483,24 @@ export class AgentLifecycle {
     const { identity } = this.requireAgent(agentId);
     try {
       const res = await this.deps.transport.probeAgent(agentId, { clientOpId: this.newOpId('prb') }, pinnedTo(identity));
+      await this.recordDirectoryProbe(agentId, res.queuedAt);
       return { probeId: res.probeId, queuedAt: res.queuedAt };
     } catch (err) {
       throw threadsActionError(err);
     }
+  }
+
+  /**
+   * Record on the agent's current connection when a directory probe went out (DIRECTORY_PROBE_SENT_AT_KEY, epoch
+   * ms), whoever sent it ("Send a test message" or the automatic one), so the automatic test message after a
+   * pairing (ConnectionService.probeBoundAfterPairing) is not sent again for a pairing already probed. A failed
+   * write is ignored: the probe itself went out.
+   */
+  private async recordDirectoryProbe(agentId: string, queuedAt: number): Promise<void> {
+    const cur = this.deps.store.getCurrentConnection(agentId);
+    if (!cur) return;
+    const at = Number.isFinite(queuedAt) ? queuedAt : this.deps.now().getTime();
+    await this.deps.store.patchRemote(cur.id, { [DIRECTORY_PROBE_SENT_AT_KEY]: at }).catch(() => undefined);
   }
 
   /**

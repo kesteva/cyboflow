@@ -1,6 +1,11 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { ConnectorError } from '../connectorErrors';
-import { ConnectionService, REVOKE_BACKOFF_MS, REVOKE_MAX_ATTEMPTS } from '../connectionService';
+import {
+  ConnectionService, DIRECTORY_PROBE_FOR_KEY, DIRECTORY_PROBE_RETRY_MS, DIRECTORY_PROBE_SENT_AT_KEY, REVOKE_BACKOFF_MS,
+  REVOKE_MAX_ATTEMPTS,
+} from '../connectionService';
+import { PROBE_WINDOW_MS } from '../../../orchestrator/persistentAgents/persistentAgentStore';
+import { PROBE_SENT_AT_KEY } from '../../../orchestrator/persistentAgents/rows';
 import {
   ConnectorUnavailableError,
   ControlNotSupportedError,
@@ -529,5 +534,190 @@ describe('probeAfterPairing: the verification probe sent once the vendor paired'
     fake.script.pushVerify(new ConnectorError('retryable', 'relay down'));
     await expect(h.connections.probeAfterPairing(connectionId)).resolves.toBe(false);
     expect(await h.connections.probeAfterPairing('missing')).toBe(false);
+  });
+});
+
+/**
+ * A ConnectionService wired as the composition wires it for an account with agent threads: agents in `managed`
+ * are in the account directory, `probe` is the directory's probe, `created` the switch hook.
+ */
+function directoryService(opts: {
+  managed: Set<string>;
+  probe?: (agentId: string) => Promise<unknown>;
+  created?: (agentId: string, connectionId: string) => void;
+  capture?: (seam: string, err: unknown, tags?: Record<string, string>) => void;
+}): ConnectionService {
+  return new ConnectionService({
+    store: h.store, registry: h.registry, credentials: h.credentials, buildHandle: h.buildHandle, budget: h.budget,
+    pump: { kick: () => undefined, noteActive: () => undefined, drainNow: async () => ({ pages: 0, complete: true }) },
+    outbox: { kick: () => undefined }, now: h.clock.now, sleep: async () => undefined, logger: h.logger,
+    captureSeamError: opts.capture ?? (() => undefined), directoryManaged: (id) => opts.managed.has(id),
+    ...(opts.probe ? { directoryProbe: opts.probe } : {}),
+    ...(opts.created ? { onSwitchCreated: opts.created } : {}),
+  });
+}
+
+/** Merge pairing facts into a connection's remote_json, as the directory's connection summary writes them. */
+function setPairing(id: string, facts: Record<string, unknown>): void {
+  const remote = JSON.parse(String(conn(id)?.remote_json ?? '{}')) as Record<string, unknown>;
+  setConn(id, { remote_json: JSON.stringify({ ...remote, ...facts }) });
+}
+
+describe('switch created: the early replace hook', () => {
+  it('reports the new connection once its remote create completed; a failed create reports nothing', async () => {
+    const fake = createFakeConnector({ now: () => h.clock.now() });
+    h = makeHarness({ connectors: [fake] });
+    const created: Array<[string, string]> = [];
+    const svc = directoryService({ managed: new Set(), created: (a, c) => { created.push([a, c]); } });
+    const { agentId } = await connectBridge('Muse');
+    const r = await svc.switchConnection({ agentId, connection: bridgeInput() });
+    expect(created).toEqual([[agentId, r.connectionId]]);
+    expect(conn(r.connectionId)).toMatchObject({ swap_state: 'awaiting_verify', connect_state: null });
+
+    const { agentId: other } = await connectBridge('Dot');
+    fake.script.pushConnect(new ConnectorError('retryable', 'relay down'));
+    await expect(svc.switchConnection({ agentId: other, connection: bridgeInput() })).rejects.toMatchObject({ kind: 'retryable' });
+    expect(created).toEqual([[agentId, r.connectionId]]);
+  });
+
+  it('a hook that throws does not fail the switch', async () => {
+    const fake = createFakeConnector({ now: () => h.clock.now() });
+    h = makeHarness({ connectors: [fake] });
+    const capture = vi.fn<(seam: string, err: unknown, tags?: Record<string, string>) => void>();
+    const svc = directoryService({ managed: new Set(), capture, created: () => { throw new Error('boom'); } });
+    const { agentId } = await connectBridge('Muse');
+    const r = await svc.switchConnection({ agentId, connection: bridgeInput() });
+    expect(r.pairing).not.toBeNull();
+    expect(capture).toHaveBeenCalledWith('persistent-agents-switch', expect.any(Error), expect.objectContaining({ errorKind: 'switch_created_listener' }));
+  });
+});
+
+describe('probeBoundAfterPairing: the directory probe for a bound connection, once per pairing', () => {
+  it('a bound, pending current connection gets ONE directory probe once the vendor paired, and none over protocol 1', async () => {
+    const fake = createFakeConnector({ now: () => h.clock.now() });
+    h = makeHarness({ connectors: [fake] });
+    fake.script.setDefaultReconcile('found');
+    const { agentId, connectionId } = await connectBridge('Muse');
+    const probed: string[] = [];
+    const svc = directoryService({ managed: new Set([agentId]), probe: async (id) => { probed.push(id); } });
+    setConn(connectionId, { bind_state: 'bound' });
+    // Not paired yet: nothing to probe.
+    expect(await svc.probeBoundAfterPairing()).toEqual([]);
+    const pairedAt = h.clock.now().getTime();
+    setPairing(connectionId, { pairedClient: { name: 'Muse', redirectHost: 'muse.example', pairedAt } });
+    expect(await svc.probeBoundAfterPairing()).toEqual([connectionId]);
+    expect(probed).toEqual([agentId]);
+    expect(JSON.parse(String(conn(connectionId)?.remote_json))).toMatchObject({ [DIRECTORY_PROBE_FOR_KEY]: pairedAt });
+    // Every later trigger for the same pairing sends nothing (the feed runs often).
+    h.clock.advance(DIRECTORY_PROBE_RETRY_MS * 3);
+    expect(await svc.probeBoundAfterPairing()).toEqual([]);
+    expect(await svc.probeAfterPairing(connectionId)).toBe(false);
+    expect(probed).toEqual([agentId]);
+    expect(fake.calls.filter((c) => c.method === 'verify' || c.method === 'reconcile')).toEqual([]);
+    // A new pairing (after a new pairing code) gets its own.
+    setPairing(connectionId, { pairCalledAt: new Date(h.clock.now().getTime()).toISOString() });
+    expect(await svc.probeAfterPairing(connectionId)).toBe(true);
+    expect(probed).toEqual([agentId, agentId]);
+  });
+
+  it('a refused directory probe is tried again only after DIRECTORY_PROBE_RETRY_MS, then once', async () => {
+    const fake = createFakeConnector({ now: () => h.clock.now() });
+    h = makeHarness({ connectors: [fake] });
+    const { agentId, connectionId } = await connectBridge('Muse');
+    let refuse = true;
+    let calls = 0;
+    const svc = directoryService({
+      managed: new Set([agentId]),
+      probe: async () => {
+        calls += 1;
+        if (refuse) throw new ConnectorError('conflict', 'busy', { code: 'operation_in_progress' });
+      },
+    });
+    setConn(connectionId, { bind_state: 'bound' });
+    setPairing(connectionId, { pairCalledAt: h.clock.now().toISOString() });
+    expect(await svc.probeBoundAfterPairing()).toEqual([]);
+    expect(await svc.probeBoundAfterPairing()).toEqual([]);
+    expect(calls).toBe(1);
+    refuse = false;
+    h.clock.advance(DIRECTORY_PROBE_RETRY_MS);
+    expect(await svc.probeBoundAfterPairing()).toEqual([connectionId]);
+    expect(await svc.probeBoundAfterPairing()).toEqual([]);
+    expect(calls).toBe(2);
+  });
+
+  it('none on top of a protocol-1 probe already sent for this pairing before the bind; one once that probe is older than the pairing and its window', async () => {
+    const fake = createFakeConnector({ now: () => h.clock.now() });
+    h = makeHarness({ connectors: [fake] });
+    const { agentId, connectionId } = await connectBridge('Muse');
+    const probed: string[] = [];
+    const svc = directoryService({ managed: new Set([agentId]), probe: async (id) => { probed.push(id); } });
+    // The vendor paired while the connection was not bound yet: the protocol-1 probe went out (probeSentAt), then
+    // the binder bound it while it was still pending.
+    const pairedAt = h.clock.now().getTime();
+    setPairing(connectionId, { pairedClient: { name: 'Muse', redirectHost: 'muse.example', pairedAt } });
+    h.clock.advance(1_000);
+    setPairing(connectionId, { [PROBE_SENT_AT_KEY]: h.clock.now().toISOString() });
+    setConn(connectionId, { bind_state: 'bound' });
+    expect(await svc.probeBoundAfterPairing()).toEqual([]);
+    // Still none once the window closed: that probe was sent for this pairing.
+    h.clock.advance(PROBE_WINDOW_MS + 1);
+    expect(await svc.probeBoundAfterPairing()).toEqual([]);
+    expect(probed).toEqual([]);
+    // A new pairing after it: held back while the protocol-1 probe's window is open, sent once it closed.
+    setPairing(connectionId, { [PROBE_SENT_AT_KEY]: h.clock.now().toISOString() });
+    h.clock.advance(1_000);
+    setPairing(connectionId, { pairCalledAt: h.clock.now().toISOString() });
+    expect(await svc.probeBoundAfterPairing()).toEqual([]);
+    h.clock.advance(PROBE_WINDOW_MS);
+    expect(await svc.probeBoundAfterPairing()).toEqual([connectionId]);
+    expect(probed).toEqual([agentId]);
+  });
+
+  it('none on top of a directory probe already sent at or after the pairing ("Send a test message" included)', async () => {
+    const fake = createFakeConnector({ now: () => h.clock.now() });
+    h = makeHarness({ connectors: [fake] });
+    const { agentId, connectionId } = await connectBridge('Muse');
+    const probed: string[] = [];
+    const svc = directoryService({ managed: new Set([agentId]), probe: async (id) => { probed.push(id); } });
+    setConn(connectionId, { bind_state: 'bound' });
+    const pairedAt = h.clock.now().getTime();
+    setPairing(connectionId, { pairedClient: { name: 'Muse', redirectHost: 'muse.example', pairedAt } });
+    // AgentLifecycle.probe records every directory probe it sends on the current connection.
+    setPairing(connectionId, { [DIRECTORY_PROBE_SENT_AT_KEY]: pairedAt + 500 });
+    expect(await svc.probeBoundAfterPairing()).toEqual([]);
+    // A probe sent before a newer pairing does not count for it.
+    setPairing(connectionId, { pairCalledAt: new Date(pairedAt + 1_000).toISOString() });
+    expect(await svc.probeBoundAfterPairing()).toEqual([connectionId]);
+    expect(probed).toEqual([agentId]);
+  });
+
+  it('none for an agent outside the directory, a connection not bound yet, a verified one, a swap target or a mirror', async () => {
+    const fake = createFakeConnector({ now: () => h.clock.now() });
+    h = makeHarness({ connectors: [fake] });
+    const managed = new Set<string>();
+    const probed: string[] = [];
+    const svc = directoryService({ managed, probe: async (id) => { probed.push(id); } });
+    const paired = { pairCalledAt: h.clock.now().toISOString() };
+    const cases: Array<{ cols: Record<string, unknown>; inDirectory: boolean }> = [
+      { cols: { bind_state: 'bound' }, inDirectory: false },
+      { cols: { bind_state: 'importing' }, inDirectory: true },
+      { cols: { bind_state: 'bound', state: 'verified' }, inDirectory: true },
+      { cols: { bind_state: 'bound', remote_json: JSON.stringify({ directoryMirror: true, ...paired }) }, inDirectory: true },
+    ];
+    for (const [i, c] of cases.entries()) {
+      const { agentId, connectionId } = await connectBridge(`Dot ${i}`);
+      if (c.inDirectory) managed.add(agentId);
+      setPairing(connectionId, paired);
+      setConn(connectionId, c.cols);
+      expect(await svc.probeAfterPairing(connectionId)).toBe(false);
+    }
+    // A swap target: the directory does not know it until the replace.
+    const { agentId } = await connectBridge('Swap');
+    managed.add(agentId);
+    const n = (await svc.switchConnection({ agentId, connection: bridgeInput() })).connectionId;
+    setPairing(n, paired);
+    setConn(n, { bind_state: 'bound' });
+    expect(await svc.probeBoundAfterPairing()).toEqual([]);
+    expect(probed).toEqual([]);
   });
 });

@@ -254,6 +254,47 @@ describe('composePersistentAgents', () => {
     await vi.waitFor(() => expect(relay.records(agentId).map((r) => r.body)).toContain('after the bind'), { timeout: 10_000 });
   });
 
+  it('Reconnect of an agent whose connection was revoked: replaced at once, then one directory probe after pairing verifies it', async () => {
+    const pushRelayConnect = (): string => {
+      const relayConnectionId = relay.createConnection();
+      fake.script.pushConnect({
+        remoteId: relayConnectionId,
+        remote: { v: 1, origin: relay.origin, accountId: relay.accountId, relayConnectionId, transport: 'relay-mcp' },
+        transport: 'relay-mcp', inboundCursor: null, relayEpoch: 1, pairing: null, facts: [],
+      });
+      return relayConnectionId;
+    };
+    pushRelayConnect();
+    const c = compose();
+    c.start();
+    const { agentId, connectionId: old } = await c.service.connect({ agent: { displayName: 'Muse', vendor: 'meta-muse' }, connection: { kind: 'bridge', connectorId: 'bridge', transport: 'relay-mcp' } });
+    const bindOf = (id: string): unknown => (raw.prepare('SELECT bind_state FROM persistent_agent_connections WHERE id = ?').get(id) as { bind_state: unknown }).bind_state;
+    await vi.waitFor(() => expect(bindOf(old)).toBe('bound'), { timeout: 5_000 });
+    // The token is revoked (here and in the directory): the agent has no live connection.
+    raw.prepare(`UPDATE persistent_agent_connections SET state = 'revoked' WHERE id = ?`).run(old);
+    relay.patchConnection(agentId, { state: 'revoked' });
+
+    const next = pushRelayConnect();
+    const { connectionId: n } = await c.service.switchConnection({ agentId, connection: { kind: 'bridge', connectorId: 'bridge', transport: 'relay-mcp' } });
+    // Without waiting for verification (or for maintenance), the directory takes the new connection.
+    await vi.waitFor(() => expect(c.service.listAgents({ includeArchived: false }).find((a) => a.id === agentId)?.connection?.id).toBe(n));
+    expect(c.service.listAgents({ includeArchived: false }).find((a) => a.id === agentId)?.pendingSwitch).toBeNull();
+    const device2 = relay.device({ deviceId: 'dev_check' });
+    expect((await device2.getSnapshot()).agents.find((x) => x.agentId === agentId)?.connection?.connectionId).toBe(next);
+
+    // The vendor pairs with it through the directory: the feed brings the pairing, and exactly one probe goes out.
+    relay.patchConnection(agentId, { pairedClient: { name: 'Muse', redirectHost: 'muse.example', pairedAt: relay.nowMs } });
+    await c.threads?.feed.runNow();
+    await vi.waitFor(() => expect(relay.requests.filter((r) => r.route === 'probeAgent')).toHaveLength(1));
+    await c.threads?.feed.runNow();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(relay.requests.filter((r) => r.route === 'probeAgent')).toHaveLength(1);
+    // The vendor's next read picks the probe up: the connection is verified.
+    relay.vendorRead(agentId);
+    await c.threads?.feed.runNow();
+    expect(c.service.listAgents({ includeArchived: false }).find((a) => a.id === agentId)?.connection?.state).toBe('verified');
+  });
+
   it('signed out: no thread timer, socket or request; signing in starts the feed and the outbox', async () => {
     vi.useFakeTimers();
     // The timers the core holds with no thread transport at all (maintenance, retention).

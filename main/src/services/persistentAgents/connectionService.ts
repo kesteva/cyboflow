@@ -65,6 +65,40 @@ export const REVOKE_TIMEOUT_MS = 15_000;
 export const REVOKE_PAUSED_RETRY_MS = 10 * 60_000;
 export const REVOKE_MISSING_CONNECTOR_RETRY_MS = 6 * 3_600_000;
 const NOT_COUNTED_KINDS = new Set(['paused', 'device_auth', 'not_entitled', 'upgrade_required']);
+/**
+ * The remote_json key holding the pairing (its latest pairing fact, epoch ms) a directory probe was last sent for:
+ * one automatic test message per pairing of a bound connection.
+ */
+export const DIRECTORY_PROBE_FOR_KEY = 'directoryProbeFor';
+/**
+ * The remote_json key holding when a directory probe last went out for the agent's current connection (epoch ms),
+ * written by AgentLifecycle.probe for every directory probe, the manual "Send a test message" included.
+ */
+export const DIRECTORY_PROBE_SENT_AT_KEY = 'directoryProbeSentAt';
+/** A directory probe that failed is tried again no sooner than this (feed runs and maintenance call often). */
+export const DIRECTORY_PROBE_RETRY_MS = 2 * 60_000;
+
+/** Epoch ms of a pairing fact stored in remote_json (an ISO string or epoch ms), else null. */
+function factMs(v: unknown): number | null {
+  if (typeof v === 'number' && Number.isFinite(v)) return v;
+  if (typeof v === 'string' && v !== '') {
+    const t = Date.parse(v);
+    return Number.isNaN(t) ? null : t;
+  }
+  return null;
+}
+
+/**
+ * When the vendor's app last paired with a connection (epoch ms), from the pairing facts in its remote_json: the
+ * pair call and the paired client. Null when it has not paired (a repair clears both).
+ */
+function latestPairingMs(remote: Record<string, unknown>): number | null {
+  const called = factMs(remote.pairCalledAt);
+  const pc = remote.pairedClient;
+  const client = pc !== null && typeof pc === 'object' ? factMs((pc as Record<string, unknown>).pairedAt) ?? 0 : null;
+  if (called === null && client === null) return null;
+  return Math.max(called ?? 0, client ?? 0);
+}
 
 /** What reads a connection's own mailbox (the read-only protocol-1 pull of a connection not bound yet). */
 export interface ConnectionInboundHooks {
@@ -90,6 +124,16 @@ export interface ConnectionServiceDeps {
    * swap is finished by the directory's replace, never by the local chain, so this service leaves it alone.
    */
   directoryManaged?: (agentId: string) => boolean;
+  /**
+   * Queue the account directory's probe to an agent's current connection (AgentLifecycle.probe): the automatic test
+   * message for a connection already bound to agent threads. Without it, a bound connection gets none.
+   */
+  directoryProbe?: (agentId: string) => Promise<unknown>;
+  /**
+   * A swap target's remote connection was just created (switchConnection). The composition starts the directory's
+   * replace from here when the agent has no live connection to protect. Called synchronously; must not throw.
+   */
+  onSwitchCreated?: (agentId: string, connectionId: string) => void;
   now: () => Date;
   sleep: (ms: number) => Promise<void>;
   logger: LoggerLike;
@@ -108,6 +152,9 @@ export class ConnectionService {
   private readonly pairings = new Map<string, { payload: PairingPayload; expiresAtMs: number }>();
   private readonly chains = new Map<string, Promise<void>>();
   private revokeRetriesRunning = false;
+  /** Directory probes in flight, and when one last failed, per connection (in memory: a restart may try again). */
+  private readonly directoryProbesInFlight = new Set<string>();
+  private readonly directoryProbeFailedAt = new Map<string, number>();
 
   constructor(private readonly deps: ConnectionServiceDeps) {}
 
@@ -316,16 +363,17 @@ export class ConnectionService {
    * The vendor just paired with (or confirmed the pairing of) a connection, as a read of its mailbox showed: send
    * the verification probe at once, so the user does not have to find "Send a test message". Only for a connection
    * of this computer that still needs its round trip and gets it from the probe: a swap target awaiting
-   * verification, or the agent's current connection while it is pending. Never for a directory mirror, a revoked,
-   * verified or bound connection, or while a probe sent in the last PROBE_WINDOW_MS is still outstanding (verify
-   * also enforces the window). Never throws; returns whether a probe was sent.
+   * verification, or the agent's current connection while it is pending. Never for a directory mirror, a revoked or
+   * verified connection, or while a probe sent in the last PROBE_WINDOW_MS is still outstanding (verify also
+   * enforces the window). A connection already bound to agent threads gets the directory's probe instead, once per
+   * pairing (see directoryProbeAfterPairing). Never throws; returns whether a probe was sent.
    */
   async probeAfterPairing(connectionId: string): Promise<boolean> {
     const row = this.deps.store.getConnectionRow(connectionId);
     if (!row || row.kind !== 'bridge' || row.state !== 'pending' || row.connect_state !== null || row.remote_id === null) return false;
-    if ((row.bind_state ?? 'unbound') !== 'unbound') return false;
     const remote = parseRemote(row.remote_json);
     if (remote.directoryMirror === true) return false;
+    if ((row.bind_state ?? 'unbound') !== 'unbound') return this.directoryProbeAfterPairing(row, remote);
     const needsRoundTrip = row.swap_state === 'awaiting_verify' || (row.is_current === 1 && row.swap_state === null);
     if (!needsRoundTrip) return false;
     const sentAt = remote[PROBE_SENT_AT_KEY];
@@ -341,6 +389,79 @@ export class ConnectionService {
       });
       return false;
     }
+  }
+
+  /**
+   * The automatic test message for this machine's own Bridge connections already bound to agent threads (a switch
+   * the directory finished before the new connection verified, or a connection bound while it was still pending):
+   * probeAfterPairing for each. The read-only pull that reports a pairing stops at the bind, so the composition
+   * calls this after each applied feed run (which brings the directory's pairing facts) and from maintenance.
+   * Never throws; returns the connections probed.
+   */
+  async probeBoundAfterPairing(): Promise<string[]> {
+    const sent: string[] = [];
+    if (!this.deps.directoryProbe) return sent;
+    for (const def of this.deps.registry.list()) {
+      if (def.kind !== 'bridge') continue;
+      for (const row of this.deps.store.listHandleRows(def.id)) {
+        if (row.is_current !== 1 || row.state !== 'pending' || (row.bind_state ?? 'unbound') !== 'bound') continue;
+        if (await this.probeAfterPairing(row.id)) sent.push(row.id);
+      }
+    }
+    return sent;
+  }
+
+  /**
+   * One directory probe (POST /agents/:id/probe) for a bound, pending, current connection of an agent in the account
+   * directory, once the vendor's app paired with it: at most once per pairing (DIRECTORY_PROBE_FOR_KEY records the
+   * pairing it was sent for, so a new pairing after a repair gets its own; pairingAlreadyProbed also counts a manual
+   * directory probe and a protocol-1 probe sent before the bind), one at a time per connection, and no
+   * sooner than DIRECTORY_PROBE_RETRY_MS after one that failed (the directory refuses while another operation runs on
+   * the agent, or while the bind has not finished). Its pickup verifies the connection through the feed.
+   */
+  private async directoryProbeAfterPairing(row: ConnectionRow, remote: Record<string, unknown>): Promise<boolean> {
+    const probe = this.deps.directoryProbe;
+    if (!probe || row.bind_state !== 'bound' || row.is_current !== 1 || row.swap_state !== null) return false;
+    if (!this.deps.directoryManaged?.(row.agent_id)) return false;
+    const pairing = latestPairingMs(remote);
+    if (pairing === null) return false;
+    if (this.pairingAlreadyProbed(remote, pairing)) return false;
+    if (this.directoryProbesInFlight.has(row.id)) return false;
+    const failedAt = this.directoryProbeFailedAt.get(row.id);
+    if (failedAt !== undefined && this.nowMs() - failedAt < DIRECTORY_PROBE_RETRY_MS) return false;
+    this.directoryProbesInFlight.add(row.id);
+    try {
+      await probe(row.agent_id);
+      this.directoryProbeFailedAt.delete(row.id);
+      await this.deps.store.patchRemote(row.id, { [DIRECTORY_PROBE_FOR_KEY]: pairing }).catch(() => undefined);
+      this.deps.logger.info('[persistent-agents] verification probe sent through the directory after pairing', { connectionId: row.id });
+      return true;
+    } catch (err) {
+      this.directoryProbeFailedAt.set(row.id, this.nowMs());
+      this.deps.logger.info('[persistent-agents] verification probe through the directory not sent', {
+        connectionId: row.id, error: err instanceof ConnectorError ? err.code ?? err.kind : err instanceof Error ? err.name : 'unknown',
+      });
+      return false;
+    } finally {
+      this.directoryProbesInFlight.delete(row.id);
+    }
+  }
+
+  /**
+   * Whether the pairing at `pairing` (epoch ms) already got its test message, so the directory probe is not sent on
+   * top of it: an automatic directory probe recorded for this pairing (DIRECTORY_PROBE_FOR_KEY), any directory probe
+   * sent at or after it (DIRECTORY_PROBE_SENT_AT_KEY, the manual one included), or a protocol-1 probe sent while
+   * the connection was not bound yet (PROBE_SENT_AT_KEY) at or after it or still inside PROBE_WINDOW_MS. A probe
+   * held back only by the window goes out on a later pass once the window closes.
+   */
+  private pairingAlreadyProbed(remote: Record<string, unknown>, pairing: number): boolean {
+    const sentFor = remote[DIRECTORY_PROBE_FOR_KEY];
+    if (typeof sentFor === 'number' && sentFor >= pairing) return true;
+    const directorySentAt = factMs(remote[DIRECTORY_PROBE_SENT_AT_KEY]);
+    if (directorySentAt !== null && directorySentAt >= pairing) return true;
+    const protocolOneSentAt = factMs(remote[PROBE_SENT_AT_KEY]);
+    if (protocolOneSentAt === null) return false;
+    return protocolOneSentAt >= pairing || this.nowMs() - protocolOneSentAt < PROBE_WINDOW_MS;
   }
 
   /**
@@ -401,6 +522,11 @@ export class ConnectionService {
     };
     const pairing = await this.connectRemote(prep.connector, req);
     this.deps.logger.info('[persistent-agents] switch started', { agentId: agent.id, connectionId });
+    try {
+      this.deps.onSwitchCreated?.(agent.id, connectionId);
+    } catch (err) {
+      this.deps.captureSeamError('persistent-agents-switch', err, { errorKind: 'switch_created_listener' });
+    }
     return { agentId: agent.id, connectionId, pairing };
   }
 

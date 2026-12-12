@@ -163,6 +163,14 @@ export function composePersistentAgents(deps: PersistentAgentsCompositionDeps): 
     });
   };
 
+  /** The automatic test message for bound connections the vendor paired with (ConnectionService decides which). */
+  const probeBound = (): void => {
+    if (!threads || !running()) return;
+    void conn().probeBoundAfterPairing().catch((err: unknown) => {
+      logger.warn('[persistent-agents] verification probe after pairing failed', { error: errorName(err) });
+    });
+  };
+
   const signInChanged = (): void => {
     if (!threads || !running()) return;
     const t = threads;
@@ -258,6 +266,8 @@ export function composePersistentAgents(deps: PersistentAgentsCompositionDeps): 
       doorbellOpen: () => wiring?.threadsDoorbell?.isOpen() === true,
       hasPendingPosts: (identity) => store.hasPendingThreadPosts(identity),
       onApplied: () => {
+        // The directory's pairing facts just arrived: a bound connection the vendor paired with gets its test message.
+        probeBound();
         outbox.kick();
         // After a server restore (a new epoch) this re-sends the delete ledger with its original bounds.
         deletes.kick();
@@ -297,6 +307,7 @@ export function composePersistentAgents(deps: PersistentAgentsCompositionDeps): 
     threads = { transport, feed, outbox, pager, directory, lifecycle, binder, deletes, management, history };
   }
 
+  const lifecycleRef: AgentLifecycle | null = threads?.lifecycle ?? null;
   connections = new ConnectionService({
     store, registry, credentials, buildHandle, budget, now, sleep, logger, captureSeamError: capture,
     pump: mirror,
@@ -304,6 +315,15 @@ export function composePersistentAgents(deps: PersistentAgentsCompositionDeps): 
     directoryManaged: (agentId) => {
       const agent = threads ? store.getAgentRow(agentId) : null;
       return agent !== null && isDirectoryAgent(agent);
+    },
+    ...(lifecycleRef !== null ? { directoryProbe: (agentId: string) => lifecycleRef.probe(agentId) } : {}),
+    // A switch of an agent in the directory with no live connection is replaced at once (AgentLifecycle).
+    onSwitchCreated: (agentId, connectionId) => {
+      const agent = threads ? store.getAgentRow(agentId) : null;
+      if (!threads || !agent || !isDirectoryAgent(agent)) return;
+      void threads.lifecycle.onSwapTargetCreated(connectionId).catch((err: unknown) => {
+        logger.warn('[persistent-agents] early replace failed', { connectionId, error: errorName(err) });
+      });
     },
   });
 
@@ -339,6 +359,7 @@ export function composePersistentAgents(deps: PersistentAgentsCompositionDeps): 
     if (threads) {
       void threads.lifecycle.runRevokeRetries().catch(() => undefined);
       void threads.lifecycle.resumePending().catch(() => undefined);
+      probeBound();
       // Deletes run while threads are switched off on the server too (the feed does not apply anything then).
       threads.deletes.kick();
     }
