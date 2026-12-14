@@ -718,17 +718,30 @@ of `cloud_account`.
 
 **Persistent-agents core** (`main/src/services/persistentAgents/`,
 `main/src/orchestrator/persistentAgents/`, migration 151: `persistent_agents`,
-`persistent_agent_connections`, `persistent_agent_events`, `persistent_agent_usage`,
-`vendor_credentials`; the agent-thread tables below). Vendor-neutral: an agent owns one current
-connection to a **connector** (`connectorContract.ts`: connect, verify, disconnect, optional repair;
-the protocol-1 `pull` and `reconcile` are kept only for connections not moved onto agent threads
-yet), registered in a composition-owned `ConnectorRegistry` (never a process singleton).
+`persistent_agent_connections`, `persistent_agent_events` and `persistent_agent_usage` (neither has
+a writer or a reader now), `vendor_credentials`; the agent-thread tables below). Vendor-neutral: an
+agent owns one current connection to a **connector** (`connectorContract.ts`: connect, disconnect
+(the remote revoke), optional control, the live verify checklist and the payload of a re-pairing),
+registered in a composition-owned `ConnectorRegistry` (never a process singleton).
 `PersistentAgentStore` (its `store/` module directory) is the sole writer of every `persistent_agent*`
 table and `vendor_credentials` (`docs/CODE-PATTERNS.md` → the persistent-agent store chokepoint);
-every timestamp it writes is ISO-8601 UTC. `ConnectionService` runs connect, verify (with an
-optional probe message), repair and the local connection swap for agents the account directory
-does not know; for a directory agent, replace, repair, disconnect and the probe go through
-`AgentLifecycle` (below). Vendor API keys go through `CredentialService` and the
+every timestamp it writes is ISO-8601 UTC.
+
+For a Bridge agent the **account directory** of cyboflow cloud is the only authority on whether
+the agent exists, its name and handle, which connection is current, that connection's state,
+pairing facts, verification and bind state. The local rows are a cache of it, written only from
+its answers and from the feed (`directoryWrites.ts` applies the connection summary as reported);
+what stays local is the thread store, the handle's uniqueness on this computer (it prefixes git
+branches), the archive flag and the in-memory pairing code. "Stale" is not stored: it is derived
+when the state is read (`shownConnectionState`, a day after the later of the last vendor call and
+the verification). `ConnectionService` creates a connection's remote object (the Bridge's v1
+create), revokes one the directory never took (the v1 revoke of an unclaimed connection), keeps
+the pairing cache (in memory, keyed by the relay connection, dropped once the agent's generation
+moves past the one the code was issued under) and, at boot, removes the local rows of a connect
+the previous process left half-made. Every user action on a connection runs inline in
+`AgentLifecycle` (below) and works the same from any computer of the account, whichever one
+created the agent; when the cloud cannot be reached or threads are unavailable it fails with an
+error, and nothing is queued locally. Vendor API keys go through `CredentialService` and the
 `services/secrets/safeStorageSecret.ts` seam (add / rotate / forget; forget is refused while a
 connection references the key). The router `cyboflow.persistentAgents` reaches the service through
 `orchestrator/persistentAgentsBridge.ts`; **mutations return result unions** (`{ ok: true, … }` or a
@@ -759,8 +772,8 @@ restored, and every bound and marker compares in write order (`compareWriteOrder
   `persistent_agent_delete_ledger`. Migration 157 copied the pre-thread `persistent_agent_messages`
   into home threads with their order frozen and dropped that table in the same file. The home thread
   of an agent created on this machine (159 stamps those from before it) counts as opened here, so its
-  records sync without the thread being viewed, as every reply was stored under protocol 1; an
-  adopted agent's thread syncs once it is opened on this machine.
+  records sync without the thread being viewed; an adopted agent's thread syncs once it is opened on
+  this machine.
 - **Display order** is decided in main, never by a clock: pre-cut-over rows (band 0) in their old
   order, then records by seq (band 1), then pending posts (band 2) in insert order; a post that
   stopped (failed, or outcome unknown after a restore) is frozen where it was. The renderer sorts by
@@ -776,15 +789,22 @@ restored, and every bound and marker compares in write order (`compareWriteOrder
   group's join record per member, all carry that act's id), `HistoryPager` (the newest page first, older pages on request, 1 MiB per
   page), `ThreadDeletes` (the delete ledger), `ThreadManagement` (create, rename, archive, turn
   limit, delete or clear; group membership, Continue and Move to thread), `HistorySettings` (the
-  account's history option, kept size and quota), `DirectorySync` (registers this machine's agents
-  in the account directory; a taken handle is stored provisional and renamed by the user; a name
-  given here before the directory has it is kept as owed (migration 160), not overwritten by the
-  feed, and sent until the directory accepts it; agents created elsewhere are adopted from the feed
-  as read-only mirrors), `AgentLifecycle` (replace,
-  repair, disconnect and probe as directory operations with a compare-and-set on the agent's
-  generation, from any machine) and `ConnectionBinder` with `LegacyInboundMirror` (a connection
-  moves onto threads by a bind; until then a read-only protocol-1 pull mirrors its replies and never
-  acknowledges, and the user's posts to it wait).
+  account's history option, kept size and quota), `DirectorySync` (renames, and registers a local
+  agent the directory does not know yet: what a connect interrupted between its create and its
+  registration left; a refusal revokes that connection and removes the local rows; a taken handle
+  is stored provisional and renamed by the user; a name given here before the directory has it is
+  kept as owed (migration 160), not overwritten by the feed, and sent until the directory accepts
+  it; agents created elsewhere are adopted from the feed), `AgentLifecycle` (every user action on a
+  connection, each directory call repeated a bounded number of times under one clientOpId with a
+  compare-and-set on the agent's generation: **connect** creates the connection, registers the agent
+  and binds it, all awaited, and returns the pairing payload only once the bind answered done (a
+  registration that was refused revokes the new connection); **reconnect**, only while the current
+  connection is revoked or absent, creates a connection and replaces at once; **New pairing code**
+  is the directory's repair; **Send a test message** is the directory's probe; **disconnect** is the
+  directory's disconnect, awaited) and `ConnectionBinder` (after each applied feed run and at start,
+  binds every directory agent of the account whose current connection is live and not bound,
+  whichever computer created it; until then posts to its home thread wait). The desktop sends no
+  automatic test message: cyboflow cloud sends one once the vendor has paired.
 - **Every asynchronous result is pinned** to the identity read when its work started
   (`ThreadsCallOptions.expectIdentity`) and the store applies it only if the feed cursor, epoch or
   resume position it was requested under still holds; a result from another account or epoch
@@ -822,8 +842,9 @@ restored, and every bound and marker compares in write order (`compareWriteOrder
 
 **Bridge connector** (`main/src/services/persistentAgents/connectors/bridge/`). Connects agents
 that cannot be called directly: the vendor's client talks to the cyboflow Bridge (an MCP URL plus
-a pairing code, or an HTTP base plus a one-time token). Connection create, list, pairing and the
-protocol-1 revoke stay on `/bridge/v1`; everything about threads goes through `ThreadsRelayClient`
+a pairing code, or an HTTP base plus a one-time token). The only protocol-1 calls left are the
+connection create (`POST /bridge/v1/connections`) and the v1 revoke of a connection the account
+directory never took; everything else goes through `ThreadsRelayClient`
 (`threadsClient.ts`), the `ThreadsTransport` the thread workers depend on, on the same request
 pipeline (gate, device token per request, safe origin, the device-wide request budget of 100/min,
 size cap, error classification). Reading the state, switching the history option off and deletes
@@ -831,9 +852,9 @@ pass a closed entitlement gate. An optional account-wide doorbell WebSocket (`/b
 only brings feed reads forward; everything works without it. Until the cloud sign-in is unlocked
 (about 10 s after start) and for the Bridge's start delay, calls see a locked account or a stopped
 client and make no request. A 5xx or network failure is retryable (a thread-API 5xx, network or
-malformed answer never starts the offline clock); a revoked device marks the cloud account revoked; a protocol-1 call on a
-connection that was already moved onto threads answers 426 `connection_bound` and is read as "bound
-elsewhere", never as "update required". The wire contract is `shared/types/relayProtocol.ts`, the
+malformed answer never starts the offline clock); a revoked device marks the cloud account revoked; the v1 revoke of a
+connection whose bind has begun answers 426 `connection_bound` and is read as "bound elsewhere",
+never as "update required". The wire contract is `shared/types/relayProtocol.ts`, the
 only source of route names, shapes, error codes, enums and id formats; it is vendored byte-identical
 and pinned by a checksum test, and changes land in both repos the same day. `wireBridgeConnector`
 registers nothing when there is no cloud account (release builds).
