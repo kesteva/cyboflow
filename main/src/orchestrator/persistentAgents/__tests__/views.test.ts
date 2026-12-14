@@ -45,7 +45,8 @@ function lookupWith(c: Partial<ViewConnector> = {}): ConnectorLookup {
   return (id) => (id === 'bridge' ? connector : undefined);
 }
 const none: ConnectorLookup = () => undefined;
-const ctx = (lookup: ConnectorLookup) => ({ lookup, agent, credentials: new Map() });
+const NOW_MS = Date.parse(NOW);
+const ctx = (lookup: ConnectorLookup) => ({ lookup, agent, credentials: new Map(), nowMs: NOW_MS });
 
 describe('buildConnectionView', () => {
   it('reads endpoints and pairedClient (epoch ms → ISO) from remote_json', () => {
@@ -107,6 +108,18 @@ describe('buildConnectionView', () => {
     expect(v.state).toBe('revoked');
     expect(v.capabilities.descriptorVersion).toBe(0);
   });
+  it('a verified Bridge connection shows stale once a day passed since its last vendor call and its verification', () => {
+    const day = 24 * 3_600_000;
+    const at = (ms: number): string => new Date(NOW_MS - ms).toISOString();
+    const shown = (over: Partial<ConnectionRow>): string => buildConnectionView(connRow(over), ctx(none)).state;
+    expect(shown({ state: 'verified', verified_at: at(day + 1), last_seen_at: at(day - 1) })).toBe('verified');
+    expect(shown({ state: 'verified', verified_at: at(day + 1), last_seen_at: at(day + 1) })).toBe('stale');
+    expect(shown({ state: 'verified', verified_at: at(day + 1), last_seen_at: null })).toBe('stale');
+    // The directory said stale, and its last vendor call is newer than that: verified again.
+    expect(shown({ state: 'stale', verified_at: at(2 * day), last_seen_at: at(1_000) })).toBe('verified');
+    expect(shown({ state: 'pending', verified_at: null, last_seen_at: at(2 * day) })).toBe('pending');
+    expect(shown({ state: 'verified', verified_at: null, last_seen_at: null })).toBe('verified');
+  });
 });
 
 describe('buildAgentView', () => {
@@ -114,7 +127,7 @@ describe('buildAgentView', () => {
     const retired = connRow({ id: 'c0', is_current: 0, state: 'revoked', remote_revoke_state: 'gave_up', remote_revoke_attempts: 20, remote_revoke_error: 'x' });
     const v = buildAgentView({
       agent, connections: { current: connRow(), retired: [retired] },
-      unreadCount: 2, lastMessageAt: null, credentials: new Map(),
+      unreadCount: 2, lastMessageAt: null, credentials: new Map(), nowMs: NOW_MS,
     }, lookupWith());
     expect(v.retiredConnections).toEqual([{ connectionId: 'c0', connectorDisplayName: 'cyboflow Bridge', remoteRevoke: { state: 'gave_up', attempts: 20, lastError: 'x' } }]);
     expect(v.unreadCount).toBe(2);
@@ -123,7 +136,7 @@ describe('buildAgentView', () => {
   it('registration and adopted: a handle conflict (either kind) and an agent adopted from another computer', () => {
     const view = (over: Partial<AgentRow>): AgentView => buildAgentView({
       agent: { ...agent, ...over }, connections: { current: connRow(), retired: [] },
-      unreadCount: 0, lastMessageAt: null, credentials: new Map(),
+      unreadCount: 0, lastMessageAt: null, credentials: new Map(), nowMs: NOW_MS,
     }, lookupWith());
     expect(view({})).toMatchObject({ registration: 'ok', accountHandle: null, adopted: false });
     expect(view({ directory_state: 'registered', relay_handle: agent.handle })).toMatchObject({ registration: 'ok', accountHandle: agent.handle, adopted: false });

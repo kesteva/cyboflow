@@ -11,6 +11,7 @@ import {
   PERSISTENT_AGENT_MAX_MESSAGE_BYTES,
   PERSISTENT_AGENT_PAIRING_TTL_MS,
   PERSISTENT_AGENT_VENDORS,
+  shownConnectionState,
   type BridgeTransport,
   type ConnectionState,
   type ConnectorAvailability,
@@ -262,6 +263,29 @@ describe('formatLastSeen', () => {
   it('clamps negative ages and returns empty for invalid input', () => {
     expect(formatLastSeen('2026-10-01T13:00:00.000Z', at)).toBe('just now');
     expect(formatLastSeen('not a date', at)).toBe('');
+  });
+});
+
+describe('shownConnectionState', () => {
+  const day = 24 * 3_600_000;
+  const t = Date.parse('2026-12-14T12:00:00.000Z');
+  const ago = (ms: number): string => new Date(t - ms).toISOString();
+  const shown = (over: Partial<HealthInput>): ConnectionState => shownConnectionState({ ...health({}), ...over }, t);
+
+  it('a Bridge connection reported verified or stale is stale a day after the later of its last call and its verification', () => {
+    expect(shown({ state: 'verified', lastSeenAt: ago(day - 1), verifiedAt: ago(3 * day) })).toBe('verified');
+    expect(shown({ state: 'verified', lastSeenAt: ago(day + 1), verifiedAt: ago(day + 2) })).toBe('stale');
+    expect(shown({ state: 'stale', lastSeenAt: null, verifiedAt: ago(60_000) })).toBe('verified');
+    expect(shown({ state: 'stale', lastSeenAt: ago(2 * day), verifiedAt: null })).toBe('stale');
+  });
+
+  it('other states, a native connection, and a connection with neither time are shown as reported', () => {
+    for (const state of ['pending', 'revoked', 'auth_failed'] as const) {
+      expect(shown({ state, lastSeenAt: ago(5 * day), verifiedAt: ago(5 * day) })).toBe(state);
+    }
+    expect(shown({ kind: 'native', vendor: 'anthropic-cma', state: 'verified', lastSeenAt: ago(5 * day) })).toBe('verified');
+    expect(shown({ state: 'verified', lastSeenAt: null, verifiedAt: null })).toBe('verified');
+    expect(shown({ state: 'stale', lastSeenAt: null, verifiedAt: null })).toBe('stale');
   });
 });
 

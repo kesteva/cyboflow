@@ -1,33 +1,18 @@
 /**
- * ConnectionBinder — the per-connection cut-over to agent threads, from this machine's side.
+ * ConnectionBinder — finishes the cut-over of an agent's connection to agent threads, from this machine's side.
  *
  * For every agent of the signed-in account that the directory knows and whose current connection is live and not
  * bound yet, whichever computer created it (a connect whose bind did not finish, on this computer or another):
- *  1. Every ambiguous pre-thread send of the agent (one whose outcome was unknown when the build switched to
- *     threads) is settled first. One older than the mailbox's 7-day retention is shown failed with Resend without
- *     asking the relay (the reconcile re-posts what it checks, which past the dedupe window could deliver twice).
- *     A younger one goes through the existing protocol-1 reconcile on the connection that carried it: found on
- *     the mailbox → awaiting import (the bind imports it and the import matches the row); still unknown (or its
- *     connection cannot be asked) → re-posted under its old id. A reconcile that fails transiently leaves the
- *     agent for the next run, so a send is never re-posted while it could still be found.
- *  2. Then POST /agents/:id/bind, named by a clientOpId derived from the agent and the connection (a repeat after
- *     a lost answer resumes the same bind). 'done' records the connection bound, 'running' importing (the feed
- *     reports bound later). A generation conflict takes the reported generation and tries once more.
- *
- * A 426 connection_bound from the reconcile means the connection was bound elsewhere: it is recorded importing,
- * its unknown sends are settled as unresolved, and the bind call (which resumes or answers 'done') still runs.
+ * POST /agents/:id/bind, named by a clientOpId derived from the agent and the connection (a repeat after a lost answer
+ * resumes the same bind). 'done' records the connection bound, 'running' importing (the feed reports bound later). A
+ * generation conflict takes the reported generation and tries once more.
  *
  * Runs at start, on sign-in, and after each applied feed run (an agent that came in unbound, threads enabled);
  * one run at a time, a call during a run causes one more run. A failing agent backs off (threadsBackoffMs) so the
  * feed's cadence does not turn into a request loop. Every call is pinned to the identity the run started under.
  */
 import type { LoggerLike } from '../../../orchestrator/types';
-import { LIVE_RETENTION_MS } from '../../../../../shared/types/relayProtocol';
 import type { BindCandidate, PersistentAgentStore } from '../../../orchestrator/persistentAgents/persistentAgentStore';
-import { parseLinks, type ThreadMessageRow } from '../../../orchestrator/persistentAgents/rows';
-import type { ReconcileItem, ReconcileResult } from '../connectorContract';
-import { ConnectorError } from '../connectorErrors';
-import { isConnectionBound } from '../legacyInboundMirror';
 import {
   THREADS_ERROR_CODES as CODE,
   THREADS_IDENTITY_CHANGED_CODE,
@@ -46,22 +31,12 @@ import {
 } from './threadsWork';
 
 export type ConnectionBinderStore = Pick<
-  PersistentAgentStore,
-  | 'listBindCandidates' | 'listLegacyAmbiguous' | 'settleLegacyAmbiguous' | 'recordConnectionBindState'
-  | 'recordAgentGeneration' | 'getConnectionRow'
+  PersistentAgentStore, 'listBindCandidates' | 'recordConnectionBindState' | 'recordAgentGeneration'
 >;
-
-/**
- * The protocol-1 reconcile of a connection (ConnectionService / the connector's reconcile): resolves with one
- * result per item, or rejects (a ConnectorError: 426 connection_bound, retryable, paused, …). Null when the
- * connection cannot be asked at all (no connector, revoked, not this machine's).
- */
-export type LegacyReconcile = (connectionId: string, items: ReconcileItem[]) => Promise<ReconcileResult[]> | null;
 
 export interface ConnectionBinderDeps {
   store: ConnectionBinderStore;
   transport: ThreadsTransport;
-  reconcile: LegacyReconcile;
   isRunning(): boolean;
   isThreadsKilled(): boolean;
   now(): Date;
@@ -144,8 +119,6 @@ export class ConnectionBinder {
   }
 
   private async bindOne(identity: ThreadsTransportIdentity, c: BindCandidate): Promise<BindOne> {
-    if (!(await this.settleAmbiguous(c))) return 'waiting';
-    if (!stillSignedInAs(this.deps.transport, identity)) return { stop: 'identity_changed' };
     let generation = c.generation;
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
@@ -191,64 +164,5 @@ export class ConnectionBinder {
       }
     }
     return 'waiting';
-  }
-
-  /**
-   * Settle the agent's ambiguous pre-thread sends (step 1). Returns false when a reconcile failed transiently:
-   * the agent is left for the next run.
-   */
-  private async settleAmbiguous(c: BindCandidate): Promise<boolean> {
-    const rows = this.deps.store.listLegacyAmbiguous(c.agentId);
-    if (rows.length === 0) return true;
-    const byConnection = new Map<string, ThreadMessageRow[]>();
-    const orphans: ThreadMessageRow[] = [];
-    const now = this.deps.now().getTime();
-    for (const r of rows) {
-      // Older than the mailbox's dedupe window: it is shown failed with Resend and the relay is not asked. The
-      // protocol-1 reconcile re-posts what it checks, and past that window a re-post could deliver it twice.
-      const created = Date.parse(r.created_at);
-      if (!Number.isFinite(created) || now - created >= LIVE_RETENTION_MS) {
-        orphans.push(r);
-        continue;
-      }
-      const conn = r.legacy_connection_id !== null ? this.deps.store.getConnectionRow(r.legacy_connection_id) : null;
-      if (!conn || conn.state === 'revoked' || conn.remote_id === null) orphans.push(r);
-      else byConnection.set(conn.id, [...(byConnection.get(conn.id) ?? []), r]);
-    }
-    for (const [connectionId, group] of byConnection) {
-      const items: ReconcileItem[] = group.map((r) => ({
-        messageId: r.id, contentHash: '', createdAt: r.created_at, body: r.body, links: parseLinks(r.links_json),
-        kind: r.legacy_kind === 'brief' ? 'brief' : 'text',
-      }));
-      const call = this.deps.reconcile(connectionId, items);
-      if (call === null) {
-        orphans.push(...group);
-        continue;
-      }
-      let results: ReconcileResult[];
-      try {
-        results = await call;
-      } catch (err) {
-        if (isConnectionBound(err)) {
-          await this.deps.store.recordConnectionBindState(connectionId, 'importing');
-          orphans.push(...group);
-          continue;
-        }
-        const kind = err instanceof ConnectorError ? err.kind : 'unexpected';
-        this.deps.logger.info('[persistent-agents] reconcile before the bind will be retried', { agentId: c.agentId, kind });
-        return false;
-      }
-      const found = new Map(results.map((r) => [r.messageId, r]));
-      for (const r of group) {
-        const res = found.get(r.id);
-        if (res && res.outcome === 'found') {
-          await this.deps.store.settleLegacyAmbiguous(r.id, { kind: 'found', at: res.receipt.acceptedAt });
-        } else {
-          await this.deps.store.settleLegacyAmbiguous(r.id, { kind: 'unresolved' });
-        }
-      }
-    }
-    for (const r of orphans) await this.deps.store.settleLegacyAmbiguous(r.id, { kind: 'unresolved' });
-    return true;
   }
 }

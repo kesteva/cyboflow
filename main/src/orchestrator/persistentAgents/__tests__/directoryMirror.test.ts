@@ -1,7 +1,7 @@
 /**
  * The directory's connection summary mirrored onto the local connection row (store/directoryWrites.ts,
- * mirrorConnectionSummaryInTxn) through snapshot and feed applies: state, verification evidence, pairing
- * facts, the generation, and the became-verified cue.
+ * mirrorConnectionSummaryInTxn) through snapshot and feed applies, as reported: state, verification and vendor-call
+ * times, pairing facts, bind state, and the generation.
  */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import type Database from 'better-sqlite3';
@@ -25,7 +25,7 @@ beforeEach(() => {
     `INSERT INTO persistent_agent_connections (id, agent_id, kind, connector_id, connector_version, state, capabilities_json,
        remote_id, remote_json, is_current, verified_at, created_at, updated_at)
      VALUES ('conn-1', ?, 'bridge', 'bridge', 1, 'pending', '{}', ?, ?, 1, NULL, ?, ?)`,
-  ).run(AGENT_A, RELAY_CONN, JSON.stringify({ v: 1, firstPickupAt: null }), NOW, NOW);
+  ).run(AGENT_A, RELAY_CONN, JSON.stringify({ v: 1 }), NOW, NOW);
 });
 
 afterEach(() => raw.close());
@@ -55,123 +55,60 @@ async function applyPage(c: ThreadsConnectionSummaryView, from: number, generati
 }
 
 describe('directory connection summary mirror', () => {
-  it('mirrors state, evidence times, pairing facts and bind state; reports the first verification once', async () => {
-    const first = await applySnapshot(conn({ pairCalledAt: NOW_MS - 5_000 }));
-    expect(first).toMatchObject({ applied: true, becameVerified: [] });
-    expect(JSON.parse(row().remote_json ?? '{}')).toMatchObject({ pairCalledAt: new Date(NOW_MS - 5_000).toISOString(), relayState: 'active' });
-    const verified = conn({
-      state: 'verified', verifiedAt: NOW_MS, lastPickupAt: NOW_MS, lastVendorCallAt: NOW_MS + 10, bindState: 'bound',
-      pairedClient: { name: 'Claude‮', redirectHost: 'claude.ai', pairedAt: NOW_MS - 1 },
+  it('mirrors state, verification and vendor-call times, pairing facts and bind state as reported', async () => {
+    expect(await applySnapshot(conn({ pairCalledAt: NOW_MS - 5_000 }))).toMatchObject({ applied: true });
+    expect(JSON.parse(row().remote_json ?? '{}')).toMatchObject({
+      pairCalledAt: new Date(NOW_MS - 5_000).toISOString(), lastPickupAt: null, lastVendorCallAt: null, relayState: 'active',
     });
-    expect(await applyPage(verified, 1)).toMatchObject({ applied: true, becameVerified: ['conn-1'] });
+    await applyPage(conn({
+      state: 'verified', verifiedAt: NOW_MS, lastPickupAt: NOW_MS, lastVendorCallAt: NOW_MS + 10, bindState: 'bound',
+      pairedClient: { name: 'Claude\u202e', redirectHost: 'claude.ai', pairedAt: NOW_MS - 1 },
+    }), 1);
     const r = row();
     expect(r.state).toBe('verified');
     expect(r.verified_at).toBe(new Date(NOW_MS).toISOString());
     expect(r.last_seen_at).toBe(new Date(NOW_MS + 10).toISOString());
     expect(r.bind_state).toBe('bound');
-    const remote = JSON.parse(r.remote_json ?? '{}');
-    expect(remote.pairedClient).toEqual({ name: 'Claude', redirectHost: 'claude.ai', pairedAt: NOW_MS - 1 });
-    expect(remote.firstPickupAt).toBe(new Date(NOW_MS).toISOString());
-    // Already verified: no second cue.
-    expect(await applyPage(verified, 2)).toMatchObject({ becameVerified: [] });
+    expect(JSON.parse(r.remote_json ?? '{}')).toMatchObject({
+      pairedClient: { name: 'Claude', redirectHost: 'claude.ai', pairedAt: NOW_MS - 1 },
+      lastPickupAt: new Date(NOW_MS).toISOString(), lastVendorCallAt: new Date(NOW_MS + 10).toISOString(),
+    });
   });
 
-  it('never moves evidence times back, keeps a revoked row revoked, and skips a malformed paired client', async () => {
-    await applySnapshot(conn({ state: 'verified', verifiedAt: NOW_MS, lastVendorCallAt: NOW_MS }));
-    await applyPage(conn({ state: 'stale', verifiedAt: NOW_MS - 50_000, lastVendorCallAt: NOW_MS - 50_000,
+  it('takes every report as given: earlier times and nulls, a lower bind state, over a revoked row; a malformed paired client is skipped', async () => {
+    await applySnapshot(conn({ state: 'verified', verifiedAt: NOW_MS, lastVendorCallAt: NOW_MS, lastPickupAt: NOW_MS, bindState: 'bound' }));
+    await applyPage(conn({ state: 'stale', verifiedAt: NOW_MS - 50_000, lastVendorCallAt: NOW_MS - 50_000, bindState: 'importing',
       pairedClient: { name: 'x', redirectHost: 'bad host/with spaces', pairedAt: 1 } }), 1);
-    expect(row().state).toBe('stale');
-    expect(row().verified_at).toBe(new Date(NOW_MS).toISOString());
-    expect(row().last_seen_at).toBe(new Date(NOW_MS).toISOString());
-    // The malformed report is skipped: the value the directory last reported validly (none) stays.
-    expect(JSON.parse(row().remote_json ?? '{}').pairedClient).toBeNull();
+    expect(row()).toMatchObject({
+      state: 'stale', verified_at: new Date(NOW_MS - 50_000).toISOString(), last_seen_at: new Date(NOW_MS - 50_000).toISOString(),
+      bind_state: 'importing',
+    });
+    expect(JSON.parse(row().remote_json ?? '{}')).toMatchObject({ pairedClient: null, lastPickupAt: null });
+    // A re-pair (here or elsewhere) is the directory's pending with no verification.
+    await applyPage(conn({ state: 'pending', bindState: 'bound' }), 2, 2);
+    expect(row()).toMatchObject({ state: 'pending', verified_at: null, last_seen_at: null });
+    // A row revoked here follows the directory, which still has the connection.
     raw.prepare(`UPDATE persistent_agent_connections SET state = 'revoked' WHERE id = 'conn-1'`).run();
-    expect(await applyPage(conn({ state: 'verified' }), 2)).toMatchObject({ becameVerified: [] });
+    await applyPage(conn({ state: 'verified', verifiedAt: NOW_MS, bindState: 'bound' }), 3, 2);
+    expect(row().state).toBe('verified');
+    expect(JSON.parse(row().remote_json ?? '{}').relayState).toBe('active');
+    await applyPage(conn({ state: 'revoked', bindState: 'bound' }), 4, 2);
     expect(row().state).toBe('revoked');
+    expect(JSON.parse(row().remote_json ?? '{}').relayState).toBe('revoked');
   });
 
-  describe('a directory pending report over a local verification', () => {
-    const setLocal = (state: string, bindState: string | null): void => {
-      raw.prepare(`UPDATE persistent_agent_connections SET state = ?, verified_at = ?, bind_state = ? WHERE id = 'conn-1'`)
-        .run(state, new Date(NOW_MS - 1_000).toISOString(), bindState);
-    };
-
-    it('unbound: a local verified or stale row is kept (the directory has no evidence for it)', async () => {
-      setLocal('verified', null);
-      expect(await applySnapshot(conn({ state: 'pending', bindState: 'unbound', lastVendorCallAt: NOW_MS }))).toMatchObject({
-        applied: true, becameVerified: [],
-      });
-      expect(row().state).toBe('verified');
-      expect(row().verified_at).toBe(new Date(NOW_MS - 1_000).toISOString());
-      // The rest of the summary is still mirrored.
-      expect(row().last_seen_at).toBe(new Date(NOW_MS).toISOString());
-      expect(row().bind_state).toBe('unbound');
-      setLocal('stale', 'unbound');
-      await applyPage(conn({ state: 'pending', bindState: 'importing' }), 1);
-      expect(row().state).toBe('stale');
-      expect(row().bind_state).toBe('importing');
-    });
-
-    it('bound: the directory pending report is applied', async () => {
-      setLocal('verified', null);
-      await applySnapshot(conn({ state: 'pending', bindState: 'bound' }));
-      expect(row().state).toBe('pending');
-      // Bound on this machine's own record while the report still says unbound: the directory is authoritative too.
-      setLocal('stale', 'bound');
-      await applyPage(conn({ state: 'pending', bindState: 'unbound' }), 1);
-      expect(row().state).toBe('pending');
-      // That report (written before the bind completed) does not lower the bind record, so a later pending report
-      // is still applied over a verified row.
-      expect(row().bind_state).toBe('bound');
-      raw.prepare(`UPDATE persistent_agent_connections SET state = 'verified' WHERE id = 'conn-1'`).run();
-      await applyPage(conn({ state: 'pending', bindState: 'unbound' }), 2);
-      expect(row().state).toBe('pending');
-      expect(row().bind_state).toBe('bound');
-    });
-
-    it('unbound: a re-pair made elsewhere (pending under a higher generation) is applied', async () => {
-      setLocal('verified', null);
-      await applySnapshot(conn({ state: 'pending', bindState: 'unbound' }), 2);
-      expect(row().state).toBe('pending');
-      expect(store.getAgentRow(AGENT_A)?.relay_generation).toBe(2);
-      // Verified again from the mailbox at that generation: a pending report at the same generation keeps it.
-      setLocal('verified', null);
-      await applyPage(conn({ state: 'pending', bindState: 'unbound' }), 1, 2);
-      expect(row().state).toBe('verified');
-      // This machine's own repair raised the generation first: its report is not another computer's change.
-      raw.prepare(`UPDATE persistent_agents SET relay_generation = 3 WHERE id = ?`).run(AGENT_A);
-      await applyPage(conn({ state: 'pending', bindState: 'unbound' }), 2, 3);
-      expect(row().state).toBe('verified');
-      // A re-pair elsewhere arriving through a feed page is applied too.
-      await applyPage(conn({ state: 'pending', bindState: 'unbound' }), 3, 4);
-      expect(row().state).toBe('pending');
-      // A higher generation that reports the connection verified does not lower it.
-      setLocal('verified', null);
-      await applyPage(conn({ state: 'verified', verifiedAt: NOW_MS, bindState: 'unbound' }), 4, 5);
-      expect(row().state).toBe('verified');
-    });
-
-    it('unbound: a directory verified or stale report is still applied, and pending stays pending', async () => {
-      await applySnapshot(conn({ state: 'pending', bindState: 'unbound' }));
-      expect(row().state).toBe('pending');
-      setLocal('verified', null);
-      await applyPage(conn({ state: 'stale', bindState: 'unbound' }), 1);
-      expect(row().state).toBe('stale');
-      await applyPage(conn({ state: 'verified', verifiedAt: NOW_MS, bindState: 'unbound' }), 2);
-      expect(row().state).toBe('verified');
-      // A local pending row becomes verified from an unbound report, with the cue.
-      setLocal('pending', null);
-      expect(await applyPage(conn({ state: 'verified', verifiedAt: NOW_MS, bindState: 'unbound' }), 3)).toMatchObject({
-        becameVerified: ['conn-1'],
-      });
-      expect(row().state).toBe('verified');
-    });
-
-    it('unbound: a revoked report still revokes a verified row', async () => {
-      setLocal('verified', null);
-      await applySnapshot(conn({ state: 'revoked', bindState: 'unbound' }));
-      expect(row().state).toBe('revoked');
-    });
+  it('while a replace runs, the summary of the old connection changes nothing on the new current row', async () => {
+    raw.prepare(`UPDATE persistent_agent_connections SET is_current = 0, state = 'revoked' WHERE id = 'conn-1'`).run();
+    raw.prepare(
+      `INSERT INTO persistent_agent_connections (id, agent_id, kind, connector_id, connector_version, state, capabilities_json,
+         remote_id, remote_json, is_current, created_at, updated_at)
+       VALUES ('conn-2', ?, 'bridge', 'bridge', 1, 'pending', '{}', 'c_relay_2', '{}', 1, ?, ?)`,
+    ).run(AGENT_A, NOW, NOW);
+    await store.applyThreadsSnapshot(IDENTITY, snapshot(1, 1, {
+      agents: [directoryAgent(AGENT_A, { generation: 2, operation: 'replace', connection: conn({ state: 'verified', verifiedAt: NOW_MS }) })],
+    }), { cursor: null });
+    expect(store.getConnectionRow('conn-1')).toMatchObject({ state: 'revoked', is_current: 0, verified_at: null });
+    expect(store.getConnectionRow('conn-2')).toMatchObject({ state: 'pending', is_current: 1 });
   });
 
   it('records the directory generation and never lowers it', async () => {

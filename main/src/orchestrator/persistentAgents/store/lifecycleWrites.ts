@@ -85,21 +85,21 @@ export function recordAgentGeneration(core: StoreCore, agentId: string, generati
 }
 
 /**
- * The directory re-paired the connection under a new generation: the row is pending again with its pairing
- * facts cleared (a new pairing code was issued at `issuedAt`), and the agent takes the generation.
+ * The directory re-paired the connection under a new generation (its answer): the row is pending again, unverified,
+ * with the previous pairing's facts cleared as the directory clears them, and the agent takes the generation.
  */
-export function recordThreadsRepair(core: StoreCore, connectionId: string, generation: number, issuedAt: string): Promise<void> {
+export function recordThreadsRepair(core: StoreCore, connectionId: string, generation: number): Promise<void> {
   return core.write(queueKeyForConnection(core, connectionId), () => {
     const now = core.iso();
     const row = getConnectionRow(core, connectionId);
     if (!row) return { result: undefined, emits: [] };
     core.stmt(
       `UPDATE persistent_agent_connections
-          SET state = CASE WHEN state = 'revoked' THEN state ELSE 'pending' END, remote_json = ?, error_kind = NULL,
-              last_error = NULL, updated_at = ?
+          SET state = CASE WHEN state = 'revoked' THEN state ELSE 'pending' END, verified_at = NULL, remote_json = ?,
+              error_kind = NULL, last_error = NULL, updated_at = ?
         WHERE id = ?`,
     ).run(
-      mergeRemoteJson(row.remote_json, { pairedClient: null, pairCalledAt: null, firstPickupAt: null, pairingIssuedAt: issuedAt }),
+      mergeRemoteJson(row.remote_json, { pairedClient: null, pairCalledAt: null, lastPickupAt: null }),
       now, connectionId,
     );
     raiseGenerationInTxn(core, row.agent_id, generation, now);

@@ -400,28 +400,6 @@ describe('composePersistentAgents', () => {
     expect(b.registry.list().map((d) => d.id)).toEqual(['claude-managed-agents']);
   });
 
-  it('ctx.listHandles returns live current/swap rows of one connector only', () => {
-    compose();
-    const ins = (sql: string, ...p: unknown[]): void => { raw.prepare(sql).run(...p); };
-    const caps = JSON.stringify({ descriptor: BRIDGE_DESCRIPTOR, descriptorVersion: 1, observed: {} });
-    ins(`INSERT INTO persistent_agents (id, handle, display_name, vendor, created_at, updated_at) VALUES ('a1', 'a1', 'A', 'other', ?, ?)`, NOW, NOW);
-    ins(`INSERT INTO persistent_agents (id, handle, display_name, vendor, archived_at, created_at, updated_at) VALUES ('a2', 'a2', 'B', 'other', ?, ?, ?)`, NOW, NOW, NOW);
-    ins(`INSERT INTO persistent_agents (id, handle, display_name, vendor, created_at, updated_at) VALUES ('a3', 'a3', 'C', 'other', ?, ?)`, NOW, NOW);
-    const conn = (id: string, agent: string, extra: { state?: string; current?: number; swap?: string | null; connect?: string | null; connector?: string }): void => {
-      ins(`INSERT INTO persistent_agent_connections (id, agent_id, kind, connector_id, connector_version, state, capabilities_json, is_current, swap_state, connect_state, created_at, updated_at)
-           VALUES (?, ?, 'bridge', ?, 1, ?, ?, ?, ?, ?, ?, ?)`,
-      id, agent, extra.connector ?? 'bridge', extra.state ?? 'verified', caps, extra.current ?? 0, extra.swap ?? null, extra.connect ?? null, NOW, NOW);
-    };
-    conn('live', 'a1', { current: 1 });
-    conn('swap', 'a1', { swap: 'awaiting_verify' });
-    conn('revoked', 'a1', {});
-    conn('archived', 'a2', { current: 1 });
-    conn('creating', 'a3', { current: 1, connect: 'creating_remote' });
-    conn('otherConnector', 'a3', { swap: 'awaiting_verify', connector: 'other-one' });
-    raw.prepare(`UPDATE persistent_agent_connections SET state = 'revoked' WHERE id = 'revoked'`).run();
-    expect(ctxSeen?.listHandles('bridge').map((h) => h.connectionId).sort()).toEqual(['live', 'swap']);
-  });
-
   it('ctx.notifyAvailabilityChanged emits a connection change for every agent', () => {
     compose();
     const events: PersistentAgentsChangedEvent[] = [];
@@ -432,15 +410,4 @@ describe('composePersistentAgents', () => {
     expect(events).toEqual([{ kind: 'connection', agentId: null }]);
   });
 
-  it('ctx.onConnectionsChanged fires for agents/connection changes only and unsubscribes', () => {
-    compose();
-    const listener = vi.fn();
-    const off = ctxSeen?.onConnectionsChanged(listener);
-    persistentAgentEvents.emit(PERSISTENT_AGENTS_CHANNEL, { kind: 'connection', agentId: 'x' });
-    persistentAgentEvents.emit(PERSISTENT_AGENTS_CHANNEL, { kind: 'unread', agentId: 'x' });
-    persistentAgentEvents.emit(PERSISTENT_AGENTS_CHANNEL, { kind: 'agents', agentId: null });
-    off?.();
-    persistentAgentEvents.emit(PERSISTENT_AGENTS_CHANNEL, { kind: 'agents', agentId: null });
-    expect(listener).toHaveBeenCalledTimes(2);
-  });
 });

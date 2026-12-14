@@ -30,7 +30,7 @@ describe('bridge architecture', () => {
   it('has production files to check', () => {
     expect(productionFiles.map((f) => basename(f)).sort()).toEqual([
       'bridgeConnector.ts', 'bridgeRemote.ts', 'bridgeRuntime.ts', 'constants.ts', 'copy.ts', 'descriptor.ts',
-      'doorbell.ts', 'doorbellSocket.ts', 'inboundMapper.ts', 'index.ts', 'instructionBrief.ts', 'relayClient.ts',
+      'doorbell.ts', 'doorbellSocket.ts', 'index.ts', 'instructionBrief.ts', 'relayClient.ts',
       'relayErrors.ts', 'requestBudget.ts', 'threadsClient.ts', 'threadsGuards.ts', 'types.ts',
     ]);
   });

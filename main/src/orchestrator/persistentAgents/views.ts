@@ -7,6 +7,7 @@
 import {
   REVOKE_SURFACE_AFTER,
   THREAD_BAND_LEGACY,
+  shownConnectionState,
   THREAD_BAND_PENDING,
   THREAD_BAND_SEQUENCED,
   threadOrderKey,
@@ -131,6 +132,8 @@ export interface ConnectionViewContext {
   lookup: ConnectorLookup;
   agent: AgentRow;
   credentials: ReadonlyMap<string, CredentialRow>;
+  /** When the view is read (epoch ms): the shown state is derived for it (shownConnectionState). */
+  nowMs: number;
 }
 
 /** The handle for availability(h)/describeFacts(h). */
@@ -175,7 +178,10 @@ export function buildConnectionView(conn: ConnectionRow, ctx: ConnectionViewCont
     connectorVersion: conn.connector_version,
     connectorDisplayName: connector ? connector.definition.displayName : CONNECTOR_DISABLED_COPY,
     transport: toTransport(conn.transport),
-    state: toConnectionState(conn.state),
+    state: shownConnectionState({
+      kind: toConnectorKind(conn.kind), state: toConnectionState(conn.state), lastSeenAt: conn.last_seen_at,
+      verifiedAt: conn.verified_at,
+    }, ctx.nowMs),
     isCurrent: conn.is_current === 1,
     lastSeenAt: conn.last_seen_at,
     verifiedAt: conn.verified_at,
@@ -208,10 +214,12 @@ export interface AgentViewInput {
   unreadCount: number;
   lastMessageAt: string | null;
   credentials: ReadonlyMap<string, CredentialRow>;
+  /** When the view is read (epoch ms). */
+  nowMs: number;
 }
 
 export function buildAgentView(input: AgentViewInput, lookup: ConnectorLookup): AgentView {
-  const ctx: ConnectionViewContext = { lookup, agent: input.agent, credentials: input.credentials };
+  const ctx: ConnectionViewContext = { lookup, agent: input.agent, credentials: input.credentials, nowMs: input.nowMs };
   const { current, retired } = input.connections;
   const retiredConnections: RetiredConnectionView[] = [];
   for (const r of retired) {

@@ -34,8 +34,6 @@ export interface CredentialServiceDeps {
   encrypt: (plain: string) => Buffer;
   /** safeStorageSecret.decryptSecret (throws SecretsUnavailableError, or anything else when undecryptable). */
   decrypt: (cipher: Buffer) => string;
-  /** Connections reopened by a rotate (pulled once at auth_retry_at). */
-  onCredentialReopened: (connectionIds: string[]) => void;
   logger: LoggerLike;
 }
 
@@ -106,7 +104,6 @@ export class CredentialService {
     const cipher = this.deps.encrypt(secret);
     const { reopenedConnectionIds } = await this.deps.store.rotateCredential(input.id, cipher, credentialFingerprint(secret));
     this.deps.logger.info('[persistent-agents] credential rotated', { credentialId: input.id, reopened: reopenedConnectionIds.length });
-    if (reopenedConnectionIds.length > 0) this.deps.onCredentialReopened(reopenedConnectionIds);
     return this.view(input.id);
   }
 

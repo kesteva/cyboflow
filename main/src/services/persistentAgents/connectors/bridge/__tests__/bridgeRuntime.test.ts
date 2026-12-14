@@ -4,7 +4,7 @@ import type { BridgeRemoteV1 } from '../bridgeRemote';
 import { BRIDGE_COPY } from '../copy';
 import { RelayHttpError } from '../relayErrors';
 import { FakeCloud } from './fakeCloud';
-import { opts, setupBridge, type BridgeHarness, type FakeRow } from './fakeCore';
+import { connectRequest, opts, setupBridge, type BridgeHarness, type FakeRow } from './fakeCore';
 import { FakeRelay } from './fakeRelay';
 
 let h: BridgeHarness;
@@ -22,8 +22,7 @@ function seedRow(harness: BridgeHarness, over: Partial<BridgeRemoteV1> = {}, raw
   const remote: BridgeRemoteV1 = {
     v: 1, origin: 'https://cloud.test', accountId: 'acct_1', relayConnectionId: 'c_seed', transport: 'relay-mcp',
     label: null, mcpUrl: 'https://bridge.test/mcp/c_seed', httpBase: 'https://bridge.test/c/c_seed',
-    pairingIssuedAt: null, pairedClient: null, pairCalledAt: null, firstInboundAt: null, firstPickupAt: null,
-    relayState: 'active', ...over,
+    pairedClient: null, pairCalledAt: null, lastVendorCallAt: null, lastPickupAt: null, relayState: 'active', ...over,
   };
   return harness.core.addFromOutcome({
     remoteId: remote.relayConnectionId,
@@ -34,6 +33,11 @@ function seedRow(harness: BridgeHarness, over: Partial<BridgeRemoteV1> = {}, raw
     pairing: null,
     facts: [],
   });
+}
+
+/** A protocol-1 request (the create): the runtime's gate applies to it. */
+function create(): Promise<unknown> {
+  return h.bridge.relay.createConnection({ transport: 'relay-mcp' });
 }
 
 async function swallow(p: Promise<unknown>): Promise<unknown> {
@@ -52,10 +56,10 @@ describe('BridgeRuntime', () => {
     await vi.advanceTimersByTimeAsync(14_999);
     expect(h.cloud.tokenCalls).toBe(0);
     expect(h.relay.requests).toHaveLength(0);
-    expect(h.core.kickAllCount).toBe(0);
     await vi.advanceTimersByTimeAsync(1);
-    expect(h.core.kickAllCount).toBe(1);
-    expect(h.core.kicks).toContain([...h.core.rows.keys()][0]);
+    // Nothing reads or lists the connection when the delay ends either.
+    await vi.advanceTimersByTimeAsync(60 * 60_000);
+    expect(h.relay.requests).toHaveLength(0);
   });
 
   it('status derivation', () => {
@@ -80,87 +84,85 @@ describe('BridgeRuntime', () => {
     const env: NodeJS.ProcessEnv = { CYBOFLOW_DISABLE_BRIDGE: '1' };
     h = setupBridge({ env });
     expect(h.bridge.runtime.status()).toEqual({ state: 'disabled', reason: 'kill_switch' });
-    const e = await swallow(h.bridge.relay.listConnections());
+    const e = await swallow(create());
     expect(e).toBeInstanceOf(RelayHttpError);
     expect(h.relay.requests).toHaveLength(0);
     delete env.CYBOFLOW_DISABLE_BRIDGE;
-    await h.bridge.relay.listConnections();
+    await create();
     expect(h.relay.requests).toHaveLength(1);
   });
 
-  it('needs_update re-probes after 6 h and returns to ready on 200', async () => {
+  it('needs_update: the gate opens again after 6 h with no request of its own; the next request decides', async () => {
     h = setupBridge();
     h.relay.protocolRange = { min: 2, max: 2 };
-    await swallow(h.bridge.relay.listConnections());
+    await swallow(create());
     expect(h.bridge.runtime.status().state).toBe('needs_update');
-    expect((await swallow(h.bridge.relay.listConnections())) as RelayHttpError).toMatchObject({ kind: 'paused' });
+    expect((await swallow(create())) as RelayHttpError).toMatchObject({ kind: 'paused' });
     expect(h.relay.requests).toHaveLength(1);
-    h.relay.protocolRange = { min: 1, max: 1 };
     await vi.advanceTimersByTimeAsync(6 * 3_600_000 - 1);
-    expect(h.relay.requests).toHaveLength(1);
+    expect(h.bridge.runtime.status().state).toBe('needs_update');
     await vi.advanceTimersByTimeAsync(1);
-    expect(h.relay.requests).toHaveLength(2);
+    expect(h.bridge.runtime.status().state).toBe('ready');
+    expect(h.relay.requests).toHaveLength(1);
+    // Still too old: the next request closes it again.
+    await swallow(create());
+    expect(h.bridge.runtime.status().state).toBe('needs_update');
+    h.relay.protocolRange = { min: 1, max: 1 };
+    await vi.advanceTimersByTimeAsync(6 * 3_600_000);
+    await create();
     expect(h.bridge.runtime.status().state).toBe('ready');
   });
 
-  it('not_entitled re-probes after 15 min and on a cloud state change', async () => {
-    h = setupBridge();
-    h.relay.entitled = false;
-    await swallow(h.bridge.relay.listConnections());
-    expect(h.bridge.runtime.status().state).toBe('not_entitled');
-    await vi.advanceTimersByTimeAsync(15 * 60_000);
-    expect(h.relay.count(/^\/connections$/, 'GET')).toBe(2);
-    h.relay.entitled = true;
-    h.cloud.setState('needs_update');
-    await vi.advanceTimersByTimeAsync(0);
-    expect(h.relay.count(/^\/connections$/, 'GET')).toBe(3);
-    expect(h.bridge.runtime.status().state).toBe('ready');
-  });
-
-  it('not_entitled: at most one probe per 15 min while account refreshes keep succeeding every 60 s', async () => {
+  it('not_entitled: the gate opens again after 15 min, or at once when the account gains the entitlement', async () => {
     h = setupBridge();
     h.cloud.entitlements = [];
     h.relay.entitled = false;
-    await swallow(h.bridge.relay.listConnections());
+    await swallow(create());
+    expect(h.bridge.runtime.status().state).toBe('not_entitled');
     expect(h.cloud.refreshCalls).toBe(1);
-    await swallow(h.bridge.relay.listConnections());
+    await swallow(create());
     expect(h.cloud.refreshCalls).toBe(1);
-    const before = h.relay.count(/^\/connections$/, 'GET');
-    for (let i = 0; i < 15; i += 1) {
+    expect(h.relay.requests).toHaveLength(1);
+    // Account refreshes that do not grant it leave the gate closed until its wait.
+    for (let i = 0; i < 14; i += 1) {
       await vi.advanceTimersByTimeAsync(60_000);
       h.cloud.setState('ok');
     }
-    expect(h.relay.count(/^\/connections$/, 'GET') - before).toBe(1);
+    expect(h.bridge.runtime.status().state).toBe('not_entitled');
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(h.bridge.runtime.status().state).toBe('ready');
+    expect(h.relay.requests).toHaveLength(1);
+    await swallow(create());
+    expect(h.bridge.runtime.status().state).toBe('not_entitled');
     expect(h.cloud.refreshCalls).toBe(2);
     h.cloud.entitlements = ['bridge'];
     h.relay.entitled = true;
     h.cloud.setState('ok');
     await vi.advanceTimersByTimeAsync(0);
-    expect(h.relay.count(/^\/connections$/, 'GET') - before).toBe(2);
     expect(h.bridge.runtime.status().state).toBe('ready');
+    await create();
+    expect(h.relay.requests).toHaveLength(3);
   });
 
-  it('signedIn after needs_sign_in → ready + sweep requested', async () => {
+  it('signedIn after needs_sign_in → ready', async () => {
     h = setupBridge();
     seedRow(h);
     await vi.advanceTimersByTimeAsync(15_000);
-    const sweeps = h.core.kickAllCount;
     h.cloud.markRevoked('device_revoked');
     expect(h.bridge.runtime.status()).toEqual({ state: 'needs_sign_in', reason: 'device_revoked' });
     h.cloud.signIn();
     expect(h.bridge.runtime.status().state).toBe('ready');
-    expect(h.core.kickAllCount).toBe(sweeps + 1);
   });
 
   it('offline grace: 119 s of failures → ready; at 120 s → degraded/offline emitted once; success → ready', async () => {
     h = setupBridge();
     h.relay.injectAlways({}, { kind: 'network' });
-    await swallow(h.bridge.relay.listConnections());
+    await swallow(create());
     // Past the start delay first: its end announces that thread calls are callable, once.
     await vi.advanceTimersByTimeAsync(15_000);
     const notices = h.core.availabilityNotices.length;
     await vi.advanceTimersByTimeAsync(104_000);
-    await swallow(h.bridge.relay.listConnections());
+    await swallow(create());
     expect(h.bridge.runtime.status().state).toBe('ready');
     expect(h.core.availabilityNotices.length).toBe(notices);
     await vi.advanceTimersByTimeAsync(1_000);
@@ -170,7 +172,7 @@ describe('BridgeRuntime', () => {
     expect(a).toEqual({ state: 'unavailable', message: BRIDGE_COPY.offline, retryAt: null });
     expect(isConnectorCallable(a)).toBe(true);
     h.relay.clearFaults();
-    await h.bridge.relay.listConnections();
+    await create();
     expect(h.bridge.runtime.status().state).toBe('ready');
     expect(h.core.availabilityNotices.length).toBe(notices + 2);
   });
@@ -178,7 +180,7 @@ describe('BridgeRuntime', () => {
   it('rate_limited and relay_unavailable degraded reasons', async () => {
     h = setupBridge();
     h.relay.injectOnce({}, { kind: 'http', status: 429, error: 'rate_limited', retryAfterSec: 300 });
-    await swallow(h.bridge.relay.listConnections());
+    await swallow(create());
     await vi.advanceTimersByTimeAsync(120_000);
     expect(h.bridge.runtime.status()).toMatchObject({ state: 'degraded', reason: 'rate_limited' });
     const blocked = h.bridge.runtime.availability();
@@ -190,7 +192,7 @@ describe('BridgeRuntime', () => {
 
     h = setupBridge();
     h.relay.disabled = true;
-    await swallow(h.bridge.relay.listConnections());
+    await swallow(create());
     await vi.advanceTimersByTimeAsync(120_000);
     expect(h.bridge.runtime.status()).toMatchObject({ state: 'degraded', reason: 'relay_unavailable' });
   });
@@ -198,8 +200,8 @@ describe('BridgeRuntime', () => {
   it('onStatus deduped', async () => {
     h = setupBridge();
     const n = h.core.availabilityNotices.length;
-    await h.bridge.relay.listConnections();
-    await h.bridge.relay.listConnections();
+    await create();
+    await create();
     h.cloud.setState('ok');
     expect(h.core.availabilityNotices.length).toBe(n);
     h.cloud.setState('locked');
@@ -209,18 +211,16 @@ describe('BridgeRuntime', () => {
 
   it('stop() clears every timer and aborts in-flight fetches', async () => {
     h = setupBridge();
-    h.relay.entitled = false;
-    await swallow(h.bridge.relay.listConnections());
-    h.relay.entitled = true;
+    // Inside the start delay (its timer is pending), with a request left hanging.
     h.relay.injectOnce({}, { kind: 'hang' });
-    const pending = swallow(h.bridge.relay.listConnections({ probe: true }));
+    const pending = swallow(create());
     await vi.advanceTimersByTimeAsync(0);
     expect(vi.getTimerCount()).toBeGreaterThan(0);
     h.bridge.stop();
     expect(vi.getTimerCount()).toBe(0);
     expect(await pending).toMatchObject({ kind: 'network', code: 'aborted' });
     expect(h.cloud.listenerCount()).toBe(0);
-    expect((await swallow(h.bridge.relay.listConnections())) as RelayHttpError).toMatchObject({ kind: 'paused', code: 'stopped' });
+    expect((await swallow(create())) as RelayHttpError).toMatchObject({ kind: 'paused', code: 'stopped' });
   });
 
   it('availability maps every runtime state', async () => {
@@ -260,48 +260,44 @@ describe('BridgeRuntime', () => {
     h.cloud.state = 'ok';
 
     h.relay.protocolRange = { min: 2, max: 2 };
-    await swallow(h.bridge.relay.listConnections());
+    await swallow(create());
     expect(c.availability(ownH)).toEqual({ state: 'needs_update', message: BRIDGE_COPY.needs_update, retryAt: null });
     h.relay.protocolRange = { min: 1, max: 1 };
-    await h.bridge.relay.listConnections({ probe: true });
+    await vi.advanceTimersByTimeAsync(6 * 3_600_000);
+    expect(c.availability(ownH).state).toBe('ok');
 
     h.relay.entitled = false;
-    await swallow(h.bridge.relay.listConnections());
+    await swallow(create());
     expect(c.availability(ownH)).toEqual({ state: 'not_entitled', message: BRIDGE_COPY.not_entitled, retryAt: null });
     h.relay.entitled = true;
-    await h.bridge.relay.listConnections({ probe: true });
+    await vi.advanceTimersByTimeAsync(15 * 60_000);
+    expect(c.availability(ownH).state).toBe('ok');
 
     h.relay.injectOnce({}, { kind: 'http', status: 503, error: 'accounts_unavailable', retryAfterSec: 30 });
-    await swallow(h.bridge.relay.listConnections());
+    await swallow(create());
     expect(c.availability(ownH)).toEqual({
       state: 'unavailable', message: BRIDGE_COPY.relay_unavailable, retryAt: new Date(Date.now() + 30_000).toISOString(),
     });
     // A relay block is a paused refusal (attempt not counted) that still carries its wait.
-    await expect(c.pull(ownH, null, opts())).rejects.toMatchObject({
+    await expect(c.connect(connectRequest('relay-mcp'), opts())).rejects.toMatchObject({
       kind: 'paused', code: 'rate_limited', retryAfterMs: 30_000, message: BRIDGE_COPY.relay_unavailable,
     });
   });
 
-  it('locked cloud: zero requests; recovers and sweeps on stateChanged', async () => {
+  it('locked cloud: zero requests; calls go out again once it unlocks', async () => {
     const relay = new FakeRelay();
     const cloud = new FakeCloud({ fetch: relay.fetch, state: 'locked' });
     h = setupBridge({ relay, cloud });
     const row = seedRow(h);
     await vi.advanceTimersByTimeAsync(20_000);
     const handle = h.core.handle(row.connectionId);
-    await expect(h.connector.pull(handle, null, opts())).rejects.toMatchObject({ kind: 'paused', code: 'locked' });
-    await expect(h.connector.reconcile(handle, [
-      { messageId: 'm1', kind: 'text', body: 'x', links: [], contentHash: 'h', createdAt: new Date().toISOString() },
-    ], new Date().toISOString(), opts())).rejects.toMatchObject({ kind: 'paused', code: 'locked' });
-    await h.core.drain(h.connector, row.connectionId);
+    await expect(h.connector.connect(connectRequest('relay-mcp'), opts())).rejects.toMatchObject({ kind: 'paused', code: 'locked' });
+    await expect(h.connector.disconnect(handle, opts())).rejects.toMatchObject({ kind: 'paused', code: 'locked' });
     expect(relay.requests).toHaveLength(0);
     expect(cloud.tokenCalls).toBe(0);
-    expect(h.core.kickAllCount).toBe(0);
     cloud.setState('ok');
-    expect(h.core.kickAllCount).toBe(1);
-    // The seeded connection does not exist on the relay: the point is that a pull now goes out.
-    await swallow(h.core.drain(h.connector, row.connectionId));
-    expect(relay.count(/inbound/)).toBe(1);
+    await h.connector.connect(connectRequest('relay-mcp'), opts());
+    expect(relay.count(/^\/connections$/, 'POST')).toBe(1);
   });
 
   it('cloud undecryptable → availability locked with the undecryptable copy, zero requests', async () => {
@@ -311,7 +307,7 @@ describe('BridgeRuntime', () => {
     const row = seedRow(h);
     const handle = h.core.handle(row.connectionId);
     expect(h.connector.availability(handle)).toEqual({ state: 'locked', message: BRIDGE_COPY.undecryptable, retryAt: null });
-    await expect(h.connector.verify(handle, opts())).rejects.toMatchObject({ kind: 'paused', code: 'locked' });
+    await expect(h.connector.disconnect(handle, opts())).rejects.toMatchObject({ kind: 'paused', code: 'locked' });
     await vi.advanceTimersByTimeAsync(60_000);
     expect(relay.requests).toHaveLength(0);
   });

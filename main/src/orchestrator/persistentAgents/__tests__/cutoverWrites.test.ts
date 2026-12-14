@@ -1,15 +1,13 @@
 /**
- * The per-connection cut-over as the store records it: the read-only mirror of a connection's mailbox into the
- * home thread (keyed by envelope id, never twice, imports matched), its bind state, the bind candidates, the
- * settling of ambiguous pre-thread sends, and posts held back while a connection is not bound.
+ * The per-connection cut-over as the store records it: a pre-cut-over row an older build left, matched by the
+ * bind's import; the bind state, the bind candidates, and posts held back while a connection is not bound.
  */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import type Database from 'better-sqlite3';
-import { LIVE_RETENTION_MS } from '../../../../../shared/types/relayProtocol';
-import { PersistentAgentStore, CUTOVER_UNCONFIRMED_COPY } from '../persistentAgentStore';
+import { PersistentAgentStore } from '../persistentAgentStore';
 import type { ThreadsIdentity } from '../rows';
 import { BRIDGE_DESCRIPTOR } from '../../../../../shared/types/__tests__/persistentAgentsFixtures';
-import { emptyBatch, makeClock } from '../../../services/persistentAgents/__tests__/fakeConnector';
+import { makeClock } from '../../../services/persistentAgents/__tests__/fakeConnector';
 import { makeThreadsTestDb } from '../../../services/persistentAgents/__tests__/threadsFixtures';
 import { recId, recordView, snapshot, summary } from './threadWireFixtures';
 
@@ -60,51 +58,6 @@ function legacyOut(agentId: string, id: string, connectionId: string, o: { state
 const row = (id: string): Record<string, unknown> =>
   raw.prepare('SELECT * FROM persistent_agent_thread_messages WHERE id = ?').get(id) as Record<string, unknown>;
 
-describe('applyLegacyPull (the read-only mirror)', () => {
-  it('mirrors inbound into the home thread as pre-cut-over rows keyed by envelope id, once, and applies receipts and facts', async () => {
-    const { agentId, connectionId } = await seed();
-    legacyOut(agentId, 'out-1', connectionId, { state: 'on_bridge' });
-    const batch = emptyBatch({
-      messages: [{ remoteEventId: 'env-1', author: 'agent', kind: 'text', body: 'hello', links: [], remoteCreatedAt: '2026-12-02T11:00:00.000Z' }],
-      receipts: [{ localMessageId: 'out-1', remoteEventId: 'r1', event: 'picked_up', at: '2026-12-02T11:30:00.000Z' }],
-      nextCursor: 'bridge:v1:1:5', observed: ['round-trip'],
-    });
-    const res = await store.applyLegacyPull(connectionId, batch);
-    expect(res).toMatchObject({ evidence: true, becameVerified: true, receiptsApplied: 1 });
-    expect(res.insertedMessageIds).toHaveLength(1);
-    expect(row(res.insertedMessageIds[0])).toMatchObject({
-      thread_id: agentId, band: 0, legacy_direction: 'in', legacy_author: 'agent', legacy_remote_event_id: 'env-1',
-      sender_kind: 'agent', sender_agent_id: agentId, body: 'hello', account_id: ID.accountId,
-    });
-    expect(row('out-1')).toMatchObject({ legacy_picked_up_at: '2026-12-02T11:30:00.000Z' });
-    expect(store.getConnectionRow(connectionId)).toMatchObject({ inbound_cursor: 'bridge:v1:1:5', state: 'verified' });
-    // Never twice: a repeat of the same envelope, or one an import already brought, is not mirrored again.
-    expect((await store.applyLegacyPull(connectionId, batch)).insertedMessageIds).toEqual([]);
-    raw.prepare(
-      `INSERT INTO persistent_agent_thread_messages (id, thread_id, band, order_key, record_id, epoch, seq, record_kind, sender_kind, body,
-         imported_from, created_at, updated_at)
-       VALUES ('imp', ?, 1, 1, 'rec_aaaaaaaaaaaaaaaaaaaaaaaaab', 1, 1, 'message', 'agent', 'imported', 'env-2', 'x', 'x')`,
-    ).run(agentId);
-    const again = await store.applyLegacyPull(connectionId, emptyBatch({
-      messages: [{ remoteEventId: 'env-2', author: 'agent', kind: 'text', body: 'imported', links: [], remoteCreatedAt: null }],
-    }));
-    expect(again.insertedMessageIds).toEqual([]);
-    expect(store.homeThreadUnread(agentId)).toBe(1);
-  });
-
-  it('a pull a repair overtook stores its content but leaves the connection row alone', async () => {
-    const { connectionId } = await seed();
-    raw.prepare('UPDATE persistent_agent_connections SET relay_epoch = 2 WHERE id = ?').run(connectionId);
-    const res = await store.applyLegacyPull(connectionId, emptyBatch({
-      messages: [{ remoteEventId: 'env-9', author: 'agent', kind: 'text', body: 'x', links: [], remoteCreatedAt: null }],
-      nextCursor: 'bridge:v1:1:9',
-    }), { expectedRelayEpoch: 1 });
-    expect(res.fenced).toBe(true);
-    expect(res.insertedMessageIds).toHaveLength(1);
-    expect(store.getConnectionRow(connectionId)?.inbound_cursor).toBeNull();
-  });
-});
-
 describe('a pre-cut-over verification probe row (sent over protocol 1 by an older build)', () => {
   const PROBE = 'probe:00000000-0000-4000-8000-0000000000aa';
 
@@ -114,10 +67,14 @@ describe('a pre-cut-over verification probe row (sent over protocol 1 by an olde
     legacyOut(agentId, PROBE, connectionId, { state: 'on_bridge' });
     raw.prepare(`UPDATE persistent_agent_thread_messages SET is_probe = 1, body = ? WHERE id = ?`)
       .run('This is cyboflow checking the connection.', PROBE);
-    const mirrored = await store.applyLegacyPull(connectionId, emptyBatch({
-      messages: [{ remoteEventId: 'reply-1', author: 'agent', kind: 'text', body: 'lantern', links: [], remoteCreatedAt: '2026-12-02T11:59:48.000Z' }],
-    }));
-    expect(mirrored.insertedMessageIds).toHaveLength(1);
+    // The reply an older build mirrored from the mailbox right after the probe.
+    raw.prepare(
+      `INSERT INTO persistent_agent_thread_messages (id, thread_id, account_id, origin, band, order_key, record_kind, sender_kind,
+         sender_agent_id, addressed_all, body, links_json, at, legacy_direction, legacy_author, legacy_kind, legacy_connection_id,
+         legacy_remote_event_id, created_at, updated_at)
+       VALUES ('reply-row', ?, ?, ?, 0, (SELECT COALESCE(MAX(order_key), 0) + 1 FROM persistent_agent_thread_messages WHERE thread_id = ?),
+         'message', 'agent', ?, 0, 'lantern', '[]', '2026-12-02T11:59:48.000Z', 'in', 'agent', 'text', ?, 'reply-1', 'x', 'x')`,
+    ).run(agentId, ID.accountId, ID.origin, agentId, agentId, connectionId);
     // The bind's import: the reply at the earlier relay position, the probe after it.
     const r = await store.applyThreadSyncPage(ID, agentId, {
       threadId: agentId, epoch: 1, gaps: [], deliveries: [], recordsThroughSeq: 2, deliveriesThrough: 0, head: { epoch: 1, seq: 2 },
@@ -134,18 +91,16 @@ describe('a pre-cut-over verification probe row (sent over protocol 1 by an olde
     const page = store.getThreadMessagePage(agentId, null, 50).rows.map((m) => [m.row.id, m.row.body, m.row.record_id]);
     expect(page).toEqual([
       [PROBE, 'This is cyboflow checking the connection.', recId(2)],
-      [mirrored.insertedMessageIds[0], 'lantern', recId(1)],
+      ['reply-row', 'lantern', recId(1)],
     ]);
     expect(row(PROBE)).toMatchObject({ band: 0, is_probe: 1, seq: 2 });
   });
 });
 
-describe('bind state, targets and candidates', () => {
-  it('the bind state is never lowered; a bound or importing connection is no longer read', async () => {
+describe('bind state and candidates', () => {
+  it('the bind state this machine records is never lowered', async () => {
     const { connectionId } = await seed();
-    expect(store.listLegacyPullTargets().map((t) => t.id)).toEqual([connectionId]);
     expect(await store.recordConnectionBindState(connectionId, 'importing')).toBe(true);
-    expect(store.listLegacyPullTargets()).toEqual([]);
     expect(await store.recordConnectionBindState(connectionId, 'unbound')).toBe(false);
     expect(await store.recordConnectionBindState(connectionId, 'bound')).toBe(true);
     expect(store.getConnectionRow(connectionId)?.bind_state).toBe('bound');
@@ -176,66 +131,5 @@ describe('bind state, targets and candidates', () => {
     await store.recordConnectionBindState(connectionId, 'bound');
     expect(store.hasPendingThreadPosts(ID)).toBe(true);
     expect((await store.claimThreadPost(ID, { epoch: 1, now: clock.now(), leaseMs: 1_000 }))?.row.body).toBe('hi');
-  });
-});
-
-describe('applyLegacyPull: activity, delivery hints and usage', () => {
-  it('stores them as before the cut-over, deduped, and derives the delivery, activity and usage flags', async () => {
-    const { agentId, connectionId } = await seed();
-    raw.prepare(`UPDATE persistent_agent_connections SET state = 'stale', verified_at = ? WHERE id = ?`).run(clock.now().toISOString(), connectionId);
-    const batch = emptyBatch({
-      activity: [{ remoteEventId: 'act-1', remoteScope: 'run-1', type: 'tool_call', summary: 'ran tests', payload: { n: 1 }, occurredAt: '2026-12-02T11:00:00.000Z' }],
-      deliveryHints: [
-        { prUrl: 'https://github.com/o/r/pull/1', source: 'report', remoteEventId: 'hint-1' },
-        { prUrl: 'javascript:alert(1)', source: 'report', remoteEventId: 'hint-bad' },
-      ],
-      usage: [{ remoteScope: 'run-1', inputTokens: 10, outputTokens: 5, coverage: 'complete', computedAt: '2026-12-02T11:00:00.000Z' }],
-    });
-    const res = await store.applyLegacyPull(connectionId, batch);
-    expect(res).toMatchObject({ activityInserted: 1, usageReplaced: 1, evidence: true });
-    // Activity is evidence: a stale connection is verified again.
-    expect(store.getConnectionRow(connectionId)?.state).toBe('verified');
-    const observed = JSON.parse(String(store.getConnectionRow(connectionId)?.capabilities_json)).observed as Record<string, string>;
-    expect(Object.keys(observed).sort()).toEqual(['activity', 'delivery', 'usage']);
-    expect(store.listActivity(agentId, null, 10).map((e) => [e.type, e.remote_event_id]).sort()).toEqual([
-      ['delivery_hint', 'hint-1'], ['tool_call', 'act-1'],
-    ]);
-    expect(store.listUsage(agentId)).toEqual([expect.objectContaining({ remote_scope: 'run-1', input_tokens: 10, output_tokens: 5 })]);
-
-    // A repeat stores nothing twice; an older usage snapshot never overwrites a newer one, a newer one replaces it.
-    expect(await store.applyLegacyPull(connectionId, batch)).toMatchObject({ activityInserted: 0 });
-    await store.applyLegacyPull(connectionId, emptyBatch({
-      usage: [{ remoteScope: 'run-1', inputTokens: 1, coverage: 'complete', computedAt: '2026-12-02T10:00:00.000Z' }],
-    }));
-    expect(store.listUsage(agentId)[0]).toMatchObject({ input_tokens: 10 });
-    await store.applyLegacyPull(connectionId, emptyBatch({
-      usage: [{ remoteScope: 'run-1', inputTokens: 20, coverage: 'complete', computedAt: '2026-12-02T11:30:00.000Z' }],
-    }));
-    expect(store.listUsage(agentId)[0]).toMatchObject({ input_tokens: 20 });
-    expect(raw.prepare('SELECT COUNT(*) AS n FROM persistent_agent_events WHERE connection_id = ?').get(connectionId)).toEqual({ n: 2 });
-  });
-});
-
-describe('settleLegacyAmbiguous', () => {
-  it('found → awaiting import; young unresolved → a pending post under its old id; old or unassigned → failed with Resend', async () => {
-    const { agentId, connectionId } = await seed({ registered: true });
-    const old = new Date(clock.now().getTime() - LIVE_RETENTION_MS - 1_000).toISOString();
-    legacyOut(agentId, 'found', connectionId);
-    legacyOut(agentId, 'young', connectionId);
-    legacyOut(agentId, 'old', connectionId, { createdAt: old });
-    legacyOut(agentId, 'orphan', connectionId, { account: false });
-    expect(store.listLegacyAmbiguous(agentId).map((r) => r.id)).toEqual(['found', 'young', 'old', 'orphan']);
-    expect(await store.settleLegacyAmbiguous('found', { kind: 'found', at: '2026-12-02T11:00:00.000Z' })).toBe('awaiting_import');
-    expect(row('found')).toMatchObject({ band: 0, legacy_send_state: 'on_bridge', legacy_sent_at: '2026-12-02T11:00:00.000Z' });
-    expect(await store.settleLegacyAmbiguous('young', { kind: 'unresolved' })).toBe('reposted');
-    expect(row('young')).toMatchObject({ band: 2, post_state: 'pending', client_op_id: 'young', frozen_after_seq: null });
-    expect(await store.settleLegacyAmbiguous('old', { kind: 'unresolved' })).toBe('failed');
-    expect(row('old')).toMatchObject({ band: 2, post_state: 'failed', last_error: CUTOVER_UNCONFIRMED_COPY, frozen_after_seq: 0 });
-    expect(await store.settleLegacyAmbiguous('orphan', { kind: 'unresolved' })).toBe('failed');
-    expect(await store.settleLegacyAmbiguous('found', { kind: 'unresolved' })).toBe('stale');
-    expect(store.listLegacyAmbiguous(agentId)).toEqual([]);
-    // Resend works on the failed one (same id), at the bottom.
-    await store.resendThreadPost(ID, 'old');
-    expect(row('old')).toMatchObject({ post_state: 'pending', client_op_id: 'old' });
   });
 });

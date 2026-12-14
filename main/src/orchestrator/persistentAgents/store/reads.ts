@@ -143,28 +143,6 @@ export function listCreatingRemote(core: StoreCore): ConnectionRow[] {
   return core.stmt(`SELECT * FROM persistent_agent_connections WHERE connect_state = 'creating_remote'`).all() as ConnectionRow[];
 }
 
-export function findConnectionIdByRemoteId(core: StoreCore, connectorId: string, remoteId: string): string | null {
-  const r = core.stmt('SELECT id FROM persistent_agent_connections WHERE connector_id = ? AND remote_id = ?')
-    .get(connectorId, remoteId) as { id: string } | undefined;
-  return r?.id ?? null;
-}
-
-/**
- * The connector wiring's directory: live, non-revoked current or swap rows of one connector. A row that only
- * mirrors the account directory (an agent adopted from another computer, or a connection another computer
- * installed) is never listed: this machine holds no mailbox for it. The pump and the protocol-1 revoke skip
- * those rows too.
- */
-export function listHandleRows(core: StoreCore, connectorId: string): ConnectionRow[] {
-  return core.stmt(
-    `SELECT c.* FROM persistent_agent_connections c JOIN persistent_agents a ON a.id = c.agent_id
-      WHERE c.connector_id = ? AND c.connect_state IS NULL AND a.archived_at IS NULL AND c.state != 'revoked'
-        AND (c.is_current = 1 OR c.swap_state IS NOT NULL)
-        AND COALESCE(CASE WHEN json_valid(c.remote_json) THEN json_extract(c.remote_json, '$.directoryMirror') END, 0) != 1
-      ORDER BY c.created_at ASC`,
-  ).all(connectorId) as ConnectionRow[];
-}
-
 /** The ONLY method that returns ciphertext (read solely by CredentialService.secret). */
 export function getCredentialCiphertext(
   core: StoreCore,
@@ -189,13 +167,13 @@ export function listCredentialRows(core: StoreCore): CredentialRow[] {
   ).all() as CredentialRow[];
 }
 
-/** Live references (agent not archived; connection not revoked unless it is a swap target). */
+/** Live references (agent not archived; connection not revoked). */
 export function listCredentialReferenceRows(core: StoreCore, credentialId?: string): CredentialReferenceRow[] {
   return core.stmt(
     `SELECT c.credential_id, c.id AS connection_id, a.id AS agent_id, a.display_name
        FROM persistent_agent_connections c JOIN persistent_agents a ON a.id = c.agent_id
       WHERE c.credential_id IS NOT NULL AND (? IS NULL OR c.credential_id = ?) AND a.archived_at IS NULL
-        AND (c.state != 'revoked' OR c.swap_state IS NOT NULL)
+        AND c.state != 'revoked'
       ORDER BY c.created_at ASC`,
   ).all(credentialId ?? null, credentialId ?? null) as CredentialReferenceRow[];
 }

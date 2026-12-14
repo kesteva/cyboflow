@@ -383,17 +383,11 @@ function sanitizeCodePart(s: string): string {
   return cleaned === '' ? 'unknown' : cleaned;
 }
 
-function isSendLike(op: BridgeOp): boolean {
-  return op === 'send' || op === 'reconcile' || op === 'threads';
-}
-
 /** RelayHttpError (or anything) → the core's ConnectorError. Never copies a foreign error's message. */
 export function toConnectorError(e: unknown, op: BridgeOp): ConnectorError {
   if (e instanceof ConnectorError) return e;
   if (!(e instanceof RelayHttpError)) {
-    return new ConnectorError('retryable', `Unexpected Bridge ${op} failure`, {
-      code: 'unexpected', maybeDelivered: isSendLike(op),
-    });
+    return new ConnectorError('retryable', `Unexpected Bridge ${op} failure`, { code: 'unexpected' });
   }
   const httpStatus = e.status > 0 ? e.status : null;
   const base = `Bridge ${op} failed`;
@@ -417,14 +411,10 @@ export function toConnectorError(e: unknown, op: BridgeOp): ConnectorError {
     case 'rate_limited':
       return new ConnectorError('rate_limited', msg, { httpStatus, code: 'rate_limited', retryAfterMs: e.retryAfterMs });
     case 'network':
-      return new ConnectorError('retryable', msg, {
-        httpStatus, code: e.code, retryAfterMs: e.retryAfterMs, maybeDelivered: isSendLike(op) && e.sent,
-      });
+      return new ConnectorError('retryable', msg, { httpStatus, code: e.code, retryAfterMs: e.retryAfterMs });
     case 'server_error':
     case 'bad_response':
-      return new ConnectorError('retryable', msg, {
-        httpStatus, code: e.kind, retryAfterMs: e.retryAfterMs, maybeDelivered: isSendLike(op) && e.sent,
-      });
+      return new ConnectorError('retryable', msg, { httpStatus, code: e.kind, retryAfterMs: e.retryAfterMs });
     case 'unavailable':
     case 'revoke_pending':
     case 'connection_init_failed':

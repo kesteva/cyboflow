@@ -8,9 +8,9 @@
  * is this machine's copy of the thread (pre-cut-over rows, sequenced records, pending posts, in the order the
  * store decides). Reading a thread marks it opened here, so its records are synced from then on.
  *
- * An agent the account directory knows runs its connection lifecycle through the directory (AgentLifecycle):
- * disconnect, repair and the verification probe; its replace is driven by the feed once the new connection is
- * verified. Other agents keep the local lifecycle (ConnectionService).
+ * Every connection action (connect, reconnect, new pairing code, test message, disconnect) runs inline against the
+ * account directory (AgentLifecycle); the agents' connection state shown here is the directory's, as the feed and
+ * those answers wrote it, with "stale" derived when it is read (shownConnectionState).
  *
  * Reads always answer (data is kept while the feature is off); every mutation refuses with
  * PersistentAgentsDisabledError unless status().running. Without the thread workers (a release build, no cloud
@@ -25,7 +25,7 @@ import type {
 import type { PersistentAgentStore } from '../../orchestrator/persistentAgents/persistentAgentStore';
 import { checkAgentRename, isValidLink } from '../../orchestrator/persistentAgents/persistentAgentStore';
 import {
-  parseSystemView, parseVerifyFacts, toConnectionHandle, toConnectionState, type AgentRow, type ConnectionRow,
+  parseSystemView, parseVerifyFacts, toConnectionHandle, toConnectionState, toConnectorKind, type AgentRow, type ConnectionRow,
   type DeleteLedgerRow, type ThreadsIdentity,
 } from '../../orchestrator/persistentAgents/rows';
 import {
@@ -50,6 +50,7 @@ import {
   THREAD_BAND_PENDING,
   THREAD_BAND_SEQUENCED,
   isConnectorCallable,
+  shownConnectionState,
   type ActivityView,
   type AddCredentialInput,
   type AgentThreadAddMemberInput,
@@ -198,12 +199,14 @@ export class PersistentAgentsService implements PersistentAgentsFacade {
 
   listAgents(input: { includeArchived: boolean }): AgentView[] {
     const data = this.deps.store.listAgentsWithConnections(input.includeArchived);
+    const nowMs = this.deps.now().getTime();
     const views = data.agents.map((agent) => buildAgentView({
       agent,
       connections: data.connections.get(agent.id) ?? { current: null, retired: [] },
       unreadCount: data.unread.get(agent.id) ?? 0,
       lastMessageAt: data.lastMessageAt.get(agent.id) ?? null,
       credentials: data.credentials,
+      nowMs,
     }, this.lookup));
     return sortAgentViews(views);
   }
@@ -571,7 +574,11 @@ export class PersistentAgentsService implements PersistentAgentsFacade {
     if (row.state === 'revoked') throw new AgentNotSendableError('revoked');
     await this.threadWorkers().lifecycle.probe(row.agent_id);
     const after = this.deps.store.getConnectionRow(input.connectionId) ?? row;
-    return { connectionId: after.id, state: toConnectionState(after.state), facts: this.factsOf(after), probeQueued: true };
+    const state = shownConnectionState({
+      kind: toConnectorKind(after.kind), state: toConnectionState(after.state), lastSeenAt: after.last_seen_at,
+      verifiedAt: after.verified_at,
+    }, this.deps.now().getTime());
+    return { connectionId: after.id, state, facts: this.factsOf(after), probeQueued: true };
   }
 
   /** The connection's verify checklist: the connector's live facts when it has them, else the stored ones. */

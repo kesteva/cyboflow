@@ -3,7 +3,7 @@ import { SecretsUnavailableError } from '../../secrets/safeStorageSecret';
 import { credentialFingerprint } from '../credentialService';
 import { ConnectorError } from '../connectorErrors';
 import { CredentialUndecryptableError, InvalidAgentInputError } from '../errors';
-import { createFakeConnector, emptyBatch, makeHarness, type FakeConnector, type Harness } from './fakeConnector';
+import { createFakeConnector, makeHarness, type FakeConnector, type Harness } from './fakeConnector';
 
 const SECRET = 'sk-ant-TEST-SECRET-123456';
 let h: Harness;
@@ -26,14 +26,6 @@ const connState = (id: string): string =>
   (h.raw.prepare('SELECT state FROM persistent_agent_connections WHERE id = ?').get(id) as { state: string }).state;
 const credState = (id: string): string =>
   (h.raw.prepare('SELECT state FROM vendor_credentials WHERE id = ?').get(id) as { state: string }).state;
-
-/** One read-only pull of a connection through the real store, like the read-only pull does. */
-async function pullOnce(fake: FakeConnector, connectionId: string): Promise<void> {
-  const handle = h.buildHandle(connectionId);
-  if (!handle) throw new Error('no handle');
-  const batch = await fake.connector.pull(handle, handle.inboundCursor, { signal: new AbortController().signal });
-  await h.store.applyLegacyPull(connectionId, batch, { expectedRelayEpoch: handle.relayEpoch });
-}
 
 describe('CredentialService', () => {
   it('add encrypts and never returns or logs the secret', async () => {
@@ -63,44 +55,28 @@ describe('CredentialService', () => {
     await expect(h.credentials.add({ vendor: 'anthropic', label: 'k', secret: 'short' })).rejects.toMatchObject({ field: 'secret' });
   });
 
-  it('rotate keeps connection, cursor and thread', async () => {
+  it('rotate keeps the connection and its thread, and the next handle carries the new version', async () => {
     const fake = createFakeConnector({ kind: 'native' });
     h = makeHarness({ connectors: [fake] });
     const { agentId, connectionId, credentialId } = await connectNative(fake);
-    fake.script.pushPull(emptyBatch({ messages: [{ remoteEventId: 'e1', author: 'agent', kind: 'text', body: 'hi', links: [], remoteCreatedAt: null }], nextCursor: 'c-7' }));
-    await pullOnce(fake, connectionId);
+    expect(h.buildHandle(connectionId)?.credential?.version).toBe(1);
     await h.credentials.rotate({ id: credentialId, secret: 'sk-ant-NEW-KEY-654321' });
-    const row = h.raw.prepare('SELECT id, inbound_cursor, is_current FROM persistent_agent_connections WHERE agent_id = ?').all(agentId);
-    expect(row).toEqual([{ id: connectionId, inbound_cursor: 'c-7', is_current: 1 }]);
-    expect(h.store.getThreadMessagePage(agentId, null, 10).rows).toHaveLength(1);
+    const row = h.raw.prepare('SELECT id, is_current FROM persistent_agent_connections WHERE agent_id = ?').all(agentId);
+    expect(row).toEqual([{ id: connectionId, is_current: 1 }]);
+    expect(h.buildHandle(connectionId)?.credential?.version).toBe(2);
     expect(await h.credentials.secret(credentialId)).toBe('sk-ant-NEW-KEY-654321');
   });
 
-  it('the cached client is rebuilt after rotate', async () => {
-    const fake = createFakeConnector({ kind: 'native' });
-    h = makeHarness({ connectors: [fake] });
-    const { connectionId, credentialId } = await connectNative(fake);
-    await pullOnce(fake, connectionId);
-    await h.credentials.rotate({ id: credentialId, secret: 'sk-ant-NEW-KEY-654321' });
-    await pullOnce(fake, connectionId);
-    const versions = fake.calls.filter((c) => c.method === 'pull').map((c) => c.handle?.credential?.version);
-    expect(versions).toEqual([1, 2]);
-  });
-
-  it('auth_failed connections return to ok after one successful call', async () => {
+  it('a rotate reopens a connection whose key was rejected', async () => {
     const fake = createFakeConnector({ kind: 'native' });
     h = makeHarness({ connectors: [fake] });
     const { connectionId, credentialId } = await connectNative(fake);
     await h.connections.onAuthFailure(connectionId, new ConnectorError('auth', 'API key rejected', { httpStatus: 401 }));
     expect(connState(connectionId)).toBe('auth_failed');
     expect(credState(credentialId)).toBe('auth_failed');
-    const reopenedKicks: string[] = [];
-    h.pump.kick = (id: string) => { reopenedKicks.push(id); };
     await h.credentials.rotate({ id: credentialId, secret: 'sk-ant-NEW-KEY-654321' });
-    expect(reopenedKicks).toEqual([connectionId]);
-    await pullOnce(fake, connectionId);
-    expect(connState(connectionId)).toBe('pending');
-    expect(credState(credentialId)).toBe('ok');
+    const auth = h.raw.prepare('SELECT auth_retry_at AS at FROM persistent_agent_connections WHERE id = ?').get(connectionId) as { at: string | null };
+    expect(auth.at).toBe(h.clock.now().toISOString());
   });
 
   it('forget is refused while referenced', async () => {
@@ -134,8 +110,6 @@ describe('CredentialService', () => {
     broken = false;
     await h.credentials.rotate({ id: credentialId, secret: 'sk-ant-NEW-KEY-654321' });
     expect(credState(credentialId)).toBe('ok');
-    await pullOnce(fake, connectionId);
-    expect(connState(connectionId)).toBe('verified');
     expect(await h.credentials.secret(credentialId)).toBe('sk-ant-NEW-KEY-654321');
     for (const s of [SECRET, 'sk-ant-NEW-KEY-654321']) {
       expect(dump(h.logger.calls)).not.toContain(s);

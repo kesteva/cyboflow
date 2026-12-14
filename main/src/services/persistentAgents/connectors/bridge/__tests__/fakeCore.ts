@@ -1,16 +1,8 @@
 /**
- * Minimal in-memory model of the persistent-agents core seams the Bridge depends on: the wiring context
- * (register, directory, kicks, out-of-band patches) plus a store/pump model with core semantics:
- * dedupe by (connection, direction, remoteEventId), receipts by local message id, shallow remotePatch
- * merge, lastSeenAt max, pending → verified only via observed 'round-trip', cursor + epoch, and the
- * repair fence (a batch pulled before a repair stores content but changes nothing on the connection).
+ * Minimal in-memory model of the persistent-agents core seams the Bridge depends on: the wiring context (register,
+ * availability notices, seam captures) plus connection rows built from a connect outcome.
  */
-import {
-  isConnectorCallable,
-  type ConnectionState,
-  type PersistentAgentVendor,
-  type VerifiedFlag,
-} from '../../../../../../../shared/types/persistentAgents';
+import type { ConnectionState, PersistentAgentVendor } from '../../../../../../../shared/types/persistentAgents';
 import type { LoggerLike } from '../../../../../orchestrator/types';
 import type { CloudAccountHandle } from '../../../../cloud/cloudAccountHandle';
 import type {
@@ -21,8 +13,6 @@ import type {
   ConnectorRegistration,
   ConnectorWiringContext,
   ConnectOutcome,
-  InboundBatch,
-  InboundMessage,
 } from '../../../connectorContract';
 import type { BridgeConnector } from '../bridgeConnector';
 import { BRIDGE_DEFINITION } from '../descriptor';
@@ -56,35 +46,14 @@ export interface FakeRow {
   remote: Record<string, unknown>;
   inboundCursor: string | null;
   relayEpoch: number | null;
-  observed: Partial<Record<VerifiedFlag, string>>;
-  lastSeenAt: string | null;
 }
-
-export interface StoredMessage extends InboundMessage {
-  connectionId: string;
-  direction: 'in' | 'local';
-}
-
-export interface StoredOutbound { id: string; agentId: string; connectionId: string; pickedUpAt: string | null }
-
-export interface ApplyResult { inserted: number; fenced: boolean }
 
 export class FakeCore implements ConnectorWiringContext {
   readonly rows = new Map<string, FakeRow>();
-  readonly messages: StoredMessage[] = [];
-  readonly outbound = new Map<string, StoredOutbound>();
   readonly registrations: ConnectorRegistration[] = [];
-  readonly kicks: string[] = [];
-  kickAllCount = 0;
-  readonly gone: Array<{ connectionId: string; reason: string }> = [];
-  readonly patches: Array<{ connectionId: string; patch: Record<string, unknown> }> = [];
   readonly availabilityNotices: string[] = [];
   readonly captures: Array<{ seam: string; err: unknown; tags?: Record<string, string> }> = [];
-  /** Ordered trace: 'apply:<page>' and 'ack' markers written by drain(). */
-  readonly trace: string[] = [];
-  failNextApply = false;
   readonly logger = new SpyLogger();
-  private readonly listeners = new Set<() => void>();
   private seq = 0;
 
   constructor(readonly cloud: CloudAccountHandle | null) {}
@@ -93,51 +62,6 @@ export class FakeCore implements ConnectorWiringContext {
 
   register(reg: ConnectorRegistration): void {
     this.registrations.push(reg);
-  }
-
-  listHandles(connectorId: string): ConnectionHandle[] {
-    return [...this.rows.values()]
-      .filter((r) => r.connectorId === connectorId && r.state !== 'revoked')
-      .map((r) => this.handle(r.connectionId));
-  }
-
-  onConnectionsChanged(listener: () => void): () => void {
-    this.listeners.add(listener);
-    return () => this.listeners.delete(listener);
-  }
-
-  listenerCount(): number {
-    return this.listeners.size;
-  }
-
-  findConnectionIdByRemoteId(connectorId: string, remoteId: string): string | null {
-    for (const r of this.rows.values()) {
-      if (r.connectorId === connectorId && r.remoteId === remoteId) return r.connectionId;
-    }
-    return null;
-  }
-
-  kick(connectionId: string): void {
-    this.kicks.push(connectionId);
-  }
-
-  kickAll(filter?: (t: { connectionId: string; connectorId: string }) => boolean): void {
-    this.kickAllCount += 1;
-    for (const r of this.rows.values()) {
-      if (!filter || filter({ connectionId: r.connectionId, connectorId: r.connectorId })) this.kicks.push(r.connectionId);
-    }
-  }
-
-  async reportRemotePatch(connectionId: string, patch: Record<string, unknown>): Promise<void> {
-    this.patches.push({ connectionId, patch });
-    const r = this.rows.get(connectionId);
-    if (r) r.remote = { ...r.remote, ...patch };
-  }
-
-  async reportConnectionGone(connectionId: string, reason: string): Promise<void> {
-    this.gone.push({ connectionId, reason });
-    const r = this.rows.get(connectionId);
-    if (r) r.state = 'revoked';
   }
 
   notifyAvailabilityChanged(connectorId: string): void {
@@ -167,10 +91,6 @@ export class FakeCore implements ConnectorWiringContext {
     return reg.factory(deps);
   }
 
-  notifyConnectionsChanged(): void {
-    for (const l of [...this.listeners]) l();
-  }
-
   addFromOutcome(
     outcome: ConnectOutcome,
     opts: { connectionId?: string; agentId?: string; handle?: string; vendor?: PersistentAgentVendor } = {},
@@ -191,11 +111,8 @@ export class FakeCore implements ConnectorWiringContext {
       remote: { ...outcome.remote, remoteId: outcome.remoteId, transport: outcome.transport },
       inboundCursor: outcome.inboundCursor,
       relayEpoch: outcome.relayEpoch,
-      observed: {},
-      lastSeenAt: null,
     };
     this.rows.set(connectionId, row);
-    this.notifyConnectionsChanged();
     return row;
   }
 
@@ -225,75 +142,6 @@ export class FakeCore implements ConnectorWiringContext {
       inboundCursor: r.inboundCursor,
       relayEpoch: r.relayEpoch,
     };
-  }
-
-  addOutbound(id: string, connectionId: string): void {
-    const r = this.row(connectionId);
-    this.outbound.set(id, { id, agentId: r.agentId, connectionId, pickedUpAt: null });
-  }
-
-  messagesFor(connectionId: string): StoredMessage[] {
-    return this.messages.filter((m) => m.connectionId === connectionId);
-  }
-
-  applyInboundBatch(connectionId: string, batch: InboundBatch, opts: { expectedRelayEpoch?: number | null } = {}): ApplyResult {
-    if (this.failNextApply) {
-      this.failNextApply = false;
-      throw new Error('simulated apply failure (rolled back)');
-    }
-    const r = this.row(connectionId);
-    const fenced = opts.expectedRelayEpoch !== undefined && (opts.expectedRelayEpoch ?? null) !== (r.relayEpoch ?? null);
-    let inserted = 0;
-    for (const m of batch.messages) {
-      const direction = m.author === 'local' ? 'local' : 'in';
-      const dup = this.messages.some((x) =>
-        x.connectionId === connectionId && x.direction === direction && x.remoteEventId === m.remoteEventId);
-      if (dup) continue;
-      this.messages.push({ ...m, connectionId, direction });
-      inserted += 1;
-    }
-    for (const rc of batch.receipts) {
-      if (!rc.localMessageId) continue;
-      const o = this.outbound.get(rc.localMessageId);
-      if (o && o.agentId === r.agentId && o.pickedUpAt === null) o.pickedUpAt = rc.at;
-    }
-    if (!fenced) {
-      if (batch.remotePatch) r.remote = { ...r.remote, ...batch.remotePatch };
-      const t = new Date().toISOString();
-      for (const f of batch.observed) if (r.observed[f] === undefined) r.observed[f] = t;
-      if (batch.observed.includes('round-trip') && r.state === 'pending') r.state = 'verified';
-      if (batch.lastSeenAt && (r.lastSeenAt === null || Date.parse(batch.lastSeenAt) > Date.parse(r.lastSeenAt))) {
-        r.lastSeenAt = batch.lastSeenAt;
-      }
-      r.inboundCursor = batch.nextCursor;
-      if (batch.cursorEpoch !== undefined) r.relayEpoch = batch.cursorEpoch;
-    }
-    this.trace.push(`apply:${inserted}${fenced ? ':fenced' : ''}`);
-    return { inserted, fenced };
-  }
-
-  /** The pump loop: pull → apply (one transaction) → acknowledge AFTER commit; loop while hasMore (≤ maxPages). */
-  async drain(
-    connector: AgentConnector,
-    connectionId: string,
-    opts: { maxPages?: number; signal?: AbortSignal } = {},
-  ): Promise<{ pages: number; inserted: number }> {
-    const maxPages = opts.maxPages ?? 50;
-    let pages = 0;
-    let inserted = 0;
-    while (pages < maxPages) {
-      const row = this.row(connectionId);
-      if (row.state === 'revoked') break;
-      const h = this.handle(connectionId);
-      if (!isConnectorCallable(connector.availability(h))) break;
-      const signal = opts.signal ?? AbortSignal.timeout(30_000);
-      const batch = await connector.pull(h, h.inboundCursor, { signal });
-      const res = this.applyInboundBatch(connectionId, batch, { expectedRelayEpoch: h.relayEpoch });
-      inserted += res.inserted;
-      pages += 1;
-      if (!batch.hasMore && !res.fenced) break;
-    }
-    return { pages, inserted };
   }
 }
 

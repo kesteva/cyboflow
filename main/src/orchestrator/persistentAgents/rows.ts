@@ -30,7 +30,6 @@ import {
   type ConnectionCapabilitiesSnapshot,
   type ConnectionState,
   type ConnectorCapabilities,
-  type ConnectorErrorKind,
   type ConnectorKind,
   type MessageAuthor,
   type MessageDirection,
@@ -76,7 +75,7 @@ import {
   type ThreadSkipReason,
   type ThreadSystemView,
 } from '../../../../shared/types/relayProtocol';
-import type { ConnectionHandle, SendReceipt } from '../../services/persistentAgents/connectorContract';
+import type { ConnectionHandle } from '../../services/persistentAgents/connectorContract';
 import type { LoggerLike } from '../types';
 
 // ---------------------------------------------------------------------------
@@ -407,14 +406,6 @@ export interface NewConnectionRow {
   descriptor: ConnectorCapabilities;
 }
 
-/** A claimed outbound row: claim_generation is always set by the claim. */
-export type ClaimedMessage = MessageRow & { claim_generation: number };
-
-export type SettleOutcome =
-  | { ok: true; receipt: SendReceipt }
-  | { ok: false; kind: ConnectorErrorKind; maybeDelivered: boolean; error: string; nextAttemptAt: string | null };
-export type SettleResult = 'applied' | 'applied_fenced' | 'late_receipt' | 'ignored';
-
 export interface ConnectionPatch {
   state?: ConnectionState;
   errorKind?: string | null;
@@ -424,37 +415,6 @@ export interface ConnectionPatch {
   remoteStatus?: RemoteStatus | null;
   /** With state 'auth_failed': also marks the connection's credential row. */
   credentialStateIfAuth?: 'auth_failed' | 'undecryptable';
-}
-
-export interface ApplyInboundResult {
-  insertedMessageIds: string[];
-  receiptsApplied: number;
-  activityInserted: number;
-  usageReplaced: number;
-  /** Anything agent-originated arrived (agent/relay messages, receipts, activity). */
-  evidence: boolean;
-  /** pending → verified in this transaction. */
-  becameVerified: boolean;
-  observedAdded: VerifiedFlag[];
-  /** A repair committed while this pull was in flight: content stored, connection row untouched. */
-  fenced: boolean;
-}
-
-/** One pump target (listPumpTargets). */
-export interface PumpTargetRow {
-  id: string;
-  agent_id: string;
-  connector_id: string;
-  kind: string;
-  state: string;
-  is_current: number;
-  swap_state: string | null;
-  remote_revoke_state: string | null;
-  created_at: string;
-  last_seen_at: string | null;
-  remote_status_json: string | null;
-  rate_limited_until: string | null;
-  auth_retry_at: string | null;
 }
 
 // ---------------------------------------------------------------------------

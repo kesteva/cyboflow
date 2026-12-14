@@ -22,10 +22,8 @@ export type BridgeStatus =
       doorbell: DoorbellState;
     };
 
-export type BridgeOp =
-  | 'connect' | 'list' | 'pull' | 'ack' | 'send' | 'reconcile' | 'revoke' | 'repair' | 'verify' | 'threads';
-
-export type BridgeGoneReason = 'relay_revoked' | 'relay_not_found' | 'account_deleted';
+/** The protocol-1 calls the Bridge still makes: create a connection, and revoke one the directory never took. */
+export type BridgeOp = 'connect' | 'revoke';
 
 export type BridgeSeam = 'relay-drain' | 'connector-send' | 'connector-verify' | 'bridge-doorbell' | 'bridge-threads';
 

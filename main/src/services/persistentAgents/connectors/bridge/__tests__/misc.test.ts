@@ -1,13 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { computeBackoffMs } from '../../../../cloud/backoff';
 import {
-  encodeBridgeCursor,
-  isValidRedirectHost,
-  parseBridgeCursor,
   parseBridgeRemote,
   sanitizeClientName,
   sanitizeLabel,
-  sanitizePairedClient,
   type BridgeRemoteV1,
 } from '../bridgeRemote';
 import { clampRetryAfterMs, DOORBELL_BACKOFF, BACKOFF_TRANSIENT } from '../constants';
@@ -23,7 +19,7 @@ function validRemote(over: Partial<BridgeRemoteV1> = {}): BridgeRemoteV1 {
   return {
     v: 1, origin: 'https://cloud.test', accountId: 'acct_1', relayConnectionId: 'c_abc', transport: 'relay-mcp',
     label: 'Scout', mcpUrl: 'https://bridge.test/mcp/c_abc', httpBase: 'https://bridge.test/c/c_abc',
-    pairingIssuedAt: null, pairedClient: null, pairCalledAt: null, firstInboundAt: null, firstPickupAt: null,
+    pairedClient: null, pairCalledAt: null, lastVendorCallAt: null, lastPickupAt: null,
     relayState: 'active', ...over,
   };
 }
@@ -165,37 +161,12 @@ describe('bridgeRemote', () => {
     expect(parseBridgeRemote({})).toBeNull();
   });
 
-  it('cursor parse: null → 0:0; bridge:v1:17:42 → 17/42; garbage → 0:0 malformed', () => {
-    expect(parseBridgeCursor(null)).toEqual({ cursor: { epoch: 0, seq: 0 }, malformed: false });
-    expect(parseBridgeCursor('bridge:v1:17:42')).toEqual({ cursor: { epoch: 17, seq: 42 }, malformed: false });
-    expect(parseBridgeCursor('42')).toEqual({ cursor: { epoch: 0, seq: 0 }, malformed: true });
-    expect(parseBridgeCursor('bridge:v1:x:1')).toEqual({ cursor: { epoch: 0, seq: 0 }, malformed: true });
-    expect(encodeBridgeCursor({ epoch: 3, seq: 9 })).toBe('bridge:v1:3:9');
-  });
-
   it('sanitizeClientName strips bidi overrides, zero-width and C0/C1 controls', () => {
     const raw = `${ch(0x202e)}Evil${ch(0x200b)}App${ch(0x85)}${ch(0x07)}${ch(0x2066)}${ch(0xfeff)}`;
     expect(sanitizeClientName(raw)).toBe('EvilApp');
     expect(sanitizeClientName('  x'.repeat(80))?.length).toBeLessThanOrEqual(100);
     expect(sanitizeClientName(ch(0x200b))).toBeNull();
     expect(sanitizeClientName(42)).toBeNull();
-  });
-
-  it('isValidRedirectHost accepts hostnames and loopback literals only', () => {
-    expect(isValidRedirectHost('chatgpt.com')).toBe(true);
-    expect(isValidRedirectHost('localhost')).toBe(true);
-    expect(isValidRedirectHost('[::1]')).toBe(true);
-    expect(isValidRedirectHost('evil.com/path')).toBe(false);
-    expect(isValidRedirectHost(`a${ch(0x202e)}.com`)).toBe(false);
-    expect(isValidRedirectHost('a'.repeat(254))).toBe(false);
-    expect(isValidRedirectHost(5)).toBe(false);
-  });
-
-  it('sanitizePairedClient drops an invalid host and cleans the name', () => {
-    expect(sanitizePairedClient(undefined)).toEqual({ ok: true, value: null });
-    expect(sanitizePairedClient({ name: 'x', redirectHost: 'bad host', pairedAt: 1 })).toEqual({ ok: false });
-    expect(sanitizePairedClient({ name: `${ch(0x202e)}Chat`, redirectHost: 'chatgpt.com', pairedAt: 5 }))
-      .toEqual({ ok: true, value: { name: 'Chat', redirectHost: 'chatgpt.com', pairedAt: 5 } });
   });
 
   it('sanitizeLabel strips control characters and caps at 100', () => {
@@ -218,19 +189,19 @@ describe('toConnectorError gate refusals', () => {
   const gate = (code: string): RelayHttpError => new RelayHttpError({ status: 0, code, kind: 'paused', sent: false });
 
   it('a stopped runtime reads as turned off, with the availability copy', () => {
-    const e = toConnectorError(gate('stopped'), 'pull');
+    const e = toConnectorError(gate('stopped'), 'connect');
     expect([e.kind, e.code, e.message]).toEqual(['paused', 'disabled', BRIDGE_COPY.disabled]);
   });
 
   it('each gate code carries its availability copy', () => {
     for (const code of ['disabled', 'signed_out', 'locked', 'needs_sign_in', 'needs_update', 'not_entitled'] as const) {
-      const e = toConnectorError(gate(code), 'send');
+      const e = toConnectorError(gate(code), 'revoke');
       expect([e.kind, e.code, e.message, e.maybeDelivered]).toEqual(['paused', code, BRIDGE_COPY[code], false]);
     }
   });
 
   it('an unknown gate code keeps the generic message', () => {
-    const e = toConnectorError(gate('mystery'), 'pull');
-    expect([e.kind, e.code, e.message]).toEqual(['paused', 'mystery', 'Bridge pull failed (mystery)']);
+    const e = toConnectorError(gate('mystery'), 'connect');
+    expect([e.kind, e.code, e.message]).toEqual(['paused', 'mystery', 'Bridge connect failed (mystery)']);
   });
 });

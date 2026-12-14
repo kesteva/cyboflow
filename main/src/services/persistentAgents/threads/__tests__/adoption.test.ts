@@ -66,7 +66,7 @@ async function agentOnA(relay: FakeThreadsRelay, a: Machine, displayName = 'Muse
 const count = (m: Machine, sql: string, ...p: unknown[]): number => (m.raw.prepare(sql).get(...p) as { n: number }).n;
 
 describe('directory adoption', () => {
-  it('machine B adopts an agent created on A: a read-only mirror, no pairing, no secret, its home thread', async () => {
+  it('machine B adopts an agent created on A: a mirror of the directory, no pairing, no secret, its home thread', async () => {
     const { relay, a, b } = await twoMachines();
     const agent = await agentOnA(relay, a);
     await b.feed.runNow();
@@ -77,10 +77,7 @@ describe('directory adoption', () => {
     });
     const conn = b.store.getCurrentConnection(agent.agentId)!;
     expect(conn).toMatchObject({ kind: 'bridge', connector_id: 'bridge', remote_id: agent.relayConnectionId, credential_id: null, bind_state: 'bound' });
-    expect(JSON.parse(conn.remote_json ?? '{}')).toMatchObject({ directoryMirror: true, relayConnectionId: agent.relayConnectionId, accountId: relay.accountId });
-    // Never pulled, never handed to the connector: this machine holds no mailbox for it.
-    expect(b.store.listLegacyPullTargets()).toEqual([]);
-    expect(b.store.listHandleRows('bridge')).toEqual([]);
+    expect(JSON.parse(conn.remote_json ?? '{}')).toMatchObject({ relayConnectionId: agent.relayConnectionId, accountId: relay.accountId });
     expect(b.store.getThreadRow(agent.agentId)).toMatchObject({ is_home: 1, home_agent_id: agent.agentId, account_id: relay.accountId });
   });
 
@@ -269,7 +266,6 @@ describe('directory adoption', () => {
     await b.feed.runNow();
     const remote = (): Record<string, unknown> => JSON.parse(b.store.getCurrentConnection(agent.agentId)?.remote_json ?? '{}');
     expect(remote()).toMatchObject({
-      directoryMirror: true,
       mcpUrl: `https://relay.example.test/mcp/${agent.relayConnectionId}`,
       httpBase: `https://relay.example.test/http/${agent.relayConnectionId}`,
     });
@@ -297,12 +293,10 @@ describe('directory adoption', () => {
     });
     const cur = b.store.getCurrentConnection(agent.agentId)!;
     expect(cur.id).toBe(r.connectionId);
-    expect(JSON.parse(cur.remote_json ?? '{}').directoryMirror).toBeUndefined();
     // A follows: the agent is connected again, through B's connection (a mirror on A).
     await a.feed.runNow();
     const onA = a.store.getCurrentConnection(agent.agentId)!;
     expect(onA.remote_id).toBe(cur.remote_id);
-    expect(JSON.parse(onA.remote_json ?? '{}').directoryMirror).toBe(true);
   });
 
   it('a connection A registered but never bound is bound from B (any computer finishes a bind)', async () => {
@@ -312,7 +306,7 @@ describe('directory adoption', () => {
     await b.feed.runNow();
     expect(b.store.getCurrentConnection(agent.agentId)?.bind_state ?? 'unbound').not.toBe('bound');
     const binder = new ConnectionBinder({
-      store: b.store, transport: b.transport, reconcile: () => null, isRunning: () => true, isThreadsKilled: () => false,
+      store: b.store, transport: b.transport, isRunning: () => true, isThreadsKilled: () => false,
       now: clock.now, logger: b.logger, captureSeamError: () => undefined,
     });
     expect(await binder.run()).toMatchObject({ outcome: 'done', bound: [agent.agentId] });

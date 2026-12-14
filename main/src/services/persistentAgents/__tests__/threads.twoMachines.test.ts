@@ -4,8 +4,8 @@
  *
  * Machine A starts from a pre-cut-over database (migrations up to the one before the cut-over, with pre-thread
  * messages in every send state) and upgrades (migration 157). Its agent's connection still holds protocol-1
- * content in its mailbox. A registers the agent, settles the ambiguous send with the protocol-1 reconcile, binds
- * the connection (the double imports the mailbox), sends the queued post under its old id, and shows every
+ * content in its mailbox. A registers the agent, binds the connection (the double imports the mailbox), sends the
+ * queued post under its old id, and shows every
  * message exactly once. Machine B adopts the agent from the directory and shows the same home thread. A receipt
  * reaches both. Probe, repair, disconnect and reconnect work from either machine, each seeing the other's change.
  */
@@ -20,7 +20,6 @@ import { BRIDGE_DESCRIPTOR } from '../../../../../shared/types/__tests__/persist
 import type { ThreadMessageView } from '../../../../../shared/types/persistentAgents';
 import { FakeThreadsRelay } from '../connectors/bridge/__tests__/fakeThreadsRelay';
 import { checked } from '../threads/__tests__/threadsHarness';
-import type { ReconcileItem, ReconcileResult } from '../connectorContract';
 import { THREADS_CUTOVER_MIGRATION, THREADS_MIGRATIONS, readThreadsMigration } from './threadsFixtures';
 import { createFakeConnector, makeLogger, type FakeConnector } from './fakeConnector';
 import { FEED_DISABLED_RECHECK_MS } from '../threads/threadFeed';
@@ -108,7 +107,6 @@ function seedPreCutover(relay: FakeThreadsRelay, relayConnectionId: string): (ra
     );
     msg.run('in-1', AGENT, 'in', 'agent', 'hello from before', 'env-1', null, at(60), at(60));
     msg.run('out-1', AGENT, 'out', 'user', 'question one', 'out-1', 'on_bridge', at(50), at(50));
-    msg.run('amb-1', AGENT, 'out', 'user', 'maybe sent', null, 'in_flight', at(40), at(40));
     msg.run('q-1', AGENT, 'out', 'user', 'queued one', null, 'queued', at(30), at(30));
   };
 }
@@ -137,7 +135,6 @@ describe('two machines, one account: the cut-over and parity of the home thread'
     const relayConnectionId = relay.createConnection();
     relay.threadsEnabled = false;
     const a = machine(relay, 'a', seedPreCutover(relay, relayConnectionId));
-    a.fake.script.pushReconcile(async (): Promise<ReconcileResult[]> => [{ messageId: 'amb-1', outcome: 'not_found' }]);
     a.comp.start();
     await settle(a);
     // No snapshot was ever taken, yet the threads read as paused and the queued post says why it waits.
@@ -170,7 +167,6 @@ describe('two machines, one account: the cut-over and parity of the home thread'
     // The send A had put on the bridge before the upgrade is still held by the protocol-1 mailbox.
     relay.v1Outbound(relayConnectionId, { id: 'out-1', body: 'question one', createdAt: relay.nowMs - 50 * MIN });
     const a = machine(relay, 'a', seedPreCutover(relay, relayConnectionId));
-    a.fake.script.pushReconcile(async (): Promise<ReconcileResult[]> => [{ messageId: 'amb-1', outcome: 'not_found' }]);
     // The bind is held back until the re-post of the same send (its envelope id as clientOpId) has landed.
     relay.inject({ route: 'bindAgent', times: 1_000 }, { kind: 'error', code: 'unavailable', retryAfterMs: 1 });
     a.comp.start();
@@ -198,10 +194,6 @@ describe('two machines, one account: the cut-over and parity of the home thread'
     const relay = new FakeThreadsRelay();
     const relayConnectionId = relay.createConnection();
     const a = machine(relay, 'a', seedPreCutover(relay, relayConnectionId));
-    a.fake.script.pushReconcile(async (): Promise<ReconcileResult[]> => {
-      relay.v1Outbound(relayConnectionId, { id: 'amb-1', body: 'maybe sent', createdAt: relay.nowMs - 40 * MIN });
-      return [{ messageId: 'amb-1', outcome: 'found', receipt: { state: 'on_bridge', acceptedAt: new Date(relay.nowMs).toISOString() } }];
-    });
     a.comp.start();
     await vi.waitFor(() => expect(a.raw.prepare('SELECT bind_state FROM persistent_agent_connections WHERE id = ?').get('conn-a'))
       .toEqual({ bind_state: 'bound' }), { timeout: 5_000 });
@@ -234,11 +226,6 @@ describe('two machines, one account: the cut-over and parity of the home thread'
     relay.v1Outbound(relayConnectionId, { id: 'out-1', body: 'question one', createdAt: relay.nowMs - 50 * MIN });
 
     const a = machine(relay, 'a', seedPreCutover(relay, relayConnectionId));
-    // The ambiguous send is found by the protocol-1 reconcile: it reached the mailbox before the upgrade.
-    a.fake.script.pushReconcile(async (): Promise<ReconcileResult[]> => {
-      relay.v1Outbound(relayConnectionId, { id: 'amb-1', body: 'maybe sent', createdAt: relay.nowMs - 40 * MIN });
-      return [{ messageId: 'amb-1', outcome: 'found', receipt: { state: 'on_bridge', acceptedAt: new Date(relay.nowMs).toISOString() } }];
-    });
     a.comp.start();
     // Before anything is bound the queued send waits (a pending post), and nothing was sent over protocol 1. Read from
     // the database: reading the thread through the service would mark it opened here.
@@ -247,18 +234,14 @@ describe('two machines, one account: the cut-over and parity of the home thread'
     await vi.waitFor(() => expect(a.raw.prepare('SELECT bind_state FROM persistent_agent_connections WHERE id = ?').get('conn-a'))
       .toEqual({ bind_state: 'bound' }), { timeout: 5_000 });
     await settle(a);
-    const reconciled = a.fake.calls.filter((c) => c.method === 'reconcile');
-    expect(reconciled.map((c) => (c.args[0] as ReconcileItem[]).map((i) => i.messageId))).toEqual([['amb-1']]);
-    expect(a.fake.calls.some((c) => c.method === 'acknowledge')).toBe(false);
 
     // Every message exactly once on A: pre-cut-over rows matched to their imports, the rest as records.
-    expect(bodies(a)).toEqual(['hello from before', 'question one', 'maybe sent', 'reply after upgrade', 'queued one']);
+    expect(bodies(a)).toEqual(['hello from before', 'question one', 'reply after upgrade', 'queued one']);
     const recs = relay.records(AGENT).filter((r) => r.sender.kind !== 'system');
     expect(recs.map((r) => [r.body, r.clientOpId, r.importedFrom])).toEqual([
       ['hello from before', null, 'env-1'],
       ['reply after upgrade', null, 'env-2'],
       ['question one', 'out-1', 'out-1'],
-      ['maybe sent', 'amb-1', 'amb-1'],
       ['queued one', 'q-1', null],
     ]);
 
@@ -269,7 +252,7 @@ describe('two machines, one account: the cut-over and parity of the home thread'
     bodies(b);
     await settle(b);
     expect(new Set(bodies(b))).toEqual(new Set(bodies(a)));
-    expect(bodies(b)).toHaveLength(5);
+    expect(bodies(b)).toHaveLength(4);
 
     // A pickup of the imported send reaches both machines.
     const out1 = recs.find((r) => r.clientOpId === 'out-1');

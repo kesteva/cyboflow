@@ -257,7 +257,7 @@ export function agentDisplayNameError(name: string): string | null {
 }
 export const HEALTH_GREEN_MAX_AGE_MS = 15 * 60_000;      // < 15 min → green
 export const HEALTH_AMBER_MAX_AGE_MS = 24 * 3_600_000;   // ≤ 24 h → amber
-export const BRIDGE_STALE_AFTER_MS = 24 * 3_600_000;     // > 24 h with no inbound evidence → 'stale'
+export const BRIDGE_STALE_AFTER_MS = 24 * 3_600_000;     // > 24 h since the last vendor call or verification → shown 'stale'
 /** Equal to relayProtocol.ts PAIRING_TTL_MS (asserted by a shared test). */
 export const PERSISTENT_AGENT_PAIRING_TTL_MS = 10 * 60_000;
 /** Shown expiry = issue time + PAIRING_TTL − this, so the UI never shows a code the server already expired. */
@@ -409,9 +409,12 @@ export interface ConnectionView {
   /** 'Connector disabled' when not registered. */
   connectorDisplayName: string;
   transport: PersistentAgentTransport | null;
+  /** As shown when the view was built (shownConnectionState); re-derive it as time passes. */
   state: ConnectionState;
   isCurrent: boolean;
+  /** A Bridge connection: the account directory's last vendor call. */
   lastSeenAt: string | null;
+  /** A Bridge connection: the account directory's verification time. */
   verifiedAt: string | null;
   createdAt: string;
   remoteStatus: RemoteStatus | null;
@@ -971,6 +974,26 @@ export function deriveChips(s: ConnectionCapabilitiesSnapshot, ctx: ChipContext 
   return chips;
 }
 
+// ---- Shown state ---------------------------------------------------------------------------
+
+/**
+ * A connection's state as shown now. cyboflow cloud derives "stale" when it is read, and a connection that stays
+ * quiet sends no change, so a Bridge connection reported verified or stale is shown stale once BRIDGE_STALE_AFTER_MS
+ * has passed since the later of its last vendor call (`lastSeenAt`) and its verification, and verified before that.
+ * Any other state, and a connection with neither time, is shown as reported.
+ */
+export function shownConnectionState(
+  c: { kind: ConnectorKind; state: ConnectionState; lastSeenAt: string | null; verifiedAt: string | null },
+  nowMs: number,
+): ConnectionState {
+  if (c.kind !== 'bridge' || (c.state !== 'verified' && c.state !== 'stale')) return c.state;
+  const times = [c.lastSeenAt, c.verifiedAt]
+    .map((t) => (t === null ? Number.NaN : Date.parse(t)))
+    .filter((t) => Number.isFinite(t));
+  if (times.length === 0) return c.state;
+  return nowMs - Math.max(...times) > BRIDGE_STALE_AFTER_MS ? 'stale' : 'verified';
+}
+
 // ---- Health (first match wins) ---------------------------------------------------------------
 
 export type HealthDot = 'green' | 'amber' | 'neutral' | 'hollow' | 'red';
@@ -1012,7 +1035,8 @@ const AMBER_AVAILABILITY_COPY: Partial<Record<ConnectorAvailabilityState, string
   unavailable: "Can't reach the service · retrying",
 };
 
-export function deriveHealth(c: HealthInput, now: Date): HealthView {
+export function deriveHealth(input: HealthInput, now: Date): HealthView {
+  const c: HealthInput = { ...input, state: shownConnectionState(input, now.getTime()) };
   const view = (dot: HealthDot, copy: string, banner: HealthView['banner'] = null): HealthView => ({ dot, copy, banner });
   const a = c.availability ?? null;
   // 1–4: red is produced only for revoked / REJECTED credentials. An unreadable stored key

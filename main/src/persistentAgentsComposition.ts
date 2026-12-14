@@ -19,15 +19,9 @@
 import type { ConfigManager } from './services/configManager';
 import type { DatabaseLike, LoggerLike } from './orchestrator/types';
 import type { CloudAccountHandle } from './services/cloud/cloudAccountHandle';
-import {
-  emitPersistentAgentsChanged,
-  persistentAgentEvents,
-  PERSISTENT_AGENTS_CHANNEL,
-  setPersistentAgentsFacade,
-} from './orchestrator/persistentAgentsBridge';
+import { emitPersistentAgentsChanged, setPersistentAgentsFacade } from './orchestrator/persistentAgentsBridge';
 import { PersistentAgentStore } from './orchestrator/persistentAgents/persistentAgentStore';
 import { toConnectionHandle, type ConnectionRow } from './orchestrator/persistentAgents/rows';
-import type { PersistentAgentsChangedEvent } from '../../shared/types/persistentAgents';
 import { captureSeamError as defaultCaptureSeamError } from './services/telemetry';
 import { decryptSecret, encryptSecret } from './services/secrets/safeStorageSecret';
 import type {
@@ -37,7 +31,6 @@ import type {
 } from './services/persistentAgents/connectorContract';
 import { ConnectorRegistry } from './services/persistentAgents/connectorRegistry';
 import { ConnectionService } from './services/persistentAgents/connectionService';
-import { LegacyInboundMirror } from './services/persistentAgents/legacyInboundMirror';
 import { CredentialService } from './services/persistentAgents/credentialService';
 import { isBridgeKilled, isPersistentAgentsKilled, isThreadsKilled } from './services/persistentAgents/flags';
 import { PersistentAgentsService, type PersistentAgentsThreadsDeps } from './services/persistentAgents/persistentAgentsService';
@@ -56,10 +49,8 @@ import { errorName } from './services/persistentAgents/threads/threadsWork';
 export const RETENTION_FIRST_SWEEP_MS = 60_000;
 export const RETENTION_SWEEP_INTERVAL_MS = 24 * 3_600_000;
 export const EVENT_RETENTION_MS = 30 * 24 * 3_600_000;
-/** The delete runner and the stale sweep. */
+/** The delete runner. */
 export const MAINTENANCE_INTERVAL_MS = 30_000;
-/** Verified Bridge connections with no evidence for a day become stale. */
-export const STALE_SWEEP_INTERVAL_MS = 60_000;
 
 export interface PersistentAgentsCompositionDeps {
   db: DatabaseLike;
@@ -95,8 +86,6 @@ export interface PersistentAgentsComposition {
   registry: ConnectorRegistry;
   /** The thread workers (null without a thread transport). Exposed for tests. */
   threads: PersistentAgentsThreadWorkers | null;
-  /** The read-only protocol-1 pull of connections not bound yet. Exposed for tests. */
-  mirror: LegacyInboundMirror;
   /** Idempotent. */
   start(): void;
   /** Synchronous and idempotent (quit drain): no timers, no listeners left. */
@@ -140,7 +129,6 @@ export function composePersistentAgents(deps: PersistentAgentsCompositionDeps): 
     store,
     encrypt: deps.encrypt ?? encryptSecret,
     decrypt: deps.decrypt ?? decryptSecret,
-    onCredentialReopened: (ids) => { for (const id of ids) mirror.kick(id); },
     logger,
   });
   registry.configure({ fetch: globalThis.fetch, now, log: logger, secret: (id) => credentials.secret(id) });
@@ -169,42 +157,9 @@ export function composePersistentAgents(deps: PersistentAgentsCompositionDeps): 
     t.outbox.kick();
   };
 
-  // The read-only pull of connections not bound yet (constructed before the connection service it reports to).
-  const mirror = new LegacyInboundMirror({
-    store, registry, buildHandle, budget, isRunning: running, now, logger, captureSeamError: capture,
-    setInterval: (fn, ms) => setInterval(fn, ms),
-    clearInterval: (t) => clearInterval(t),
-    connections: {
-      onAuthFailure: (id, e) => conn().onAuthFailure(id, e),
-      onConnectionGone: (id, e) => conn().onConnectionGone(id, e),
-    },
-    onBound: () => {
-      runBind();
-      threads?.feed.kick();
-    },
-  });
-
   const ctx: ConnectorWiringContext = {
     register: (reg, opts) => registry.register(reg, opts),
     cloud: deps.cloud,
-    listHandles: (connectorId) => store.listHandleRows(connectorId)
-      .map(handleFromRow)
-      .filter((h): h is ConnectionHandle => h !== null),
-    onConnectionsChanged: (listener) => {
-      const h = (ev: PersistentAgentsChangedEvent): void => {
-        if (ev.kind === 'agents' || ev.kind === 'connection') listener();
-      };
-      persistentAgentEvents.on(PERSISTENT_AGENTS_CHANNEL, h);
-      return () => { persistentAgentEvents.off(PERSISTENT_AGENTS_CHANNEL, h); };
-    },
-    findConnectionIdByRemoteId: (connectorId, remoteId) => store.findConnectionIdByRemoteId(connectorId, remoteId),
-    kick: (id) => mirror.kick(id),
-    kickAll: () => {
-      mirror.kickAll();
-      threads?.feed.kick();
-    },
-    reportRemotePatch: (id, patch) => store.patchRemote(id, patch),
-    reportConnectionGone: (id, reason) => conn().onConnectionGone(id, reason),
     notifyAvailabilityChanged: () => {
       emitPersistentAgentsChanged({ kind: 'connection', agentId: null });
       signInChanged();
@@ -256,12 +211,6 @@ export function composePersistentAgents(deps: PersistentAgentsCompositionDeps): 
     const directory = new DirectorySync({ ...common, onRegistered: () => feed.kick() });
     const binder = new ConnectionBinder({
       ...common, now,
-      reconcile: (connectionId, items) => {
-        const h = buildHandle(connectionId);
-        const connector = h ? registry.get(h.connectorId) : undefined;
-        if (!h || !connector || h.state === 'revoked') return null;
-        return connector.reconcile(h, items, items[0]?.createdAt ?? now().toISOString(), { signal: AbortSignal.timeout(30_000) });
-      },
       onBound: () => {
         feedRef?.kick();
         outbox.kick();
@@ -310,7 +259,6 @@ export function composePersistentAgents(deps: PersistentAgentsCompositionDeps): 
   let retentionFirst: ReturnType<typeof setTimeout> | null = null;
   let retentionInterval: ReturnType<typeof setInterval> | null = null;
   let maintenance: ReturnType<typeof setInterval> | null = null;
-  let lastStaleSweep = 0;
 
   const sweepRetention = (): void => {
     const cutoff = new Date(now().getTime() - EVENT_RETENTION_MS).toISOString();
@@ -323,13 +271,6 @@ export function composePersistentAgents(deps: PersistentAgentsCompositionDeps): 
     if (!running()) return;
     // Deletes run while threads are switched off on the server too (the feed does not apply anything then).
     threads?.deletes.kick();
-    const t = now().getTime();
-    if (t - lastStaleSweep >= STALE_SWEEP_INTERVAL_MS) {
-      lastStaleSweep = t;
-      void store.markStale(now()).catch((err: unknown) => {
-        logger.warn('[persistent-agents] stale sweep failed', { error: errorName(err) });
-      });
-    }
   };
 
   const refreshDescriptors = (): void => {
@@ -343,7 +284,6 @@ export function composePersistentAgents(deps: PersistentAgentsCompositionDeps): 
   };
 
   const startWorkers = (): void => {
-    mirror.start();
     threads?.feed.start();
     threads?.outbox.start();
     threads?.deletes.start();
@@ -355,7 +295,6 @@ export function composePersistentAgents(deps: PersistentAgentsCompositionDeps): 
   };
 
   const stopWorkers = (): void => {
-    mirror.stop();
     threads?.feed.stop();
     threads?.outbox.stop();
     threads?.deletes.stop();
@@ -406,7 +345,6 @@ export function composePersistentAgents(deps: PersistentAgentsCompositionDeps): 
     service,
     registry,
     threads,
-    mirror,
     start(): void {
       if (started) return;
       started = true;

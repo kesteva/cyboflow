@@ -1,23 +1,17 @@
 /**
- * Connection rows: create/complete/abort, state, staleness, descriptor refresh, remote patches, and the boot
+ * Connection rows: create/complete/abort, state, descriptor refresh, and the boot
  * cleanup of what an older build left (a swap target, a retired connection it was still revoking).
  *
  * Part of the persistent-agents store (storeCore.ts has the write discipline): each function takes the
  * StoreCore; a write runs as one queued transaction and emits after it commits.
  */
-import {
-  BRIDGE_STALE_AFTER_MS,
-  type ConnectorCapabilities,
-  type VerifiedFlag,
-} from '../../../../../shared/types/persistentAgents';
+import type { ConnectorCapabilities, VerifiedFlag } from '../../../../../shared/types/persistentAgents';
 import type { ConnectOutcome } from '../../../services/persistentAgents/connectorContract';
 import { ConnectionNotFoundError } from '../errors';
 import { parseCapabilities, type ConnectionPatch } from '../rows';
 import {
-  GLOBAL_QUEUE,
   MAX_ERROR_CHARS,
   a,
-  mergeRemoteJson,
   type StoreCore,
   type Emit,
 } from './storeCore';
@@ -126,23 +120,6 @@ export async function setConnectionState(core: StoreCore, connectionId: string, 
   });
 }
 
-/** Bridge connections verified with no inbound evidence for > 24 h become 'stale' (persisted). */
-export async function markStale(core: StoreCore, nowDate: Date): Promise<string[]> {
-  return core.write(GLOBAL_QUEUE, () => {
-    const cutoff = new Date(nowDate.getTime() - BRIDGE_STALE_AFTER_MS).toISOString();
-    const rows = core.stmt(
-      `UPDATE persistent_agent_connections SET state = 'stale', updated_at = ?
-        WHERE kind = 'bridge' AND state = 'verified'
-          AND COALESCE(last_seen_at, verified_at, created_at) < ?
-      RETURNING id, agent_id`,
-    ).all(nowDate.toISOString(), cutoff) as Array<{ id: string; agent_id: string }>;
-    return {
-      result: rows.map((r) => r.id),
-      emits: rows.map((r) => a('connection', r.agent_id)),
-    };
-  });
-}
-
 /** A registered connector advanced its version: new descriptor; confirmations of undeclared rows dropped. */
 export async function refreshDescriptor(
   core: StoreCore,
@@ -161,22 +138,6 @@ export async function refreshDescriptor(
     core.stmt(
       `UPDATE persistent_agent_connections SET connector_version = ?, capabilities_json = ?, updated_at = ? WHERE id = ?`,
     ).run(version, JSON.stringify({ descriptor, descriptorVersion: version, observed }), core.iso(), connectionId);
-    return { result: undefined, emits: [a('connection', conn.agent_id)] };
-  });
-}
-
-/** Out-of-band non-secret remote_json merge (a null value stores null). */
-export async function patchRemote(
-  core: StoreCore,
-  connectionId: string,
-  patch: Record<string, unknown>,
-): Promise<void> {
-  return core.write(queueKeyForConnection(core, connectionId), () => {
-    const conn = requireConnection(core, connectionId);
-    const merged = mergeRemoteJson(conn.remote_json, patch);
-    if (merged === conn.remote_json) return { result: undefined, emits: [] };
-    core.stmt('UPDATE persistent_agent_connections SET remote_json = ?, updated_at = ? WHERE id = ?')
-      .run(merged, core.iso(), connectionId);
     return { result: undefined, emits: [a('connection', conn.agent_id)] };
   });
 }

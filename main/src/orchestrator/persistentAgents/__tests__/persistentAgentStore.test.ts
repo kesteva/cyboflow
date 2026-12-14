@@ -13,11 +13,9 @@ import { HandleTakenError } from '../errors';
 import type { NewConnectionRow } from '../rows';
 import { BRIDGE_DESCRIPTOR, CMA_DESCRIPTOR } from '../../../../../shared/types/__tests__/persistentAgentsFixtures';
 import type { PersistentAgentsChangedEvent } from '../../../../../shared/types/persistentAgents';
-import type { InboundBatch } from '../../../services/persistentAgents/connectorContract';
 import {
   ISO_RE,
   allTimestampValues,
-  emptyBatch,
   makeClock,
   makeTestDb,
 } from '../../../services/persistentAgents/__tests__/fakeConnector';
@@ -79,9 +77,17 @@ function setConn(id: string, cols: Record<string, unknown>): void {
   raw.prepare(`UPDATE persistent_agent_connections SET ${keys.map((k) => `${k} = ?`).join(', ')} WHERE id = ?`)
     .run(...keys.map((k) => cols[k]), id);
 }
-const agentMsg = (rid: string, over: Partial<InboundBatch['messages'][number]> = {}): InboundBatch['messages'][number] => ({
-  remoteEventId: rid, author: 'agent', kind: 'text', body: `hello ${rid}`, links: [], remoteCreatedAt: null, ...over,
-});
+/** A pre-cut-over inbound row (an older build mirrored it from the mailbox) in the agent's home thread. */
+function legacyIn(agentId: string, id: string, o: { author?: string; kind?: string } = {}): string {
+  const at = clock.now().toISOString();
+  raw.prepare(
+    `INSERT INTO persistent_agent_thread_messages (id, thread_id, band, order_key, record_kind, sender_kind, addressed_all, body,
+       links_json, at, legacy_direction, legacy_author, legacy_kind, legacy_remote_event_id, created_at, updated_at)
+     VALUES (?, ?, 0, (SELECT COALESCE(MAX(order_key), 0) + 1 FROM persistent_agent_thread_messages WHERE thread_id = ?),
+       'message', 'agent', 0, ?, '[]', ?, 'in', ?, ?, ?, ?, ?)`,
+  ).run(id, agentId, agentId, `hello ${id}`, at, o.author ?? 'agent', o.kind ?? 'text', id, at, at);
+  return id;
+}
 
 describe('createAgent', () => {
   it('the home thread of an agent created here counts as opened, so its records sync without it being viewed', async () => {
@@ -173,8 +179,6 @@ describe('connections the directory took or retired', () => {
     expect(res).toEqual({ connectionId, credentialId: null, lastReference: false });
     expect(conn(connectionId)).toMatchObject({ state: 'revoked', remote_revoke_state: 'done' });
     expect(JSON.parse(String(conn(connectionId).remote_json)).relayState).toBe('revoked');
-    // The read-only pull stops reading a revoked connection.
-    expect(store.listLegacyPullTargets().map((t) => t.id)).not.toContain(connectionId);
   });
 
   it('recordDisconnected offers to forget a credential only for its last live reference', async () => {
@@ -239,14 +243,12 @@ describe('credentials', () => {
 
 describe('reads & misc', () => {
   it('markThreadReadLocally marks pre-cut-over rows up to a message; the agent\'s unread follows', async () => {
-    const { agentId, connectionId } = await seedAgent();
-    const r = await store.applyLegacyPull(connectionId, emptyBatch({
-      messages: [agentMsg('a'), agentMsg('b'), agentMsg('rel', { author: 'relay', kind: 'system' }), agentMsg('c')],
-    }));
+    const { agentId } = await seedAgent();
+    const ids = [legacyIn(agentId, 'a'), legacyIn(agentId, 'b'), legacyIn(agentId, 'rel', { author: 'relay', kind: 'system' }), legacyIn(agentId, 'c')];
     expect(store.homeThreadUnread(agentId)).toBe(3);
-    expect((await store.markThreadReadLocally(agentId, r.insertedMessageIds[1])).unread).toBe(1);
-    expect(threadMsg(r.insertedMessageIds[0]).read_at).not.toBeNull();
-    expect(threadMsg(r.insertedMessageIds[3]).read_at).toBeNull();
+    expect((await store.markThreadReadLocally(agentId, ids[1])).unread).toBe(1);
+    expect(threadMsg(ids[0]).read_at).not.toBeNull();
+    expect(threadMsg(ids[3]).read_at).toBeNull();
     expect((await store.markThreadReadLocally(agentId, null)).unread).toBe(0);
   });
 
@@ -286,12 +288,8 @@ describe('reads & misc', () => {
   });
 
   it('every timestamp is ISO', async () => {
-    const { agentId, connectionId } = await seedAgent();
-    await store.applyLegacyPull(connectionId, emptyBatch({
-      messages: [agentMsg('a', { remoteCreatedAt: '2026-10-07 11:00:00' })], remoteStatus: 'working',
-    }));
+    const { agentId } = await seedAgent();
     await store.enqueueThreadPost({ origin: 'https://cloud.test', accountId: 'acct-1' }, agentId, { body: 'x' }).catch(() => undefined);
-    await store.markStale(clock.now());
     const values = allTimestampValues(raw);
     expect(values.length).toBeGreaterThan(10);
     for (const v of values) expect(v.value, `${v.table}.${v.column}`).toMatch(ISO_RE);

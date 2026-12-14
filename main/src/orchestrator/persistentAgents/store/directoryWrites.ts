@@ -290,13 +290,6 @@ function endpointsOf(summary: ThreadsConnectionSummaryView): { mcpUrl: string | 
   return { mcpUrl: url(o.mcpUrl), httpBase: url(o.httpBase) };
 }
 
-/** The later of two ISO times (either may be null). */
-function laterIso(x: string | null, y: string | null): string | null {
-  if (x === null) return y;
-  if (y === null) return x;
-  return x >= y ? x : y;
-}
-
 // eslint-disable-next-line no-control-regex
 const CLIENT_NAME_STRIP_RE = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g;
 const REDIRECT_HOST_RE = /^[A-Za-z0-9.:[\]-]{1,253}$/;
@@ -311,60 +304,53 @@ function pairedClientOf(v: PairedClient | null | undefined): PairedClient | null
 }
 
 /**
- * Mirror the directory's summary of an agent's connection onto the local row of that connection (matched by its
- * relay connection id), INSIDE the caller's transaction: its state (a row revoked here stays revoked; a 'pending'
- * report does not lower a 'verified' or 'stale' row while the connection is unbound), when it
- * was verified and last heard from (never earlier than what is stored), its pairing facts in remote_json (the
- * Bridge shows the verify checklist from them) and its bind state (a 'bound' row stays bound). Works the same for a connection this machine
- * created and for one it only mirrors. Returns the local connection id when the row became verified by this
- * report (round-trip evidence: a probe or a message picked up), else null.
+ * What a directory summary says about a connection, as remote_json keys (the Bridge's record shape): its pairing
+ * facts (the verify checklist reads them), its last vendor call and pickup, whether it is revoked, and where the
+ * vendor reaches it. Every time is stored as reported (null when the directory has none); a paired client the
+ * directory reports malformed is left out, and so are vendor-facing URLs it does not report (a revoked connection
+ * reports none: the last known URLs stay).
  */
-export function mirrorConnectionSummaryInTxn(
-  core: StoreCore, agentId: string, summary: ThreadsConnectionSummaryView, now: string,
-): string | null {
-  if (typeof summary.connectionId !== 'string' || summary.connectionId === '') return null;
-  const row = core.stmt(
-    `SELECT * FROM persistent_agent_connections WHERE agent_id = ? AND remote_id = ? ORDER BY is_current DESC, created_at DESC LIMIT 1`,
-  ).get(agentId, summary.connectionId) as ConnectionRow | undefined;
-  if (!row) return null;
-  // 'bound' is final for a connection (its protocol-1 mailbox was imported), so a report saying less, such as a
-  // feed page written before the bind completed, does not lower it. Below 'bound' the report is taken as given.
-  const reportedBind = isOneOf(THREADS_BIND_STATES, summary.bindState) ? summary.bindState : null;
-  const bindState = row.bind_state === 'bound' ? 'bound' : reportedBind ?? row.bind_state ?? null;
-  // Until a connection is bound, the directory sees none of its round trips (they happen on the protocol-1
-  // mailbox this machine reads), so its 'pending' there means "no evidence", not "unverified": a local 'verified'
-  // or 'stale' earned from that mailbox is kept. Once bound, the directory's state is applied in both directions.
-  // A re-pair made elsewhere is applied before this (applyDirectoryChangesInTxn).
-  const keepLocal = bindState !== 'bound' && summary.state === 'pending' && (row.state === 'verified' || row.state === 'stale');
-  let state = row.state;
-  if (row.state !== 'revoked' && !keepLocal && isOneOf(THREADS_CONNECTION_STATES, summary.state)) state = summary.state;
-  const remote = parseRemote(row.remote_json);
+function summaryRemotePatch(summary: ThreadsConnectionSummaryView, state: string): Record<string, unknown> {
   const patch: Record<string, unknown> = {
     pairCalledAt: isoOf(summary.pairCalledAt),
-    firstPickupAt: (typeof remote.firstPickupAt === 'string' ? remote.firstPickupAt : null) ?? isoOf(summary.lastPickupAt),
+    lastVendorCallAt: isoOf(summary.lastVendorCallAt),
+    lastPickupAt: isoOf(summary.lastPickupAt),
     relayState: state === 'revoked' ? 'revoked' : 'active',
   };
   const paired = pairedClientOf(summary.pairedClient);
   if (paired !== undefined) patch.pairedClient = paired;
-  // Where the vendor reaches it, so Pairing details work on a machine that only mirrors it. A revoked connection
-  // reports none; the last known URLs stay.
   const endpoints = endpointsOf(summary);
   if (endpoints.mcpUrl !== null) patch.mcpUrl = endpoints.mcpUrl;
   if (endpoints.httpBase !== null) patch.httpBase = endpoints.httpBase;
+  return patch;
+}
+
+/**
+ * Mirror the directory's summary of an agent's connection onto the agent's current local row of that connection
+ * (matched by its relay connection id), INSIDE the caller's transaction, as the directory reports it: its state (over
+ * a row revoked here too), when it was verified and last called by the vendor (last_seen_at), its pairing facts in
+ * remote_json and its bind state. Works the same for a connection this machine created and for one it only mirrors.
+ * A summary naming a connection that is not the agent's current one here (the directory still names the old
+ * connection while a replace runs) changes nothing.
+ */
+export function mirrorConnectionSummaryInTxn(
+  core: StoreCore, agentId: string, summary: ThreadsConnectionSummaryView, now: string,
+): void {
+  if (typeof summary.connectionId !== 'string' || summary.connectionId === '') return;
+  const row = core.stmt(
+    `SELECT * FROM persistent_agent_connections WHERE agent_id = ? AND remote_id = ? AND is_current = 1`,
+  ).get(agentId, summary.connectionId) as ConnectionRow | undefined;
+  if (!row) return;
+  const state = isOneOf(THREADS_CONNECTION_STATES, summary.state) ? summary.state : row.state;
+  const bindState = isOneOf(THREADS_BIND_STATES, summary.bindState) ? summary.bindState : row.bind_state;
   core.stmt(
     `UPDATE persistent_agent_connections
         SET state = ?, verified_at = ?, last_seen_at = ?, remote_json = ?, bind_state = ?, updated_at = ?
       WHERE id = ?`,
   ).run(
-    state,
-    laterIso(row.verified_at, isoOf(summary.verifiedAt)),
-    laterIso(row.last_seen_at, laterIso(isoOf(summary.lastVendorCallAt), isoOf(summary.lastPickupAt))),
-    mergeRemoteJson(row.remote_json, patch),
-    bindState,
-    now,
-    row.id,
+    state, isoOf(summary.verifiedAt), isoOf(summary.lastVendorCallAt),
+    mergeRemoteJson(row.remote_json, summaryRemotePatch(summary, state)), bindState, now, row.id,
   );
-  return row.state !== 'verified' && state === 'verified' ? row.id : null;
 }
 
 // ---------------------------------------------------------------------------
@@ -394,10 +380,9 @@ function localState(s: unknown): string {
 }
 
 /**
- * A row that mirrors a connection of the account directory this machine did not create: no secret, no pairing,
- * never pulled (remote_json.directoryMirror), the Bridge's record shape with what the directory says about it,
- * its vendor-facing URLs included (a re-pairing from this machine shows them). Inserted current. Runs INSIDE the
- * caller's transaction; returns the new row id.
+ * A row for a connection of the account directory this machine did not create: no secret and no pairing code, the
+ * Bridge's record shape with what the directory says about it, its vendor-facing URLs included (a re-pairing from
+ * this machine shows them). Inserted current. Runs INSIDE the caller's transaction; returns the new row id.
  */
 function insertMirrorConnectionInTxn(
   core: StoreCore, identity: ThreadsIdentity, agentId: string, c: ThreadsConnectionSummaryView, now: string,
@@ -405,13 +390,9 @@ function insertMirrorConnectionInTxn(
   const id = core.newId();
   const transport = c.transport === 'relay-http' ? 'relay-http' : 'relay-mcp';
   const state = localState(c.state);
-  const endpoints = endpointsOf(c);
   const remote = {
     v: 1, origin: identity.origin, accountId: identity.accountId, relayConnectionId: c.connectionId, transport, label: null,
-    mcpUrl: endpoints.mcpUrl ?? '', httpBase: endpoints.httpBase ?? '', pairingIssuedAt: null,
-    pairedClient: pairedClientOf(c.pairedClient) ?? null,
-    pairCalledAt: isoOf(c.pairCalledAt), firstInboundAt: null, firstPickupAt: isoOf(c.lastPickupAt),
-    relayState: state === 'revoked' ? 'revoked' : 'active', directoryMirror: true,
+    mcpUrl: '', httpBase: '', pairedClient: null, ...summaryRemotePatch(c, state),
   };
   core.stmt(
     `INSERT INTO persistent_agent_connections
@@ -420,8 +401,7 @@ function insertMirrorConnectionInTxn(
      VALUES (?, ?, 'bridge', 'bridge', 0, ?, ?, NULL, '{}', ?, ?, 1, 1, ?, ?, ?, ?, ?)`,
   ).run(
     id, agentId, transport, state, c.connectionId, JSON.stringify(remote),
-    isOneOf(THREADS_BIND_STATES, c.bindState) ? c.bindState : null, isoOf(c.verifiedAt),
-    laterIso(isoOf(c.lastVendorCallAt), isoOf(c.lastPickupAt)), now, now,
+    isOneOf(THREADS_BIND_STATES, c.bindState) ? c.bindState : null, isoOf(c.verifiedAt), isoOf(c.lastVendorCallAt), now, now,
   );
   return id;
 }
@@ -477,8 +457,6 @@ export function adoptAgentInTxn(core: StoreCore, identity: ThreadsIdentity, agen
  *   The current row is left alone (it may be the replace's new connection, installed here from the replace's
  *   answer); the report once the replace finished decides.
  * - No connection (disconnected elsewhere): the current row is revoked, its remote revoke done.
- * - The same connection reported pending under a higher generation (re-paired elsewhere): a verified or stale
- *   current row goes back to pending.
  * - Another connection is now the agent's (replaced elsewhere, or this machine's own replace whose answer was
  *   lost): the current row is retired (revoked by the directory) and the row for that connection becomes current,
  *   inserted as a mirror when this machine has none. The summary itself is mirrored afterwards.
@@ -525,17 +503,7 @@ export function applyDirectoryChangesInTxn(
     return;
   }
   if (!c || typeof c.connectionId !== 'string' || c.connectionId === '') return;
-  if (cur?.remote_id === c.connectionId) {
-    // Re-paired elsewhere: the same connection, reported pending under a generation above the one held. This
-    // machine raises the held generation on its own repair and replace before the feed carries them, so a higher
-    // generation seen first here is another computer's change. The vendor has to pair again, so a local 'verified'
-    // or 'stale' goes back to 'pending' even while unbound, where the summary mirror would otherwise keep it.
-    if (typeof before.relay_generation === 'number' && isGeneration(agent.generation) && agent.generation > before.relay_generation
-      && c.state === 'pending' && (cur.state === 'verified' || cur.state === 'stale')) {
-      core.stmt(`UPDATE persistent_agent_connections SET state = 'pending', updated_at = ? WHERE id = ?`).run(now, cur.id);
-    }
-    return;
-  }
+  if (cur?.remote_id === c.connectionId) return;
   const known = core.stmt(
     `SELECT * FROM persistent_agent_connections WHERE agent_id = ? AND remote_id = ? ORDER BY created_at DESC LIMIT 1`,
   ).get(before.id, c.connectionId) as ConnectionRow | undefined;

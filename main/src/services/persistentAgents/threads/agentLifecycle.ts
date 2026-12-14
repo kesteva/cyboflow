@@ -146,10 +146,6 @@ function ownedBy(agent: AgentRow, identity: ThreadsTransportIdentity): boolean {
 export class AgentLifecycle {
   constructor(private readonly deps: AgentLifecycleDeps) {}
 
-  private nowIso(): string {
-    return this.deps.now().toISOString();
-  }
-
   private nowMs(): number {
     return this.deps.now().getTime();
   }
@@ -441,7 +437,7 @@ export class AgentLifecycle {
       throw threadsActionError(err);
     }
     const res = end.done;
-    await this.deps.store.recordThreadsRepair(cur.id, res.generation, this.nowIso());
+    await this.deps.store.recordThreadsRepair(cur.id, res.generation);
     this.deps.logger.info('[persistent-agents] connection re-paired through the directory', { agentId, generation: res.generation });
     return { connectionId: cur.id, generation: res.generation, pairingCode: res.pairingCode, token: res.token ?? null };
   }

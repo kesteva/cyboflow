@@ -2,7 +2,7 @@
  * ConnectionService — the connector side of persistent-agent connections: creating a connection's remote object
  * (for the Bridge, POST /bridge/v1/connections) for a new agent or for a reconnect, revoking one the account
  * directory never took (the v1 revoke of an unclaimed connection), vendor control, the in-memory pairing cache,
- * the failure hooks, and the boot cleanup.
+ * a native connection's credential failure, and the boot cleanup.
  *
  * Everything else about a connection's lifecycle (register, bind, replace, repair, disconnect, probe) is the
  * account directory's, run inline by AgentLifecycle: this service keeps no intermediate state of its own.
@@ -361,10 +361,6 @@ export class ConnectionService {
     });
   }
 
-  private forgetPairing(relayConnectionId: string | null | undefined): void {
-    if (relayConnectionId) this.pairings.delete(relayConnectionId);
-  }
-
   /**
    * The remembered payload of a local connection's relay connection (token and brief always null) while unexpired and
    * while the agent is still at the generation it was issued under.
@@ -384,7 +380,7 @@ export class ConnectionService {
   }
 
   // -------------------------------------------------------------------------
-  // Failure hooks
+  // Credential failure
   // -------------------------------------------------------------------------
 
   /** A native connection's own credential was rejected. (Bridge connections never get 'auth'.) */
@@ -394,16 +390,6 @@ export class ConnectionService {
     await this.deps.store.setConnectionState(connectionId, {
       state: 'auth_failed', errorKind: 'auth', lastError: err.message, authRetryAt: null, credentialStateIfAuth: 'auth_failed',
     });
-  }
-
-  /** The remote connection is gone or revoked (send/pull 404/409, doorbell 4410, directory refresh). */
-  async onConnectionGone(connectionId: string, reason: ConnectorError | string): Promise<void> {
-    const row = this.deps.store.getConnectionRow(connectionId);
-    if (!row) return;
-    const errorKind = typeof reason === 'string' ? reason : reason.kind;
-    const lastError = typeof reason === 'string' ? 'The remote connection is gone.' : reason.message;
-    await this.deps.store.setConnectionState(connectionId, { state: 'revoked', errorKind, lastError });
-    this.forgetPairing(row.remote_id);
   }
 
   // -------------------------------------------------------------------------

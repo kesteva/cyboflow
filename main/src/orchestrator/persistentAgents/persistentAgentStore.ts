@@ -45,16 +45,14 @@ import type {
   ThreadSummaryView,
   ThreadSyncPage,
 } from '../../../../shared/types/relayProtocol';
-import type { ConnectOutcome, InboundBatch } from '../../services/persistentAgents/connectorContract';
+import type { ConnectOutcome } from '../../services/persistentAgents/connectorContract';
 import type {
   AgentRow,
-  ApplyInboundResult,
   ConnectionPatch,
   ConnectionRow,
   CredentialRow,
   EventRow,
   NewConnectionRow,
-  PumpTargetRow,
   DeleteLedgerRow,
   DeliveryRow,
   FeedStateRow,
@@ -102,8 +100,7 @@ export type { OrderedThreadMessage, ThreadHistoryState, ThreadMessagePage } from
 export type { ClaimedPost, NewPostInput, SettlePostOutcome, SettlePostResult } from './store/postWrites';
 export type { AgentToRegister } from './store/directoryWrites';
 export { HANDLE_CONFLICT_COPY, checkAgentRename } from './store/directoryWrites';
-export type { BindCandidate, LegacyAmbiguousOutcome, LegacyAmbiguousSettle } from './store/cutoverWrites';
-export { CUTOVER_UNCONFIRMED_COPY } from './store/cutoverWrites';
+export type { BindCandidate } from './store/cutoverWrites';
 
 export type PersistentAgentStoreOptions = StoreCoreOptions;
 
@@ -144,19 +141,9 @@ export class PersistentAgentStore {
     return connectionWrites.setConnectionState(this.core, connectionId, patch);
   }
 
-  /** Bridge connections verified with no inbound evidence for > 24 h become 'stale' (persisted). */
-  markStale(nowDate: Date): Promise<string[]> {
-    return connectionWrites.markStale(this.core, nowDate);
-  }
-
   /** A registered connector advanced its version: new descriptor; confirmations of undeclared rows dropped. */
   refreshDescriptor(connectionId: string, descriptor: ConnectorCapabilities, version: number): Promise<void> {
     return connectionWrites.refreshDescriptor(this.core, connectionId, descriptor, version);
-  }
-
-  /** Out-of-band non-secret remote_json merge (a null value stores null). */
-  patchRemote(connectionId: string, patch: Record<string, unknown>): Promise<void> {
-    return connectionWrites.patchRemote(this.core, connectionId, patch);
   }
 
   /** A swap target an older build left (boot cleanup): removed, or retired when thread messages name it. */
@@ -246,15 +233,6 @@ export class PersistentAgentStore {
     return reads.listCreatingRemote(this.core);
   }
 
-  findConnectionIdByRemoteId(connectorId: string, remoteId: string): string | null {
-    return reads.findConnectionIdByRemoteId(this.core, connectorId, remoteId);
-  }
-
-  /** The connector wiring's directory: live, non-revoked current or swap rows of one connector. */
-  listHandleRows(connectorId: string): ConnectionRow[] {
-    return reads.listHandleRows(this.core, connectorId);
-  }
-
   /** The ONLY method that returns ciphertext (read solely by CredentialService.secret). */
   getCredentialCiphertext(id: string): { cipher: Buffer; version: number; state: string } | null {
     return reads.getCredentialCiphertext(this.core, id);
@@ -268,7 +246,7 @@ export class PersistentAgentStore {
     return reads.listCredentialRows(this.core);
   }
 
-  /** Live references (agent not archived; connection not revoked unless it is a swap target). */
+  /** Live references (agent not archived; connection not revoked). */
   listCredentialReferenceRows(credentialId?: string): CredentialReferenceRow[] {
     return reads.listCredentialReferenceRows(this.core, credentialId);
   }
@@ -498,9 +476,9 @@ export class PersistentAgentStore {
     return lifecycleWrites.recordAgentGeneration(this.core, agentId, generation);
   }
 
-  /** The directory re-paired the connection: pending again, pairing facts cleared, new generation. */
-  recordThreadsRepair(connectionId: string, generation: number, issuedAt: string): Promise<void> {
-    return lifecycleWrites.recordThreadsRepair(this.core, connectionId, generation, issuedAt);
+  /** The directory re-paired the connection: pending again, unverified, pairing facts cleared, new generation. */
+  recordThreadsRepair(connectionId: string, generation: number): Promise<void> {
+    return lifecycleWrites.recordThreadsRepair(this.core, connectionId, generation);
   }
 
   /** The agent's current connection was disconnected remotely: revoked here, revoke done, generation recorded. */
@@ -510,17 +488,7 @@ export class PersistentAgentStore {
 
   // ---- Cut-over of connections to agent threads (store/cutoverWrites.ts) -----------------------------
 
-  /** Connections whose mailbox is read, read-only, until they are bound. */
-  listLegacyPullTargets(): PumpTargetRow[] {
-    return cutoverWrites.listLegacyPullTargets(this.core);
-  }
-
-  /** One read-only pull mirrored into the agent's home thread, with the connection's facts (one transaction). */
-  applyLegacyPull(connectionId: string, batch: InboundBatch, opts: { expectedRelayEpoch?: number | null } = {}): Promise<ApplyInboundResult> {
-    return cutoverWrites.applyLegacyPull(this.core, connectionId, batch, opts);
-  }
-
-  /** A connection's bind state as this machine learned it (never lowered). */
+  /** A connection's bind state as this machine's bind call answered it (never lowered). */
   recordConnectionBindState(connectionId: string, state: ThreadsBindState): Promise<boolean> {
     return cutoverWrites.recordConnectionBindState(this.core, connectionId, state);
   }
@@ -528,16 +496,6 @@ export class PersistentAgentStore {
   /** Agents of this account in the directory whose current connection is live and not bound yet. */
   listBindCandidates(identity: ThreadsIdentity): cutoverWrites.BindCandidate[] {
     return cutoverWrites.listBindCandidates(this.core, identity);
-  }
-
-  /** The agent's pre-thread sends whose outcome is unknown. */
-  listLegacyAmbiguous(agentId: string): ThreadMessageRow[] {
-    return cutoverWrites.listLegacyAmbiguous(this.core, agentId);
-  }
-
-  /** Settle an ambiguous pre-thread send before the bind: awaiting import, re-posted, or failed with Resend. */
-  settleLegacyAmbiguous(messageId: string, outcome: cutoverWrites.LegacyAmbiguousOutcome): Promise<cutoverWrites.LegacyAmbiguousSettle> {
-    return cutoverWrites.settleLegacyAmbiguous(this.core, messageId, outcome);
   }
 
   // ---- Delete ledger (store/deleteLedgerWrites.ts) ---------------------------------------------------
