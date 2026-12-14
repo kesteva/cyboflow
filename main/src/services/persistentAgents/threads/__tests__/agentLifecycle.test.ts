@@ -336,6 +336,10 @@ describe('AgentLifecycle: repair, probe', () => {
     await expect(lifecycle.repair(agent.agentId)).rejects.toMatchObject({ name: 'ConnectorError', kind: 'conflict', code: 'generation_conflict' });
     expect(m.store.getAgentRow(agent.agentId)?.relay_generation).toBe(2);
     const urlBefore = JSON.parse(m.store.getConnectionRow(agent.connectionId)?.remote_json ?? '{}').mcpUrl;
+    // The previous pairing's last vendor call, as the directory reported it.
+    m.raw.prepare(
+      `UPDATE persistent_agent_connections SET last_seen_at = ?, remote_json = json_set(remote_json, '$.lastVendorCallAt', ?) WHERE id = ?`,
+    ).run('2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', agent.connectionId);
     const r = await lifecycle.repair(agent.agentId);
     expect(r).toMatchObject({ connectionId: agent.connectionId, generation: 3, token: null });
     expect(m.store.getCurrentConnection(agent.agentId)?.id).toBe(agent.connectionId);
@@ -345,7 +349,10 @@ describe('AgentLifecycle: repair, probe', () => {
     expect(bodies).toEqual([1, 2]);
     const row = m.store.getConnectionRow(agent.connectionId)!;
     expect(row.state).toBe('pending');
-    expect(JSON.parse(row.remote_json ?? '{}')).toMatchObject({ pairedClient: null, pairCalledAt: null });
+    expect(row.last_seen_at).toBeNull();
+    expect(JSON.parse(row.remote_json ?? '{}')).toMatchObject({
+      pairedClient: null, pairCalledAt: null, lastPickupAt: null, lastVendorCallAt: null,
+    });
     expect(relay.records(agent.agentId).filter((x) => x.system?.code === 'connection_repaired')).toHaveLength(2);
   });
 

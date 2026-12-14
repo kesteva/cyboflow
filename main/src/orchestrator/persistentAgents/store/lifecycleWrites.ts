@@ -86,7 +86,8 @@ export function recordAgentGeneration(core: StoreCore, agentId: string, generati
 
 /**
  * The directory re-paired the connection under a new generation (its answer): the row is pending again, unverified,
- * with the previous pairing's facts cleared as the directory clears them, and the agent takes the generation.
+ * with the previous pairing's facts cleared as the directory clears them (its last vendor call included: the
+ * checklist's "first call" is a call made with the new pairing), and the agent takes the generation.
  */
 export function recordThreadsRepair(core: StoreCore, connectionId: string, generation: number): Promise<void> {
   return core.write(queueKeyForConnection(core, connectionId), () => {
@@ -95,11 +96,11 @@ export function recordThreadsRepair(core: StoreCore, connectionId: string, gener
     if (!row) return { result: undefined, emits: [] };
     core.stmt(
       `UPDATE persistent_agent_connections
-          SET state = CASE WHEN state = 'revoked' THEN state ELSE 'pending' END, verified_at = NULL, remote_json = ?,
-              error_kind = NULL, last_error = NULL, updated_at = ?
+          SET state = CASE WHEN state = 'revoked' THEN state ELSE 'pending' END, verified_at = NULL, last_seen_at = NULL,
+              remote_json = ?, error_kind = NULL, last_error = NULL, updated_at = ?
         WHERE id = ?`,
     ).run(
-      mergeRemoteJson(row.remote_json, { pairedClient: null, pairCalledAt: null, lastPickupAt: null }),
+      mergeRemoteJson(row.remote_json, { pairedClient: null, pairCalledAt: null, lastPickupAt: null, lastVendorCallAt: null }),
       now, connectionId,
     );
     raiseGenerationInTxn(core, row.agent_id, generation, now);
