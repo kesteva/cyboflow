@@ -24,11 +24,7 @@ function harness(o: HarnessOptions = {}): BridgeHarness {
   const relay = o.relay ?? new FakeRelay();
   v2State = { threadsEnabled: true };
   v2Paths = [];
-  const factory: DoorbellSocketFactory = (url, headers) => {
-    const s = new FakeWebSocket(url, headers);
-    relay.attachSocket(s);
-    return s;
-  };
+  const factory: DoorbellSocketFactory = (url, headers) => new FakeWebSocket(url, headers);
   const routed = ((input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
     if (url.pathname.startsWith(`${THREADS_API_BASE}/`)) {

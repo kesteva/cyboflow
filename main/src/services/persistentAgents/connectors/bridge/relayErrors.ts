@@ -37,10 +37,9 @@ export type RelayErrorKind =
   | 'network' | 'server_error' | 'bad_response'
   | 'update_required' | 'unauthorized' | 'device_revoked' | 'not_entitled'
   | 'not_found' | 'connection_revoked' | 'connection_limit' | 'connection_init_failed'
-  | 'stale_epoch' | 'ack_beyond_served'
-  // A protocol-1 data-plane or lifecycle call on a connection whose agent-thread bind has begun (426
-  // connection_bound): the connection is bound (possibly by another computer) and is served through the thread
-  // API now. Not an update request.
+  // A protocol-1 call (the v1 revoke) on a connection whose agent-thread bind has begun (426 connection_bound):
+  // the connection is bound (possibly by another computer) and is served through the thread API. Not an update
+  // request.
   | 'connection_bound'
   | 'rate_limited' | 'unavailable' | 'revoke_pending'
   | 'invalid_request' | 'too_large' | 'unexpected'
@@ -49,8 +48,6 @@ export type RelayErrorKind =
 
 /** Only the numeric/enum facts of a relay error body the desktop needs; never the raw body. */
 export interface RelayErrorDetails {
-  epoch?: number;
-  maxServed?: number;
   max?: number;
   min?: number;
   field?: string;
@@ -152,10 +149,6 @@ export function parseRelayErrorDetails(body: unknown): RelayErrorDetails {
   if (raw === null || typeof raw !== 'object') return {};
   const d = raw as Record<string, unknown>;
   const out: RelayErrorDetails = {};
-  const epoch = safeInt(d.epoch);
-  if (epoch !== undefined) out.epoch = epoch;
-  const maxServed = safeInt(d.maxServed);
-  if (maxServed !== undefined) out.maxServed = maxServed;
   const max = safeInt(d.max);
   if (max !== undefined) out.max = max;
   const min = safeInt(d.min);
@@ -220,8 +213,6 @@ export function classifyRelayResponse(input: ClassifyInput): ClassifiedFailure {
     switch (code) {
       case 'connection_revoked': return { error: mk('connection_revoked'), backoffClass: null };
       case 'connection_limit': return { error: mk('connection_limit'), backoffClass: null };
-      case 'stale_epoch': return { error: mk('stale_epoch'), backoffClass: null };
-      case 'ack_beyond_served': return { error: mk('ack_beyond_served'), backoffClass: null };
       default: return { error: mk('unexpected'), backoffClass: null };
     }
   }
@@ -439,8 +430,6 @@ export function toConnectorError(e: unknown, op: BridgeOp): ConnectorError {
       return new ConnectorError('conflict', msg, { httpStatus, code: THREADS_ERROR_CODES.connection_bound });
     case 'threads_disabled':
       return new ConnectorError('retryable', msg, { httpStatus, code: e.code, retryAfterMs: e.retryAfterMs });
-    case 'stale_epoch':
-    case 'ack_beyond_served':
     case 'unexpected':
     default:
       return new ConnectorError('permanent', msg, {

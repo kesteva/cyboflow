@@ -25,6 +25,6 @@ export type BridgeStatus =
 /** The protocol-1 calls the Bridge still makes: create a connection, and revoke one the directory never took. */
 export type BridgeOp = 'connect' | 'revoke';
 
-export type BridgeSeam = 'relay-drain' | 'connector-send' | 'connector-verify' | 'bridge-doorbell' | 'bridge-threads';
+export type BridgeSeam = 'relay-drain' | 'connector-verify' | 'bridge-doorbell' | 'bridge-threads';
 
 export type CaptureSeamErrorFn = (seam: string, err: unknown, tags?: Record<string, string>) => void;

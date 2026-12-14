@@ -10,12 +10,8 @@ import { FakeWebSocket } from './fakeWebSocket';
 
 let wiring: ConnectorWiring | null = null;
 
-function socketFactory(relay: FakeRelay): DoorbellSocketFactory {
-  return (url, headers) => {
-    const s = new FakeWebSocket(url, headers);
-    relay.attachSocket(s);
-    return s;
-  };
+function socketFactory(): DoorbellSocketFactory {
+  return (url, headers) => new FakeWebSocket(url, headers);
 }
 
 function setup(env: NodeJS.ProcessEnv = {}) {
@@ -23,7 +19,7 @@ function setup(env: NodeJS.ProcessEnv = {}) {
   const relay = new FakeRelay();
   const cloud = new FakeCloud({ fetch: relay.fetch });
   const core = new FakeCore(cloud);
-  wiring = wireBridgeConnector(core, { createWebSocket: socketFactory(relay), env, random: () => 1 });
+  wiring = wireBridgeConnector(core, { createWebSocket: socketFactory(), env, random: () => 1 });
   return { relay, cloud, core, wiring };
 }
 

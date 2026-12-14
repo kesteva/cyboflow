@@ -586,9 +586,9 @@ describe('ThreadsRelayClient error table', () => {
   });
 
   it('maps every non-protocol relay error kind', () => {
-    const kinds: RelayErrorKind[] = ['signed_out', 'network', 'server_error', 'not_found', 'too_large', 'stale_epoch'];
+    const kinds: RelayErrorKind[] = ['signed_out', 'network', 'server_error', 'not_found', 'too_large', 'unexpected'];
     expect(kinds.map((kind) => toThreadsTransportError(new RelayHttpError({ status: 0, code: kind, kind })).kind))
-      .toEqual(['paused', 'network', 'server_error', 'not_found', 'invalid', 'stale']);
+      .toEqual(['paused', 'network', 'server_error', 'not_found', 'invalid', 'unexpected']);
     expect(toThreadsTransportError(new Error('boom')).kind).toBe('unexpected');
     expect(toThreadsTransportError(new Error('boom')).message).not.toContain('boom');
   });

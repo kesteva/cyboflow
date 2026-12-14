@@ -84,9 +84,9 @@ function closeDb(): void {
   dbService = null;
 }
 
-interface ConnRowView { remote_id: string; inbound_cursor: string | null; relay_epoch: number | null; remote_json: string | null; state: string; bind_state: string | null }
+interface ConnRowView { remote_id: string; remote_json: string | null; state: string; bind_state: string | null }
 function connRow(connectionId: string): ConnRowView {
-  return raw().prepare('SELECT remote_id, inbound_cursor, relay_epoch, remote_json, state, bind_state FROM persistent_agent_connections WHERE id = ?')
+  return raw().prepare('SELECT remote_id, remote_json, state, bind_state FROM persistent_agent_connections WHERE id = ?')
     .get(connectionId) as ConnRowView;
 }
 
