@@ -200,7 +200,7 @@ describe('PersistentAgentsService', () => {
     const svc = makeService(ON, threads);
     const { agentId, connectionId } = await seed();
     const v = await svc.verify({ connectionId });
-    expect(v).toMatchObject({ connectionId, state: 'pending', probeQueued: true });
+    expect(v).toMatchObject({ connectionId, state: 'pending' });
     expect(threads.lifecycle.probe).toHaveBeenCalledWith(agentId);
     expect(fake.calls.filter((c) => c.method === 'verify' || c.method === 'reconcile')).toEqual([]);
     // A refusal is the action's answer.
@@ -354,7 +354,7 @@ describe('PersistentAgentsService', () => {
     await svc.control({ agentId, verb: 'interrupt' });
     expect(fake.calls.filter((c) => c.method === 'control')).toHaveLength(1);
     expect((await svc.repairPairing({ connectionId })).pairingCode).toBe('AMBER-RIVER-1001');
-    expect((await svc.verify({ connectionId })).probeQueued).toBe(true);
+    expect((await svc.verify({ connectionId })).connectionId).toBe(connectionId);
     expect(threads.lifecycle.probe).toHaveBeenCalledWith(agentId);
     await svc.switchConnection({ agentId, connection: BRIDGE });
     expect(threads.lifecycle.reconnect).toHaveBeenCalledWith({ agentId, connection: BRIDGE });

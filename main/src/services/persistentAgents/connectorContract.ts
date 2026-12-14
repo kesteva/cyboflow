@@ -18,7 +18,7 @@ export interface ConnectorDeps {
 
 export interface ConnectorCallOptions {
   /**
-   * Always passed: AbortSignal.timeout(15_000) control/connect/disconnect; 10_000 a revoke at boot. It bounds the
+   * Always passed: AbortSignal.timeout(15_000) control/connect/disconnect. It bounds the
    * WHOLE call. A connector MUST pass it to every network request AND every internal wait (rate budget, retry
    * sleep); when it aborts, the call rejects within ~0 ms with ConnectorError('retryable', …, { code: 'timeout' }).
    */
@@ -84,7 +84,7 @@ export interface AgentConnector {
   connect(req: ConnectRequest, o: ConnectorCallOptions): Promise<ConnectOutcome>;
   /** Best-effort remote cleanup when the core could not persist a successful connect. Never throws. */
   rollbackConnect?(req: ConnectRequest, outcome: ConnectOutcome, o: ConnectorCallOptions): Promise<void>;
-  /** Remote revoke. Idempotent. Throw ConnectorError('retryable') to be retried; resolve when already gone. */
+  /** Remote revoke, awaited by the action that asked for it (nothing retries it later). Idempotent; resolves when already gone. */
   disconnect(h: ConnectionHandle, o: ConnectorCallOptions): Promise<void>;
   control?(h: ConnectionHandle, verb: ControlVerb, o: ConnectorCallOptions): Promise<void>;
   /**

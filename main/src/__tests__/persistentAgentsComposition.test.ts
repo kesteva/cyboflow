@@ -297,7 +297,7 @@ describe('composePersistentAgents', () => {
     await new Promise((resolve) => setTimeout(resolve, 10));
     expect(relay.requests.filter((r) => r.route === 'probeAgent')).toHaveLength(0);
     // "Send a test message": one directory probe; the vendor's next read picks it up and the connection is verified.
-    expect((await c.service.verify({ connectionId: n })).probeQueued).toBe(true);
+    expect((await c.service.verify({ connectionId: n })).connectionId).toBe(n);
     expect(relay.requests.filter((r) => r.route === 'probeAgent')).toHaveLength(1);
     relay.vendorRead(agentId);
     await c.threads?.feed.runNow();

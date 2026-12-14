@@ -376,8 +376,6 @@ export interface VerifyView {
   connectionId: string;
   state: ConnectionState;
   facts: VerifyFact[];
-  /** A probe message is (now) queued on this connection. */
-  probeQueued: boolean;
 }
 
 // ==== Views (main → renderer) ===============================================================

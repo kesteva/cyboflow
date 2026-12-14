@@ -574,7 +574,7 @@ export class PersistentAgentsService implements PersistentAgentsFacade {
       kind: toConnectorKind(after.kind), state: toConnectionState(after.state), lastSeenAt: after.last_seen_at,
       verifiedAt: after.verified_at,
     }, this.deps.now().getTime());
-    return { connectionId: after.id, state, facts: this.factsOf(after), probeQueued: true };
+    return { connectionId: after.id, state, facts: this.factsOf(after) };
   }
 
   /** The connection's verify checklist: the connector's live facts when it has them, else the stored ones. */

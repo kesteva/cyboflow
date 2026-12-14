@@ -113,13 +113,17 @@ export interface ConnectionRow {
   credential_id: string | null;
   remote_id: string | null;
   remote_json: string | null;
+  /** Unused since the protocol-1 pull was removed (kept in the schema, never written). */
   inbound_cursor: string | null;
+  /** Unused since the protocol-1 pull was removed (kept in the schema, never written). */
   relay_epoch: number | null;
   capabilities_json: string;
   verify_json: string | null;
   is_current: number;
   generation: number;
   connect_state: string | null;
+  /** swap_* and remote_revoke_*: unused since a reconnect is one directory replace and a disconnect the directory's
+   *  (kept in the schema, never written). */
   swap_state: string | null;
   swap_from_connection_id: string | null;
   swap_started_at: string | null;

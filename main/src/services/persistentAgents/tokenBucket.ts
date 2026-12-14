@@ -1,6 +1,6 @@
 /**
- * Per-budget-key token buckets for connector calls. Pulls, sends, reconcile items, verifies, controls and
- * remote revokes each take one token from the connection's key. Default keys: `cred:<credentialId>` or
+ * Per-budget-key token buckets for connector calls. Controls and remote revokes each take one token from the
+ * connection's key. Default keys: `cred:<credentialId>` or
  * `conn:<connectionId>` at 120/min; a connector overrides with budget() (the Bridge: one device-wide key
  * whose capacity equals its own internal request budget, so the core never dispatches calls that would
  * then queue inside the connector).

@@ -103,7 +103,7 @@ beforeEach(async () => {
   connectMutate = vi.fn().mockResolvedValue({ ok: true, agentId: 'a1', connectionId: 'conn-1', pairing: pairing() });
   switchMutate = vi.fn();
   repairMutate = vi.fn();
-  verifyMutate = vi.fn().mockResolvedValue({ ok: true, connectionId: 'conn-1', state: 'pending', facts: [], probeQueued: true });
+  verifyMutate = vi.fn().mockResolvedValue({ ok: true, connectionId: 'conn-1', state: 'pending', facts: [] });
   getPairingQuery = vi.fn().mockResolvedValue(null);
   useCloudAccountStore.setState({ ...cloudInitial, status: null, actionError: null, pending: null });
   usePersistentAgentsStore.setState({ featureStatus: null, connectors: null, agents: [], agentsStatus: 'idle', threads: {} });

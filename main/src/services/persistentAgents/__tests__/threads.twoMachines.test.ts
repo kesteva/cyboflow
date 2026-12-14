@@ -273,7 +273,7 @@ describe('two machines, one account: the cut-over and parity of the home thread'
     const bConn = b.comp.service.listAgents({ includeArchived: false })[0].connection;
     if (!bConn) throw new Error('B has no connection for the adopted agent');
     const probesBefore = relay.requests.filter((q) => q.route === 'probeAgent' && q.deviceId === 'dev_b').length;
-    expect((await b.comp.service.verify({ connectionId: bConn.id })).probeQueued).toBe(true);
+    expect((await b.comp.service.verify({ connectionId: bConn.id })).connectionId).toBe(bConn.id);
     expect(relay.requests.filter((q) => q.route === 'probeAgent' && q.deviceId === 'dev_b')).toHaveLength(probesBefore + 1);
 
     // Repair from A: a new generation that B follows.
@@ -309,7 +309,7 @@ describe('two machines, one account: the cut-over and parity of the home thread'
     expect(generation(a)).toBe(4);
     // And a probe works from A on the connection it only mirrors.
     if (!aConn) throw new Error('A has no current connection');
-    expect((await a.comp.service.verify({ connectionId: aConn.id })).probeQueued).toBe(true);
+    expect((await a.comp.service.verify({ connectionId: aConn.id })).connectionId).toBe(aConn.id);
     // The thread is still the same on both.
     await settle(a, b);
     expect(new Set(bodies(a))).toEqual(new Set(bodies(b)));
