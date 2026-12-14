@@ -164,9 +164,8 @@ export function connectDialogReducer(s: ConnectDialogState, a: ConnectDialogActi
     case 'busy':
       return s.step === 'pairing' ? { ...s, busy: a.busy, error: a.busy === null ? s.error : null } : s;
     case 'repaired':
-      return s.step === 'pairing' && s.connectionId === a.connectionId
-        ? { ...s, pairing: a.pairing, busy: null, error: null }
-        : s;
+      // A new code for the agent's live connection (it may have changed while the dialog was open) replaces both.
+      return s.step === 'pairing' ? { ...s, connectionId: a.connectionId, pairing: a.pairing, busy: null, error: null } : s;
     case 'pairingFailed':
       return s.step === 'pairing' ? { ...s, busy: null, error: { code: a.code, message: a.message } } : s;
   }
@@ -338,6 +337,11 @@ export function ConnectAgentDialog({
 
   const pairingAgent: AgentViewT | null =
     state.step === 'pairing' ? (agents.find((a) => a.id === state.agentId) ?? null) : null;
+  // The agent's connection as it is now: another computer may have replaced it while the dialog was open. A code
+  // issued for an earlier connection is not shown next to it, and the card's actions act on the live one.
+  const liveConnectionId: string | null =
+    state.step === 'pairing' ? (pairingAgent?.connection?.id ?? state.connectionId) : null;
+  const shownPairing = state.step === 'pairing' && liveConnectionId === state.connectionId ? state.pairing : null;
 
   const handleFailure = useCallback(
     (res: { error: Parameters<typeof failureCopy>[0]['error']; message: string; field?: Parameters<typeof failureCopy>[0]['field'] }): ReturnType<typeof failureCopy> => {
@@ -384,8 +388,8 @@ export function ConnectAgentDialog({
   };
 
   const newCode = async (): Promise<void> => {
-    if (state.step !== 'pairing') return;
-    const connectionId = state.connectionId;
+    if (state.step !== 'pairing' || liveConnectionId === null) return;
+    const connectionId = liveConnectionId;
     dispatch({ type: 'busy', busy: 'repair' });
     const res = await repairPairing(connectionId);
     if (res.ok) dispatch({ type: 'repaired', connectionId, pairing: res.pairing });
@@ -393,9 +397,9 @@ export function ConnectAgentDialog({
   };
 
   const sendTest = async (): Promise<void> => {
-    if (state.step !== 'pairing') return;
+    if (state.step !== 'pairing' || liveConnectionId === null) return;
     dispatch({ type: 'busy', busy: 'verify' });
-    const res = await verify(state.connectionId);
+    const res = await verify(liveConnectionId);
     if (res.ok) dispatch({ type: 'busy', busy: null });
     else dispatch({ type: 'pairingFailed', code: res.error, message: handleFailure(res).copy });
   };
@@ -438,7 +442,7 @@ export function ConnectAgentDialog({
               agent={pairingAgent}
               vendor={state.vendor}
               transport={state.transport}
-              pairing={state.pairing}
+              pairing={shownPairing}
               busy={state.busy}
               error={state.error}
               onNewCode={() => void newCode()}

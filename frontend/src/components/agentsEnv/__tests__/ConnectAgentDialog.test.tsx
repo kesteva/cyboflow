@@ -412,6 +412,37 @@ describe('ConnectAgentDialog: pairing', () => {
     await waitFor(() => expect(verifyMutate).toHaveBeenCalledWith({ connectionId: 'conn-1' }));
   });
 
+  it('the agent\'s connection replaced while open: the old code is not shown and the actions use the live connection', async () => {
+    serverAgents = [makeAgent({ connection: makeConnection({ state: 'pending', verifyFacts: DEFAULT_PAIRING_FACTS }) })];
+    usePersistentAgentsStore.setState({ agents: serverAgents });
+    repairMutate.mockResolvedValue({ ok: true, pairing: pairing({ connectionId: 'conn-2', pairingCode: 'NEXT-OTTER-0007' }) });
+    open();
+    await pickVendor('openai-dots');
+    fireEvent.click(await screen.findByTestId('connect-submit'));
+    expect(await screen.findByTestId('pairing-code')).toHaveTextContent('AMBER-FALCON-4821');
+    serverAgents = [makeAgent({ connection: makeConnection({ id: 'conn-2', state: 'pending', verifyFacts: DEFAULT_PAIRING_FACTS }) })];
+    act(() => usePersistentAgentsStore.setState({ agents: serverAgents }));
+    await waitFor(() => expect(screen.queryByText('AMBER-FALCON-4821')).toBeNull());
+    fireEvent.click(screen.getByTestId('pairing-new-code'));
+    await waitFor(() => expect(repairMutate).toHaveBeenCalledWith({ connectionId: 'conn-2' }));
+    expect(await screen.findByTestId('pairing-code')).toHaveTextContent('NEXT-OTTER-0007');
+    serverAgents = [makeAgent({
+      connection: makeConnection({
+        id: 'conn-2',
+        state: 'pending',
+        pairedClient: { name: 'ChatGPT', redirectHost: 'chatgpt.com', pairedAt: '2026-10-07T10:01:00.000Z' },
+        verifyFacts: [
+          DEFAULT_PAIRING_FACTS[0],
+          { key: 'paired', label: 'Paired with', at: '2026-10-07T10:01:00.000Z', status: 'done', subject: { name: 'ChatGPT', host: 'chatgpt.com' } },
+          DEFAULT_PAIRING_FACTS[2],
+        ],
+      }),
+    })];
+    act(() => usePersistentAgentsStore.setState({ agents: serverAgents }));
+    fireEvent.click(await screen.findByTestId('pairing-send-test'));
+    await waitFor(() => expect(verifyMutate).toHaveBeenCalledWith({ connectionId: 'conn-2' }));
+  });
+
   it('the checklist renders from connection.verifyFacts for relay-http rows', async () => {
     connectMutate.mockResolvedValue({
       ok: true, agentId: 'a1', connectionId: 'conn-1',
@@ -727,12 +758,13 @@ describe('connectDialogReducer', () => {
     expect(paired).toMatchObject({ step: 'pairing', mode: 'reconnect', connectionId: 'c2' });
   });
 
-  it('a late repaired action for another connection is ignored', () => {
+  it('a repaired action names the connection its code is for (the agent\'s live one)', () => {
     const paired = connectDialogReducer(
       connectDialogReducer(vendor, { type: 'pickVendor', vendor: 'openai-dots', connectorId: 'bridge' }),
       { type: 'connected', agentId: 'a1', connectionId: 'c1', pairing: null },
     );
-    expect(connectDialogReducer(paired, { type: 'repaired', connectionId: 'other', pairing: pairing() })).toBe(paired);
+    expect(connectDialogReducer(paired, { type: 'repaired', connectionId: 'c2', pairing: pairing() }))
+      .toMatchObject({ step: 'pairing', connectionId: 'c2', pairing: { pairingCode: 'AMBER-FALCON-4821' } });
   });
 
   it('resume enters pairing without a code', () => {
