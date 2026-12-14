@@ -297,8 +297,6 @@ export class BridgeConnector implements AgentConnector {
       remoteId: res.connectionId,
       remote: { ...remote },
       transport,
-      inboundCursor: null,
-      relayEpoch: null,
       pairing,
       facts: [{
         key: mcp ? 'pairing-issued' : 'token-issued',

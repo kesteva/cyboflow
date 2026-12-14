@@ -63,8 +63,6 @@ function httpOutcome(fake: FakeConnector, token: string, n: number): ConnectOutc
       httpBase, mcpUrl: `https://relay.example.test/mcp/remote-http-${n}`,
     },
     transport: 'relay-http',
-    inboundCursor: null,
-    relayEpoch: 1,
     pairing: {
       kind: 'bridge',
       connectionId: req.connectionId,
@@ -194,8 +192,6 @@ describe('cyboflow.persistentAgents: secrets never appear', () => {
     clean.push(['getThread', await api.getThread({ agentId: bridgeAgentId })]);
     clean.push(['getThread(native)', await api.getThread({ agentId: nativeConnected.agentId })]);
     clean.push(['markRead', await api.markRead({ agentId: bridgeAgentId })]);
-    clean.push(['getActivity', await api.getActivity({ agentId: bridgeAgentId })]);
-    clean.push(['getUsage', await api.getUsage({ agentId: bridgeAgentId })]);
 
     // repairPairing: a NEW token from the account directory, returned once
     const repaired = await api.repairPairing({ connectionId: bridgeConnectionId });

@@ -25,7 +25,6 @@ import {
   HISTORY_DISCLOSURE_VERSION,
   PERSISTENT_AGENT_MAX_THREAD_MESSAGE_BYTES,
   GROUP_THREAD_DISCLOSURE_VERSION,
-  type ActivityView,
   type AgentThreadAddMemberInput,
   type AgentThreadContinueOutcome,
   type AgentThreadCreateInput,
@@ -54,7 +53,6 @@ import {
   type SendInput,
   type ThreadLoadOlderResult,
   type ThreadPage,
-  type UsageView,
   type VerifyView,
 } from '../../../../../../shared/types/persistentAgents';
 
@@ -101,8 +99,6 @@ class FakeFacade implements PersistentAgentsFacade {
   async addCredential(): Promise<CredentialView> { return unexpected(); }
   async rotateCredential(): Promise<CredentialView> { return unexpected(); }
   async forgetCredential(_input: { id: string; detach: boolean }): Promise<ForgetCredentialOutcome> { return unexpected(); }
-  getActivity(): ActivityView[] { return unexpected(); }
-  getUsage(): UsageView { return unexpected(); }
   async repairPairing(_input: { connectionId: string }): Promise<PairingPayload> { return unexpected(); }
   getPairing(_input: { connectionId: string }): PairingPayload | null { return unexpected(); }
 }
@@ -202,7 +198,6 @@ describe('unset facade', () => {
     const pa = caller();
     expect(await codeOf(pa.markRead({ agentId: 'a1' }))).toBe('PRECONDITION_FAILED');
     expect(await codeOf(pa.getThread({ agentId: 'a1' }))).toBe('PRECONDITION_FAILED');
-    expect(await codeOf(pa.getUsage({ agentId: 'a1' }))).toBe('PRECONDITION_FAILED');
   });
 });
 
@@ -668,15 +663,15 @@ describe('queries through the router', () => {
   it('rethrowAsTRPCError: not-found → NOT_FOUND, disabled → PRECONDITION_FAILED, else rethrown', async () => {
     const facade = new FakeFacade();
     facade.getThread = () => { throw named('AgentNotFoundError', 'Agent a1 not found'); };
-    facade.getUsage = () => { throw named('PersistentAgentsDisabledError', 'off'); };
     facade.markRead = async () => { throw named('AgentNotFoundError', 'Agent a1 not found'); };
-    facade.getActivity = () => { throw new Error('boom'); };
     setPersistentAgentsFacade(facade);
     const pa = caller();
     expect(await codeOf(pa.getThread({ agentId: 'a1' }))).toBe('NOT_FOUND');
-    expect(await codeOf(pa.getUsage({ agentId: 'a1' }))).toBe('PRECONDITION_FAILED');
     expect(await codeOf(pa.markRead({ agentId: 'a1' }))).toBe('NOT_FOUND');
-    expect(await codeOf(pa.getActivity({ agentId: 'a1' }))).toBe('INTERNAL_SERVER_ERROR');
+    facade.getThread = () => { throw named('PersistentAgentsDisabledError', 'off'); };
+    expect(await codeOf(pa.getThread({ agentId: 'a1' }))).toBe('PRECONDITION_FAILED');
+    facade.getThread = () => { throw new Error('boom'); };
+    expect(await codeOf(pa.getThread({ agentId: 'a1' }))).toBe('INTERNAL_SERVER_ERROR');
   });
 
   it('status never throws', async () => {

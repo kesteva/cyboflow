@@ -39,7 +39,6 @@ export type MoveToThreadInputT = RI['persistentAgents']['moveToThread'];
 export type MoveToThreadResultT = RO['persistentAgents']['moveToThread'];
 export type ConnectInputT = RI['persistentAgents']['connect'];
 export type ConnectionInputT = ConnectInputT['connection'];
-export type RetiredConnectionViewT = AgentViewT['retiredConnections'][number];
 export type SwitchResult = RO['persistentAgents']['switchConnection'];
 export type OkResultT = RO['persistentAgents']['archiveAgent'];
 export type ConnectResult = RO['persistentAgents']['connect'];

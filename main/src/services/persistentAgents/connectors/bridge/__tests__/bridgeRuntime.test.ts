@@ -28,8 +28,6 @@ function seedRow(harness: BridgeHarness, over: Partial<BridgeRemoteV1> = {}, raw
     remoteId: remote.relayConnectionId,
     remote: raw ?? { ...remote },
     transport: 'relay-mcp',
-    inboundCursor: null,
-    relayEpoch: null,
     pairing: null,
     facts: [],
   });

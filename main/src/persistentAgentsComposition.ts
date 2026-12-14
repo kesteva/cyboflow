@@ -46,9 +46,6 @@ import { HistorySettings } from './services/persistentAgents/threads/historySett
 import { ThreadFeed } from './services/persistentAgents/threads/threadFeed';
 import { errorName } from './services/persistentAgents/threads/threadsWork';
 
-export const RETENTION_FIRST_SWEEP_MS = 60_000;
-export const RETENTION_SWEEP_INTERVAL_MS = 24 * 3_600_000;
-export const EVENT_RETENTION_MS = 30 * 24 * 3_600_000;
 /** The delete runner. */
 export const MAINTENANCE_INTERVAL_MS = 30_000;
 
@@ -260,16 +257,7 @@ export function composePersistentAgents(deps: PersistentAgentsCompositionDeps): 
   let started = false;
   let booted = false;
   let paused = false;
-  let retentionFirst: ReturnType<typeof setTimeout> | null = null;
-  let retentionInterval: ReturnType<typeof setInterval> | null = null;
   let maintenance: ReturnType<typeof setInterval> | null = null;
-
-  const sweepRetention = (): void => {
-    const cutoff = new Date(now().getTime() - EVENT_RETENTION_MS).toISOString();
-    store.pruneEvents(cutoff).catch((err: unknown) => {
-      logger.warn('[persistent-agents] retention sweep failed', { error: err instanceof Error ? err.name : 'unknown' });
-    });
-  };
 
   const maintain = (): void => {
     if (!running()) return;
@@ -311,15 +299,11 @@ export function composePersistentAgents(deps: PersistentAgentsCompositionDeps): 
     paused = false;
     refreshDescriptors();
     // Snapshot synchronously: a connect this process starts after boot is never "recovered".
-    const leftover = conn().captureBootState();
-    void conn().recoverOnBoot(leftover).catch((err: unknown) => {
+    const interrupted = conn().captureBootState();
+    void conn().recoverOnBoot(interrupted).catch((err: unknown) => {
       logger.warn('[persistent-agents] boot recovery failed', { error: err instanceof Error ? err.name : 'unknown' });
     });
     startWorkers();
-    retentionFirst = setTimeout(sweepRetention, RETENTION_FIRST_SWEEP_MS);
-    (retentionFirst as { unref?: () => void }).unref?.();
-    retentionInterval = setInterval(sweepRetention, RETENTION_SWEEP_INTERVAL_MS);
-    (retentionInterval as { unref?: () => void }).unref?.();
   };
 
   const pauseAll = (): void => {
@@ -370,10 +354,6 @@ export function composePersistentAgents(deps: PersistentAgentsCompositionDeps): 
         // quit drain is best-effort
       }
       registry.disposeAll();
-      if (retentionFirst !== null) clearTimeout(retentionFirst);
-      if (retentionInterval !== null) clearInterval(retentionInterval);
-      retentionFirst = null;
-      retentionInterval = null;
     },
   };
 }

@@ -294,11 +294,11 @@ describe('two machines, one account: the cut-over and parity of the home thread'
     b.fake.script.pushConnect({
       remoteId: replacement,
       remote: { v: 1, origin: relay.origin, accountId: relay.accountId, relayConnectionId: replacement, transport: 'relay-mcp' },
-      transport: 'relay-mcp', inboundCursor: null, relayEpoch: 1, pairing: null, facts: [],
+      transport: 'relay-mcp', pairing: null, facts: [],
     });
     const sw = await b.comp.service.switchConnection({ agentId: AGENT, connection: { kind: 'bridge', connectorId: 'bridge', transport: 'relay-mcp' } });
-    expect(b.raw.prepare('SELECT state, is_current, swap_state FROM persistent_agent_connections WHERE id = ?').get(sw.connectionId))
-      .toEqual({ state: 'pending', is_current: 1, swap_state: null });
+    expect(b.raw.prepare('SELECT state, is_current FROM persistent_agent_connections WHERE id = ?').get(sw.connectionId))
+      .toEqual({ state: 'pending', is_current: 1 });
     expect(relay.connectionInfo(replacement)).toMatchObject({ active: true, agentId: AGENT });
     await settle(a);
     // A follows: its own connection is retired, the agent is connected through B's connection (a mirror on A).

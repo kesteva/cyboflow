@@ -68,8 +68,6 @@ describe('BridgeConnector: connect', () => {
       oneTimeToken: null, instructionBrief: null,
     });
     expect(outcome.facts).toEqual([{ key: 'pairing-issued', label: 'Pairing code issued', at: new Date(t0).toISOString(), status: 'done' }]);
-    expect(outcome.inboundCursor).toBeNull();
-    expect(outcome.relayEpoch).toBeNull();
     const stored = JSON.stringify(outcome.remote);
     expect(stored).not.toContain(h.relay.pairingCodeOf(outcome.remoteId));
     expect(stored).not.toMatch(SECRET_RE);
@@ -232,7 +230,7 @@ describe('BridgeConnector: facts', () => {
     const handle = (remote: Record<string, unknown>, state: ConnectionHandle['state'] = 'pending'): ConnectionHandle => ({
       connectionId: 'f', agentId: 'a', agentHandle: 'scout', agentDisplayName: 'Scout', vendor: 'meta-muse', connectorId: 'bridge',
       connectorVersion: 1, kind: 'bridge', transport: null, state, generation: 1, remoteId: 'c_x', remote, credential: null,
-      inboundCursor: null, relayEpoch: null,
+     
     });
     const waitingMcp = h.connector.describeFacts(handle({
       ...base, transport: 'relay-mcp', pairedClient: null, pairCalledAt: null, lastVendorCallAt: null, lastPickupAt: null,

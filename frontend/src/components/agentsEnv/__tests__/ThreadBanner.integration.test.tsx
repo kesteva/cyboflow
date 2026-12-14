@@ -100,16 +100,6 @@ describe('ThreadBanner with the inline cloud prompt', () => {
     expect(onReconnect).toHaveBeenCalledWith('a1');
   });
 
-  it('a failing remote revoke adds its warning', () => {
-    const agent = makeAgent({
-      retiredConnections: [
-        { connectionId: 'old', connectorDisplayName: 'cyboflow Bridge', remoteRevoke: { state: 'pending', attempts: 3, lastError: null } },
-      ],
-    });
-    render(<ThreadBanner members={[agent]} onOpenPairing={vi.fn()} onReconnect={vi.fn()} />);
-    expect(screen.getByTestId('agent-retired-revoke-warning')).toHaveTextContent('(3 tries) · retrying');
-  });
-
   describe('a thread with several members', () => {
     const ok = makeAgent({ id: 'ok', displayName: 'Healthy' });
     const quiet = makeAgent({ id: 'st', displayName: 'Quiet one', connection: makeConnection({ state: 'stale', lastSeenAt: null, verifiedAt: '2026-01-01T00:00:00.000Z' }) });
@@ -165,22 +155,6 @@ describe('ThreadBanner with the inline cloud prompt', () => {
       expect(h.onReconnect).toHaveBeenCalledWith('rv');
       fireEvent.click(screen.getByRole('button', { name: 'Pairing details' }));
       expect(h.onOpenPairing).toHaveBeenCalledWith('pd');
-    });
-
-    it('a failing revoke counts, and shows per member inside the expanded list', () => {
-      const failing = makeAgent({
-        id: 'sw',
-        displayName: 'Moving',
-        retiredConnections: [
-          { connectionId: 'old', connectorDisplayName: 'cyboflow Bridge', remoteRevoke: { state: 'pending', attempts: 3, lastError: null } },
-        ],
-      });
-      render(<ThreadBanner members={[ok, failing]} {...handlers()} />);
-      expect(screen.getByTestId('thread-banner-summary')).toHaveTextContent('1 member needs attention');
-      expect(screen.getByTestId('thread-banner-summary')).toHaveAttribute('data-tone', 'warning');
-      expect(screen.queryByTestId('agent-retired-revoke-warning')).toBeNull();
-      fireEvent.click(screen.getByTestId('thread-banner-toggle'));
-      expect(screen.getByTestId('agent-retired-revoke-warning')).toBeInTheDocument();
     });
   });
 });

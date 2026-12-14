@@ -90,8 +90,8 @@ const input = (name = 'Dot'): ConnectInput => ({
 });
 
 const rows = (m: Machine, agentId: string) =>
-  m.raw.prepare('SELECT id, is_current, state, swap_state, remote_id, bind_state FROM persistent_agent_connections WHERE agent_id = ? ORDER BY created_at, rowid')
-    .all(agentId) as Array<{ id: string; is_current: number; state: string; swap_state: string | null; remote_id: string; bind_state: string | null }>;
+  m.raw.prepare('SELECT id, is_current, state, remote_id, bind_state FROM persistent_agent_connections WHERE agent_id = ? ORDER BY created_at, rowid')
+    .all(agentId) as Array<{ id: string; is_current: number; state: string; remote_id: string; bind_state: string | null }>;
 const agentCount = (m: Machine): number => (m.raw.prepare('SELECT COUNT(*) AS n FROM persistent_agents').get() as { n: number }).n;
 
 async function relayAgent(other: FakeThreadsDevice, agentId: string) {
@@ -204,7 +204,7 @@ describe('AgentLifecycle: reconnect', () => {
     expect(relay.requests.length).toBe(from);
   });
 
-  it('a revoked connection: a new one is created and replaced at once; it is current and bound, the old one retired, no swap row', async () => {
+  it('a revoked connection: a new one is created and replaced at once; it is current and bound, the old one retired', async () => {
     const { relay, m, lifecycle, spy, other, agent, remembered } = await setup();
     await revokeCurrent(m, relay, agent);
     const r = await lifecycle.reconnect({ agentId: agent.agentId, connection: { kind: 'bridge', connectorId: 'bridge', transport: 'relay-mcp' } });
@@ -212,7 +212,6 @@ describe('AgentLifecycle: reconnect', () => {
     expect(replace).toHaveLength(1);
     expect(replace[0].args[1]).toMatchObject({ expectGeneration: 1 });
     const all = rows(m, agent.agentId);
-    expect(all.every((x) => x.swap_state === null)).toBe(true);
     expect(all.filter((x) => x.is_current === 1).map((x) => x.id)).toEqual([r.connectionId]);
     expect(all.find((x) => x.id === agent.connectionId)).toMatchObject({ is_current: 0, state: 'revoked' });
     expect(all.find((x) => x.id === r.connectionId)).toMatchObject({ state: 'pending', bind_state: 'bound' });
@@ -424,7 +423,7 @@ describe('AgentLifecycle: disconnect', () => {
     expect(out).toEqual({ connectionId: agent.connectionId, offerForgetCredentialId: null });
     expect(spy.calls.find((c) => c.route === 'disconnectAgent')?.args[1]).toMatchObject({ expectGeneration: 1 });
     const row = m.store.getConnectionRow(agent.connectionId)!;
-    expect([row.state, row.remote_revoke_state]).toEqual(['revoked', 'done']);
+    expect(row.state).toBe('revoked');
     expect(m.store.getAgentRow(agent.agentId)?.relay_generation).toBe(2);
     expect((await relayAgent(other, agent.agentId))?.connection).toBeNull();
   });
@@ -439,7 +438,7 @@ describe('AgentLifecycle: disconnect', () => {
     expect(ops).toHaveLength(LIFECYCLE_STEP_RETRIES + 1);
     expect(new Set(ops).size).toBe(1);
     const row = m.store.getConnectionRow(agent.connectionId)!;
-    expect([row.state, row.remote_revoke_state]).toEqual(['pending', null]);
+    expect(row.state).toBe('pending');
   });
 
   it('a lost answer is repeated under the same clientOpId and the disconnect completes', async () => {
@@ -491,6 +490,6 @@ describe('AgentLifecycle: disconnect', () => {
     await lifecycle.disconnect(agent.agentId);
     expect(revoked).toEqual([agent.relayConnectionId]);
     expect(relay.connectionInfo(agent.relayConnectionId)?.active).toBe(false);
-    expect(m.store.getConnectionRow(agent.connectionId)).toMatchObject({ state: 'revoked', remote_revoke_state: 'done' });
+    expect(m.store.getConnectionRow(agent.connectionId)?.state).toBe('revoked');
   });
 });

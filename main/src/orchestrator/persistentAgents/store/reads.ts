@@ -4,14 +4,13 @@
  * Part of the persistent-agents store (storeCore.ts has the write discipline): each function takes the
  * StoreCore; a write runs as one queued transaction and emits after it commits.
  */
-import { REVOKE_SURFACE_AFTER, THREAD_BAND_LEGACY } from '../../../../../shared/types/persistentAgents';
+import { THREAD_BAND_LEGACY } from '../../../../../shared/types/persistentAgents';
 import { ConnectionNotFoundError } from '../errors';
-import type { AgentRow, ConnectionRow, CredentialRow, EventRow, UsageRow } from '../rows';
+import type { AgentRow, ConnectionRow, CredentialRow } from '../rows';
 import { GLOBAL_QUEUE, type StoreCore } from './storeCore';
 
 export interface AgentConnectionsData {
   current: ConnectionRow | null;
-  retired: ConnectionRow[];
 }
 
 export interface AgentListData {
@@ -75,19 +74,13 @@ export function listAgentsWithConnections(core: StoreCore, includeArchived: bool
     `SELECT * FROM persistent_agents WHERE (? = 1 OR archived_at IS NULL) ORDER BY created_at ASC, rowid ASC`,
   ).all(includeArchived ? 1 : 0) as AgentRow[];
   const conns = core.stmt(
-    `SELECT * FROM persistent_agent_connections
-      WHERE is_current = 1
-         OR (is_current = 0 AND swap_state IS NULL
-             AND (remote_revoke_state = 'gave_up' OR (remote_revoke_state = 'pending' AND remote_revoke_attempts >= ?)))
-      ORDER BY created_at ASC, rowid ASC`,
-  ).all(REVOKE_SURFACE_AFTER) as ConnectionRow[];
+    `SELECT * FROM persistent_agent_connections WHERE is_current = 1 ORDER BY created_at ASC, rowid ASC`,
+  ).all() as ConnectionRow[];
   const connections = new Map<string, AgentConnectionsData>();
-  for (const a of agents) connections.set(a.id, { current: null, retired: [] });
+  for (const a of agents) connections.set(a.id, { current: null });
   for (const c of conns) {
     const entry = connections.get(c.agent_id);
-    if (!entry) continue;
-    if (c.is_current === 1) entry.current = c;
-    else entry.retired.push(c);
+    if (entry) entry.current = c;
   }
   // From each agent's home thread (thread id = agent id).
   const unread = new Map<string, number>();
@@ -112,31 +105,6 @@ export function listAgentsWithConnections(core: StoreCore, includeArchived: bool
   const credentials = new Map<string, CredentialRow>();
   for (const c of listCredentialRows(core)) credentials.set(c.id, c);
   return { agents, connections, unread, lastMessageAt, credentials };
-}
-
-export function listActivity(core: StoreCore, agentId: string, scope: string | null, limit: number): EventRow[] {
-  return core.stmt(
-    `SELECT * FROM persistent_agent_events
-      WHERE agent_id = ? AND type != 'late_receipt' AND (? IS NULL OR remote_scope = ?)
-      ORDER BY occurred_at DESC, rowid DESC LIMIT ?`,
-  ).all(agentId, scope, scope, limit) as EventRow[];
-}
-
-export function listUsage(core: StoreCore, agentId: string): UsageRow[] {
-  return core.stmt('SELECT * FROM persistent_agent_usage WHERE agent_id = ? ORDER BY computed_at ASC')
-    .all(agentId) as UsageRow[];
-}
-
-/** Swap targets an older build left (boot cleanup). */
-export function listResumableSwaps(core: StoreCore): ConnectionRow[] {
-  return core.stmt('SELECT * FROM persistent_agent_connections WHERE swap_state IS NOT NULL').all() as ConnectionRow[];
-}
-
-/** Retired connections an older build was still revoking (boot cleanup). */
-export function listLeftoverRevokes(core: StoreCore): ConnectionRow[] {
-  return core.stmt(
-    `SELECT * FROM persistent_agent_connections WHERE is_current = 0 AND remote_revoke_state = 'pending'`,
-  ).all() as ConnectionRow[];
 }
 
 export function listCreatingRemote(core: StoreCore): ConnectionRow[] {

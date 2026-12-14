@@ -50,14 +50,12 @@ afterEach(() => {
 async function seedAgent(
   conn: NewConnectionRow = BRIDGE_CONN,
   name = 'Dot Bot',
-  opts: { relayEpoch?: number | null } = {},
 ): Promise<{ agentId: string; connectionId: string }> {
   const { agentId, connectionId } = await store.createAgent({ agent: { displayName: name, vendor: 'openai-dots' }, connection: conn });
   remote += 1;
   await store.completeConnectionCreate(connectionId, {
     remoteId: `r-${remote}`, remote: { mcpUrl: 'https://relay.test/mcp', httpBase: 'https://relay.test/h' },
-    transport: conn.transport, inboundCursor: null,
-    relayEpoch: opts.relayEpoch === undefined ? (conn.kind === 'bridge' ? 1 : null) : opts.relayEpoch,
+    transport: conn.transport,
     pairing: null, facts: [],
   });
   return { agentId, connectionId };
@@ -140,7 +138,7 @@ describe('renameAgent', () => {
 describe('connections the directory took or retired', () => {
   const outcome = (remoteId: string) => ({
     remoteId, remote: { mcpUrl: 'https://relay.test/mcp', httpBase: 'https://relay.test/h' }, transport: 'relay-mcp' as const,
-    inboundCursor: null, relayEpoch: null, pairing: null, facts: [],
+    pairing: null, facts: [],
   });
 
   it('installConnection retires the current row and makes the new one current, in one transaction, with the generation', async () => {
@@ -149,9 +147,9 @@ describe('connections the directory took or retired', () => {
       connectionId: 'new-row', row: BRIDGE_CONN, outcome: outcome('r-new'), generation: 4, bindState: 'bound',
     });
     expect(r).toEqual({ connectionId: 'new-row' });
-    expect(conn(o)).toMatchObject({ is_current: 0, state: 'revoked', remote_revoke_state: 'done' });
+    expect(conn(o)).toMatchObject({ is_current: 0, state: 'revoked' });
     expect(conn('new-row')).toMatchObject({
-      is_current: 1, state: 'pending', connect_state: null, swap_state: null, remote_id: 'r-new', bind_state: 'bound',
+      is_current: 1, state: 'pending', connect_state: null, remote_id: 'r-new', bind_state: 'bound',
     });
     expect(JSON.parse(String(conn('new-row').remote_json))).toMatchObject({ remoteId: 'r-new', mcpUrl: 'https://relay.test/mcp' });
     expect(store.getAgentRow(agentId)?.relay_generation).toBe(4);
@@ -160,13 +158,12 @@ describe('connections the directory took or retired', () => {
   it('installConnection promotes a row the feed already brought for that relay connection instead of adding one', async () => {
     const { agentId, connectionId: o } = await seedAgent();
     await store.installConnection(agentId, { connectionId: 'first', row: BRIDGE_CONN, outcome: outcome('r-x'), generation: 2, bindState: 'importing' });
-    setConn('first', { is_current: 0, remote_json: JSON.stringify({ directoryMirror: true }) });
+    setConn('first', { is_current: 0 });
     setConn(o, { is_current: 1 });
     const r = await store.installConnection(agentId, { connectionId: 'second', row: BRIDGE_CONN, outcome: outcome('r-x'), generation: 3, bindState: null });
     expect(r).toEqual({ connectionId: 'first' });
     expect(conn('second')).toBeUndefined();
     expect(conn('first')).toMatchObject({ is_current: 1, bind_state: 'importing' });
-    expect(JSON.parse(String(conn('first').remote_json)).directoryMirror).toBeUndefined();
     expect(conn(o)).toMatchObject({ is_current: 0, state: 'revoked' });
   });
 
@@ -177,7 +174,7 @@ describe('connections the directory took or retired', () => {
     expect(store.getAgentRow(agentId)?.relay_generation).toBe(5);
     const res = await store.recordDisconnected(agentId, connectionId, null);
     expect(res).toEqual({ connectionId, credentialId: null, lastReference: false });
-    expect(conn(connectionId)).toMatchObject({ state: 'revoked', remote_revoke_state: 'done' });
+    expect(conn(connectionId).state).toBe('revoked');
     expect(JSON.parse(String(conn(connectionId).remote_json)).relayState).toBe('revoked');
   });
 
@@ -187,31 +184,6 @@ describe('connections the directory took or retired', () => {
     const b = await seedAgent(nativeConn(credentialId), 'B');
     expect((await store.recordDisconnected(a.agentId, a.connectionId, null)).lastReference).toBe(false);
     expect(await store.recordDisconnected(b.agentId, b.connectionId, null)).toMatchObject({ credentialId, lastReference: true });
-  });
-
-  it('discardSwapTarget removes a leftover swap target, or retires it when thread messages name it', async () => {
-    const { agentId, connectionId } = await seedAgent();
-    const insertSwap = (id: string, remoteId: string): void => {
-      raw.prepare(
-        `INSERT INTO persistent_agent_connections (id, agent_id, kind, connector_id, connector_version, transport, state,
-           capabilities_json, is_current, generation, remote_id, swap_state, swap_from_connection_id, created_at, updated_at)
-         VALUES (?, ?, 'bridge', 'bridge', 1, 'relay-mcp', 'pending', '{}', 0, 1, ?, 'awaiting_verify', ?, ?, ?)`,
-      ).run(id, agentId, remoteId, connectionId, clock.now().toISOString(), clock.now().toISOString());
-    };
-    insertSwap('leftover', 'r-left');
-    expect(store.listResumableSwaps().map((r) => r.id)).toEqual(['leftover']);
-    expect(await store.discardSwapTarget('leftover')).toBe(true);
-    expect(conn('leftover')).toBeUndefined();
-    insertSwap('used', 'r-used');
-    raw.prepare(
-      `INSERT INTO persistent_agent_thread_messages (id, thread_id, band, order_key, record_kind, sender_kind, body,
-         legacy_direction, legacy_connection_id, created_at, updated_at)
-       VALUES ('m1', ?, 0, 1, 'message', 'agent', 'hi', 'in', 'used', ?, ?)`,
-    ).run(agentId, clock.now().toISOString(), clock.now().toISOString());
-    expect(await store.discardSwapTarget('used')).toBe(true);
-    expect(conn('used')).toMatchObject({ is_current: 0, swap_state: null, state: 'revoked', remote_revoke_state: 'done' });
-    expect(await store.discardSwapTarget(connectionId)).toBe(false);
-    expect(conn(connectionId).is_current).toBe(1);
   });
 });
 
@@ -269,22 +241,6 @@ describe('reads & misc', () => {
     } finally {
       persistentAgentEvents.off(PERSISTENT_AGENTS_CHANNEL, l);
     }
-  });
-
-  it('pruneEvents deletes only rows older than the cutoff', async () => {
-    const { agentId, connectionId } = await seedAgent(nativeConn());
-    const event = (id: string): void => {
-      raw.prepare(
-        `INSERT INTO persistent_agent_events (id, agent_id, connection_id, remote_event_id, type, occurred_at, created_at)
-         VALUES (?, ?, ?, ?, 'status', ?, ?)`,
-      ).run(`ev-${id}`, agentId, connectionId, id, clock.now().toISOString(), clock.now().toISOString());
-    };
-    event('old');
-    clock.advance(31 * 86_400_000);
-    event('new');
-    const cutoff = new Date(clock.now().getTime() - 30 * 86_400_000).toISOString();
-    expect(await store.pruneEvents(cutoff)).toBe(1);
-    expect((raw.prepare('SELECT remote_event_id FROM persistent_agent_events').all() as Array<{ remote_event_id: string }>).map((r) => r.remote_event_id)).toEqual(['new']);
   });
 
   it('every timestamp is ISO', async () => {

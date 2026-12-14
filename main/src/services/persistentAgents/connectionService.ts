@@ -2,7 +2,7 @@
  * ConnectionService — the connector side of persistent-agent connections: creating a connection's remote object
  * (for the Bridge, POST /bridge/v1/connections) for a new agent or for a reconnect, revoking one the account
  * directory never took (the v1 revoke of an unclaimed connection), vendor control, the in-memory pairing cache,
- * a native connection's credential failure, and the boot cleanup.
+ * a native connection's credential failure, and the boot cleanup of a connect the previous process left half-made.
  *
  * Everything else about a connection's lifecycle (register, bind, replace, repair, disconnect, probe) is the
  * account directory's, run inline by AgentLifecycle: this service keeps no intermediate state of its own.
@@ -48,8 +48,6 @@ import { budgetKeyFor, type TokenBuckets } from './tokenBucket';
 export const CONNECT_TIMEOUT_MS = 15_000;
 export const CALL_TIMEOUT_MS = 15_000;
 export const REVOKE_TIMEOUT_MS = 15_000;
-/** A leftover swap target's best-effort revoke at boot. */
-export const BOOT_REVOKE_TIMEOUT_MS = 10_000;
 
 export interface ConnectionServiceDeps {
   store: PersistentAgentStore;
@@ -88,15 +86,6 @@ export interface DetachedConnection {
   relayConnectionId: string;
   undo: { connector: AgentConnector; req: ConnectRequest; outcome: ConnectOutcome };
 }
-
-/** Unfinished work a previous process left behind (see captureBootState). */
-export interface BootSnapshot { creating: string[]; swaps: string[]; revokes: string[] }
-
-/**
- * The swap states an older build set before it could have sent the directory's replace (it sent it only from
- * 'activating'; a target past these may already be, or be about to become, the agent's connection there).
- */
-const SWAP_STATES_BEFORE_REPLACE: ReadonlySet<string> = new Set(['connecting', 'awaiting_verify']);
 
 // eslint-disable-next-line no-control-regex
 const CONTROL_RE = /[\u0000-\u001f\u007f]/;
@@ -397,67 +386,20 @@ export class ConnectionService {
   // -------------------------------------------------------------------------
 
   /**
-   * Synchronous snapshot of what a previous process left unfinished. Taken at boot BEFORE this process can
-   * start a connect of its own, so the (asynchronous) cleanup never touches work in progress.
+   * The connections a previous process was still creating (connect_state 'creating_remote'). Read synchronously at
+   * boot BEFORE this process can start a connect of its own, so the (asynchronous) cleanup never touches one in
+   * progress.
    */
-  captureBootState(): BootSnapshot {
-    const { store } = this.deps;
-    return {
-      creating: store.listCreatingRemote().map((r) => r.id),
-      swaps: store.listResumableSwaps().map((r) => r.id),
-      revokes: store.listLeftoverRevokes().map((r) => r.id),
-    };
+  captureBootState(): string[] {
+    return this.deps.store.listCreatingRemote().map((r) => r.id);
   }
 
-  /**
-   * Removes what an interrupted connect left (its local rows), and every swap target an older build left (a
-   * reconnect is now one inline replace): removed, and revoked first (best effort) only when that build cannot have
-   * sent the directory's replace onto it yet (a later one may be the agent's connection there; the feed then brings it
-   * back). A retired connection an older build was still revoking (nothing retries now) gets one best-effort revoke:
-   * done, or given up, which the agent card shows. Acts only on rows of the snapshot that are still in that state.
-   */
-  async recoverOnBoot(snapshot: BootSnapshot = this.captureBootState()): Promise<void> {
+  /** Removes the local rows of every connect in `creating` that is still being created (interrupted mid-create). */
+  async recoverOnBoot(creating: readonly string[] = this.captureBootState()): Promise<void> {
     const { store } = this.deps;
-    for (const id of snapshot.creating) {
+    for (const id of creating) {
       if (store.getConnectionRow(id)?.connect_state !== 'creating_remote') continue;
       await store.abortConnectionCreate(id, 'Interrupted while connecting').catch(() => undefined);
-    }
-    for (const id of snapshot.swaps) {
-      const row = store.getConnectionRow(id);
-      if (!row || row.swap_state === null) continue;
-      if (row.remote_id !== null && SWAP_STATES_BEFORE_REPLACE.has(row.swap_state)) await this.revokeLeftover(id);
-      await store.discardSwapTarget(id).catch((err: unknown) => {
-        this.deps.logger.warn('[persistent-agents] could not remove a leftover reconnect', {
-          connectionId: id, error: err instanceof Error ? err.name : 'unknown',
-        });
-      });
-    }
-    for (const id of snapshot.revokes) {
-      const row = store.getConnectionRow(id);
-      if (!row || row.is_current === 1 || row.remote_revoke_state !== 'pending') continue;
-      const revoked = row.remote_id !== null && await this.revokeLeftover(id);
-      await store.settleLeftoverRevoke(id, revoked).catch((err: unknown) => {
-        this.deps.logger.warn('[persistent-agents] could not settle a leftover revoke', {
-          connectionId: id, error: err instanceof Error ? err.name : 'unknown',
-        });
-      });
-    }
-  }
-
-  /** A best-effort revoke at boot; true when the connection is revoked (or was already gone). */
-  private async revokeLeftover(connectionId: string): Promise<boolean> {
-    const h = this.deps.buildHandle(connectionId);
-    const connector = h ? this.deps.registry.get(h.connectorId) : undefined;
-    if (!h || !connector) return false;
-    try {
-      await connector.disconnect(h, { signal: AbortSignal.timeout(BOOT_REVOKE_TIMEOUT_MS) });
-      return true;
-    } catch (err) {
-      if (err instanceof ConnectorError && err.kind === 'not_found') return true;
-      this.deps.logger.info('[persistent-agents] a leftover connection could not be revoked', {
-        connectionId, error: err instanceof ConnectorError ? err.kind : 'unexpected',
-      });
-      return false;
     }
   }
 }

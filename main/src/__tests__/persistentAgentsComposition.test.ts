@@ -237,7 +237,7 @@ describe('composePersistentAgents', () => {
     fake.script.pushConnect({
       remoteId: relayConnectionId,
       remote: { v: 1, origin: relay.origin, accountId: relay.accountId, relayConnectionId, transport: 'relay-mcp' },
-      transport: 'relay-mcp', inboundCursor: null, relayEpoch: 1, pairing: null, facts: [],
+      transport: 'relay-mcp', pairing: null, facts: [],
     });
     // The connect's own bind (its first attempt and its repeats) and the binder's runs meanwhile fail.
     relay.inject({ route: 'bindAgent', times: 50 }, { kind: 'error', code: THREADS_ERROR_CODES.unavailable });
@@ -265,7 +265,7 @@ describe('composePersistentAgents', () => {
       fake.script.pushConnect({
         remoteId: relayConnectionId,
         remote: { v: 1, origin: relay.origin, accountId: relay.accountId, relayConnectionId, transport: 'relay-mcp' },
-        transport: 'relay-mcp', inboundCursor: null, relayEpoch: 1, pairing: null, facts: [],
+        transport: 'relay-mcp', pairing: null, facts: [],
       });
       return relayConnectionId;
     };
@@ -287,7 +287,7 @@ describe('composePersistentAgents', () => {
     const { connectionId: n } = await c.service.switchConnection({ agentId, connection: { kind: 'bridge', connectorId: 'bridge', transport: 'relay-mcp' } });
     // Done when the call answers: the new connection is the agent's, here and in the directory.
     expect(c.service.listAgents({ includeArchived: false }).find((a) => a.id === agentId)?.connection?.id).toBe(n);
-    expect(raw.prepare('SELECT COUNT(*) AS n FROM persistent_agent_connections WHERE swap_state IS NOT NULL').get()).toEqual({ n: 0 });
+    expect(raw.prepare('SELECT COUNT(*) AS n FROM persistent_agent_connections WHERE agent_id = ? AND is_current = 1').get(agentId)).toEqual({ n: 1 });
     const device2 = relay.device({ deviceId: 'dev_check' });
     expect((await device2.getSnapshot()).agents.find((x) => x.agentId === agentId)?.connection?.connectionId).toBe(next);
 
@@ -382,7 +382,7 @@ describe('composePersistentAgents', () => {
     fake.script.pushConnect({
       remoteId: relayConnectionId,
       remote: { v: 1, origin: relay.origin, accountId: relay.accountId, relayConnectionId, transport: 'relay-mcp' },
-      transport: 'relay-mcp', inboundCursor: null, relayEpoch: 1, pairing: null, facts: [],
+      transport: 'relay-mcp', pairing: null, facts: [],
     });
     const c = compose();
     c.start();

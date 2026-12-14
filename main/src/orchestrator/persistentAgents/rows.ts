@@ -10,7 +10,6 @@
  * by tsc, so orchestrator/** keeps its no-runtime-services rule).
  */
 import {
-  ACTIVITY_TYPES,
   CONNECTION_STATES,
   CONNECTOR_KINDS,
   MESSAGE_AUTHORS,
@@ -18,15 +17,12 @@ import {
   MESSAGE_KINDS,
   PERSISTENT_AGENT_TRANSPORTS,
   PERSISTENT_AGENT_VENDORS,
-  REMOTE_REVOKE_STATES,
   REMOTE_STATUSES,
   SEND_STATES,
-  USAGE_COVERAGES,
   VENDOR_CREDENTIAL_STATES,
   VENDOR_CREDENTIAL_VENDORS,
   VERIFIED_FLAGS,
   isOneOf,
-  type ActivityType,
   type ConnectionCapabilitiesSnapshot,
   type ConnectionState,
   type ConnectorCapabilities,
@@ -36,10 +32,8 @@ import {
   type MessageKind,
   type PersistentAgentTransport,
   type PersistentAgentVendor,
-  type RemoteRevokeState,
   type RemoteStatus,
   type SendState,
-  type UsageCoverage,
   type VendorCredentialState,
   type VendorCredentialVendor,
   type VerifiedFlag,
@@ -148,46 +142,6 @@ export interface ConnectionRow {
   bind_state?: string | null;
 }
 
-export interface MessageRow {
-  _rowid: number;
-  id: string;
-  agent_id: string;
-  connection_id: string | null;
-  direction: string;
-  author: string;
-  kind: string;
-  body: string;
-  links_json: string | null;
-  delivery_json: string | null;
-  attachments_json: string | null;
-  brief_entity_type: string | null;
-  brief_entity_id: string | null;
-  remote_ref: string | null;
-  relay_seq: number | null;
-  relay_epoch: number | null;
-  remote_out_seq: number | null;
-  remote_event_id: string | null;
-  remote_created_at: string | null;
-  is_probe: number;
-  send_state: string | null;
-  send_attempts: number;
-  reconcile_attempts: number;
-  next_attempt_at: string | null;
-  last_error: string | null;
-  content_hash: string | null;
-  claim_generation: number | null;
-  sent_at: string | null;
-  picked_up_at: string | null;
-  remote_ack: string | null;
-  remote_ack_at: string | null;
-  read_at: string | null;
-  client_correlation_id: string | null;
-  intent_id: string | null;
-  assignment_generation: number | null;
-  created_at: string;
-  updated_at: string;
-}
-
 /** A vendor_credentials row WITHOUT its ciphertext (only getCredentialCiphertext returns that). */
 export interface CredentialRow {
   id: string;
@@ -200,33 +154,6 @@ export interface CredentialRow {
   last_verified_at: string | null;
   created_at: string;
   updated_at: string;
-}
-
-export interface EventRow {
-  id: string;
-  agent_id: string;
-  connection_id: string;
-  remote_event_id: string;
-  remote_scope: string | null;
-  type: string;
-  summary: string | null;
-  payload_json: string | null;
-  occurred_at: string;
-  created_at: string;
-}
-
-export interface UsageRow {
-  connection_id: string;
-  remote_scope: string;
-  agent_id: string;
-  input_tokens: number | null;
-  output_tokens: number | null;
-  cache_read_tokens: number | null;
-  cache_creation_tokens: number | null;
-  cost_usd: number | null;
-  active_seconds: number | null;
-  coverage: string;
-  computed_at: string;
 }
 
 // ---- Agent threads (migration 154) -------------------------------------------------------------
@@ -451,8 +378,6 @@ export const toCredentialVendor = (v: unknown, logger?: LoggerLike): VendorCrede
   narrow(VENDOR_CREDENTIAL_VENDORS, v, 'anthropic', 'credential.vendor', logger);
 export const toCredentialState = (v: unknown, logger?: LoggerLike): VendorCredentialState =>
   narrow(VENDOR_CREDENTIAL_STATES, v, 'undecryptable', 'credential.state', logger);
-export const toActivityType = (v: unknown): ActivityType => (isOneOf(ACTIVITY_TYPES, v) ? v : 'unknown');
-export const toUsageCoverage = (v: unknown): UsageCoverage => (isOneOf(USAGE_COVERAGES, v) ? v : 'partial');
 
 // Agent threads. Safe defaults never claim more than is known: an unknown delivery state reads as 'queued'
 // (nothing happened yet), an unknown own-post state as 'outcome_unknown' (never re-sent on its own, the user
@@ -521,9 +446,6 @@ export function toThreadBand(v: unknown): ThreadBand {
 
 export function toTransport(v: unknown): PersistentAgentTransport | null {
   return isOneOf(PERSISTENT_AGENT_TRANSPORTS, v) ? v : null;
-}
-export function toRemoteRevokeState(v: unknown): RemoteRevokeState | null {
-  return isOneOf(REMOTE_REVOKE_STATES, v) ? v : null;
 }
 
 // ---------------------------------------------------------------------------
@@ -751,7 +673,5 @@ export function toConnectionHandle(
     credential: conn.credential_id !== null && credentialVersion !== null
       ? { id: conn.credential_id, version: credentialVersion }
       : null,
-    inboundCursor: conn.inbound_cursor,
-    relayEpoch: conn.relay_epoch,
   };
 }

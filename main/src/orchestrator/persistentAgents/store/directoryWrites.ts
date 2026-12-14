@@ -352,9 +352,6 @@ export function mirrorConnectionSummaryInTxn(
 // Adoption, and changes other computers made
 // ---------------------------------------------------------------------------
 
-const RETIRED_REVOKE_STATE = `CASE WHEN remote_revoke_state IS NULL OR remote_revoke_state IN ('pending', 'gave_up')
-                                  THEN 'done' ELSE remote_revoke_state END`;
-
 /**
  * A free local handle for an agent whose directory handle `requested` another local agent uses: the same
  * `<handle>-<4 hex>` shape the directory uses for a provisional handle, the suffix seeded from the agent id so
@@ -490,8 +487,7 @@ export function applyDirectoryChangesInTxn(
     if (cur && cur.remote_id !== null) {
       core.stmt(
         `UPDATE persistent_agent_connections
-            SET state = 'revoked', remote_revoke_state = ${RETIRED_REVOKE_STATE}, remote_revoke_next_at = NULL,
-                remote_json = ?, updated_at = ?
+            SET state = 'revoked', remote_json = ?, updated_at = ?
           WHERE id = ?`,
       ).run(mergeRemoteJson(cur.remote_json, { relayState: 'revoked' }), now, cur.id);
     }
@@ -505,8 +501,7 @@ export function applyDirectoryChangesInTxn(
   // Retire before promoting (idx_pac_current).
   core.stmt(
     `UPDATE persistent_agent_connections
-        SET is_current = 0, replaced_at = COALESCE(replaced_at, ?), state = 'revoked',
-            remote_revoke_state = ${RETIRED_REVOKE_STATE}, remote_revoke_next_at = NULL, updated_at = ?
+        SET is_current = 0, replaced_at = COALESCE(replaced_at, ?), state = 'revoked', updated_at = ?
       WHERE agent_id = ? AND is_current = 1`,
   ).run(now, now, before.id);
   if (known) {

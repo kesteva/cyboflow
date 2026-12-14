@@ -5,19 +5,16 @@
  * never imports services/* at runtime. No secret column is ever read here (CredentialRow has no ciphertext).
  */
 import {
-  REVOKE_SURFACE_AFTER,
   THREAD_BAND_LEGACY,
   shownConnectionState,
   THREAD_BAND_PENDING,
   THREAD_BAND_SEQUENCED,
   threadOrderKey,
-  type ActivityView,
   type AgentThreadDeleteStatusView,
   type AgentThreadDeliveryView,
   type AgentThreadDigestView,
   type AgentThreadMemberView,
   type AgentThreadReceiptView,
-  type AgentThreadSenderView,
   type AgentThreadSummaryView,
   type AgentView,
   type MessageAuthor,
@@ -30,13 +27,10 @@ import {
   type CredentialView,
   type LinkView,
   type PairedClientView,
-  type RetiredConnectionView,
   type ThreadMessageView,
   type ThreadPostState,
   type ThreadRecordKind,
   type ThreadSenderKind,
-  type UsageCoverage,
-  type UsageView,
   type VerifyFact,
 } from '../../../../shared/types/persistentAgents';
 import { TURN_LIMIT_DEFAULT, type ThreadDeliveryState, type ThreadSystemView } from '../../../../shared/types/relayProtocol';
@@ -48,7 +42,6 @@ import {
   parseRemote,
   parseRemoteStatus,
   parseVerifyFacts,
-  toActivityType,
   toConnectionHandle,
   toConnectionState,
   toConnectorKind,
@@ -57,10 +50,8 @@ import {
   toMessageAuthor,
   toMessageDirection,
   toMessageKind,
-  toRemoteRevokeState,
   toSendState,
   toTransport,
-  toUsageCoverage,
   toVendor,
   isHomeThreadRow,
   parseIdList,
@@ -78,12 +69,9 @@ import {
   type CredentialRow,
   type DeleteLedgerRow,
   type DeliveryRow,
-  type EventRow,
-  type MessageRow,
   type ThreadMemberRow,
   type ThreadMessageRow,
   type ThreadRow,
-  type UsageRow,
 } from './rows';
 
 /** The slice of a registered connector the views need. */
@@ -170,7 +158,6 @@ export function buildConnectionView(conn: ConnectionRow, ctx: ConnectionViewCont
   // A connection mirrored from the account directory carries the URLs the directory reported (none once revoked).
   const mcpUrl = typeof remote.mcpUrl === 'string' && remote.mcpUrl !== '' ? remote.mcpUrl : null;
   const httpBase = typeof remote.httpBase === 'string' && remote.httpBase !== '' ? remote.httpBase : null;
-  const revokeState = toRemoteRevokeState(conn.remote_revoke_state);
   return {
     id: conn.id,
     kind: toConnectorKind(conn.kind),
@@ -196,14 +183,6 @@ export function buildConnectionView(conn: ConnectionRow, ctx: ConnectionViewCont
     endpoints: mcpUrl !== null || httpBase !== null ? { mcpUrl, httpBase } : null,
     pairedClient: toPairedClientView(remote),
     verifyFacts: factsFor(conn, ctx),
-    remoteRevoke: revokeState === null
-      ? null
-      : {
-        state: revokeState,
-        attempts: conn.remote_revoke_attempts,
-        lastError: conn.remote_revoke_error,
-        surfaced: conn.remote_revoke_attempts >= REVOKE_SURFACE_AFTER,
-      },
     lastError: conn.last_error,
   };
 }
@@ -220,18 +199,7 @@ export interface AgentViewInput {
 
 export function buildAgentView(input: AgentViewInput, lookup: ConnectorLookup): AgentView {
   const ctx: ConnectionViewContext = { lookup, agent: input.agent, credentials: input.credentials, nowMs: input.nowMs };
-  const { current, retired } = input.connections;
-  const retiredConnections: RetiredConnectionView[] = [];
-  for (const r of retired) {
-    const state = r.remote_revoke_state;
-    if (state !== 'pending' && state !== 'gave_up') continue;
-    const connector = lookup(r.connector_id);
-    retiredConnections.push({
-      connectionId: r.id,
-      connectorDisplayName: connector ? connector.definition.displayName : CONNECTOR_DISABLED_COPY,
-      remoteRevoke: { state, attempts: r.remote_revoke_attempts, lastError: r.remote_revoke_error },
-    });
-  }
+  const { current } = input.connections;
   return {
     id: input.agent.id,
     handle: input.agent.handle,
@@ -243,7 +211,6 @@ export function buildAgentView(input: AgentViewInput, lookup: ConnectorLookup): 
     unreadCount: input.unreadCount,
     lastMessageAt: input.lastMessageAt,
     connection: current ? buildConnectionView(current, ctx) : null,
-    retiredConnections,
     registration: agentRegistration(input.agent),
     accountHandle: input.agent.relay_handle ?? null,
     adopted: input.agent.directory_state === 'adopted',
@@ -275,60 +242,6 @@ function parseDelivery(json: string | null): ThreadMessageView['delivery'] {
   } catch {
     return null;
   }
-}
-
-function legacySender(author: MessageAuthor, agentId: string): AgentThreadSenderView {
-  if (author === 'user') return { kind: 'user', agentId: null, handle: null, displayName: null };
-  if (author === 'agent') return { kind: 'agent', agentId, handle: null, displayName: null };
-  return { kind: 'system', agentId: null, handle: null, displayName: null };
-}
-
-/** A row of the pre-thread message table (its thread is the agent's home thread, whose id is the agent id). */
-export function buildThreadMessageView(row: MessageRow): ThreadMessageView {
-  const direction = toMessageDirection(row.direction);
-  const outbound = direction === 'out';
-  const author = toMessageAuthor(row.author);
-  return {
-    id: row.id,
-    connectionId: row.connection_id,
-    direction,
-    author: toMessageAuthor(row.author),
-    kind: toMessageKind(row.kind),
-    body: row.body,
-    links: toLinkViews(parseLinks(row.links_json)),
-    delivery: parseDelivery(row.delivery_json),
-    createdAt: row.created_at,
-    remoteCreatedAt: row.remote_created_at,
-    isProbe: row.is_probe === 1,
-    sendState: outbound && row.send_state !== null ? toSendState(row.send_state) : null,
-    sendAttempts: outbound ? row.send_attempts : 0,
-    nextAttemptAt: outbound ? row.next_attempt_at : null,
-    lastError: outbound ? row.last_error : null,
-    sentAt: outbound ? row.sent_at : null,
-    pickedUpAt: outbound ? row.picked_up_at : null,
-    remoteAck: outbound && (row.remote_ack === 'acked' || row.remote_ack === 'declined') ? row.remote_ack : null,
-    readAt: direction === 'in' ? row.read_at : null,
-    threadId: row.agent_id,
-    recordId: null,
-    band: THREAD_BAND_LEGACY,
-    orderKey: threadOrderKey(THREAD_BAND_LEGACY, row._rowid),
-    epoch: null,
-    seq: null,
-    sender: legacySender(author, row.agent_id),
-    addressed: { all: author === 'user', agentIds: [] },
-    postState: null,
-    deliveries: [],
-    held: false,
-    digested: false,
-    receipt: null,
-    digest: null,
-    moveTargetThreadIds: [],
-    systemCode: null,
-    system: null,
-    movedByUser: false,
-    expiresAt: null,
-    notInAccount: false,
-  };
 }
 
 // ---------------------------------------------------------------------------
@@ -677,46 +590,4 @@ export function buildCredentialView(row: CredentialRow, refs: readonly Credentia
     createdAt: row.created_at,
     referencedBy: [...refs],
   };
-}
-
-export function buildActivityView(row: EventRow): ActivityView {
-  return {
-    id: row.id,
-    connectionId: row.connection_id,
-    remoteScope: row.remote_scope,
-    type: toActivityType(row.type),
-    summary: row.summary,
-    payloadJson: row.payload_json,
-    occurredAt: row.occurred_at,
-  };
-}
-
-const COVERAGE_RANK: Record<UsageCoverage, number> = { partial: 0, 'vendor-cumulative': 1, complete: 2 };
-
-export function buildUsageView(agentId: string, rows: readonly UsageRow[]): UsageView {
-  const totals = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0, costUsd: 0, activeSeconds: 0 };
-  let coverage: UsageCoverage | 'none' = 'none';
-  const out = rows.map((r) => {
-    const c = toUsageCoverage(r.coverage);
-    if (coverage === 'none' || COVERAGE_RANK[c] < COVERAGE_RANK[coverage]) coverage = c;
-    totals.inputTokens += r.input_tokens ?? 0;
-    totals.outputTokens += r.output_tokens ?? 0;
-    totals.cacheReadTokens += r.cache_read_tokens ?? 0;
-    totals.cacheCreationTokens += r.cache_creation_tokens ?? 0;
-    totals.costUsd += r.cost_usd ?? 0;
-    totals.activeSeconds += r.active_seconds ?? 0;
-    return {
-      connectionId: r.connection_id,
-      remoteScope: r.remote_scope,
-      inputTokens: r.input_tokens,
-      outputTokens: r.output_tokens,
-      cacheReadTokens: r.cache_read_tokens,
-      cacheCreationTokens: r.cache_creation_tokens,
-      costUsd: r.cost_usd,
-      activeSeconds: r.active_seconds,
-      coverage: c,
-      computedAt: r.computed_at,
-    };
-  });
-  return { agentId, rows: out, totals, coverage };
 }

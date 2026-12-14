@@ -82,7 +82,7 @@ describe('wireBridgeConnector', () => {
     const { relay, cloud, core, wiring: w } = setup();
     expect(core.connector().availability().state).toBe('disabled');
     core.addFromOutcome({
-      remoteId: 'c_seed', transport: 'relay-mcp', inboundCursor: null, relayEpoch: null, pairing: null, facts: [],
+      remoteId: 'c_seed', transport: 'relay-mcp', pairing: null, facts: [],
       remote: {
         v: 1, origin: 'https://cloud.test', accountId: 'acct_1', relayConnectionId: 'c_seed', transport: 'relay-mcp',
         label: null, mcpUrl: 'https://bridge.test/mcp/c_seed', httpBase: 'https://bridge.test/c/c_seed',

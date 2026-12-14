@@ -50,14 +50,6 @@ export function dropEmptyHomeThreadInTxn(core: StoreCore, agentId: string): void
   ).run(agentId, agentId);
 }
 
-/** The next order key at the end of a thread's pre-cut-over rows (band 0). Runs INSIDE a transaction. */
-export function nextLegacyOrderKey(core: StoreCore, threadId: string): number {
-  const r = core.stmt(
-    `SELECT COALESCE(MAX(order_key), 0) AS n FROM persistent_agent_thread_messages WHERE thread_id = ? AND band = ${THREAD_BAND_LEGACY}`,
-  ).get(threadId) as { n: number };
-  return r.n + 1;
-}
-
 /**
  * The user dismisses a thread deleted everywhere that this machine still shows for what only it held (unsent posts
  * and pre-cut-over rows, kept with their text when the delete was applied): those rows go, and the thread leaves
@@ -78,31 +70,6 @@ export function dismissDeletedThread(core: StoreCore, threadId: string): Promise
     touches.touch(thread, ids);
     return { result: true, emits: touches.emits() };
   });
-}
-
-/**
- * A note this machine writes itself into an agent's home thread (a local connection switch), as a pre-cut-over
- * row at the end of that band. `noteKey` makes it idempotent (kept in legacy_remote_event_id). Runs INSIDE the
- * caller's transaction; returns the row id, or null when the note was already there or there is no home thread.
- */
-export function insertLocalNoteInTxn(
-  core: StoreCore, agentId: string, connectionId: string | null, body: string, noteKey: string, now: string,
-): string | null {
-  const thread = getThreadRow(core, agentId);
-  if (!thread) return null;
-  const dup = core.stmt(
-    `SELECT 1 FROM persistent_agent_thread_messages WHERE thread_id = ? AND band = ${THREAD_BAND_LEGACY} AND legacy_remote_event_id = ?`,
-  ).get(agentId, noteKey);
-  if (dup !== undefined) return null;
-  const id = core.newId();
-  core.stmt(
-    `INSERT INTO persistent_agent_thread_messages
-       (id, thread_id, account_id, origin, band, order_key, record_kind, sender_kind, addressed_all, addressed_json, body,
-        links_json, at, legacy_direction, legacy_author, legacy_kind, legacy_connection_id, legacy_remote_event_id,
-        created_at, updated_at)
-     VALUES (?, ?, NULL, NULL, ${THREAD_BAND_LEGACY}, ?, 'system', 'system', 0, '[]', ?, '[]', ?, 'local', 'local', 'system', ?, ?, ?, ?)`,
-  ).run(id, agentId, nextLegacyOrderKey(core, agentId), body, now, connectionId, noteKey, now, now);
-  return id;
 }
 
 /** The user opened this thread on this machine: from now on its records are synced here. */

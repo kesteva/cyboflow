@@ -1,7 +1,7 @@
 /**
  * PersistentAgentStore — the facade of the persistent-agents store: the SOLE writer of the persistent-agents
  * tables (migration 151: vendor_credentials, persistent_agents, persistent_agent_connections,
- * persistent_agent_events, persistent_agent_usage; migrations 154-157: the agent-thread tables, into which 157
+ * persistent_agent_events, persistent_agent_usage (neither has a writer now); migrations 154-157: the agent-thread tables, into which 157
  * copied the pre-thread message table before dropping it). It holds no SQL: every method
  * delegates to a domain module in ./store/, and only that directory may write those tables (enforced by
  * persistentAgentsSoleWriter.test.ts).
@@ -9,7 +9,7 @@
  * Write discipline (store/storeCore.ts; template: IdeaComponentRouter): a per-agent PQueue({concurrency: 1})
  * orders writes; each write is ONE synchronous better-sqlite3 transaction; events go out on
  * persistentAgentEvents only AFTER the transaction returned (a throwing transaction emits nothing). Credential
- * writes use the '__credentials__' queue, boot/retention sweeps '__global__'. Reads are synchronous and
+ * writes use the '__credentials__' queue, anything without an agent '__global__'. Reads are synchronous and
  * unqueued.
  *
  * Timestamps: every column is written as Date#toISOString() — never datetime('now') — because the outbox
@@ -51,7 +51,6 @@ import type {
   ConnectionPatch,
   ConnectionRow,
   CredentialRow,
-  EventRow,
   NewConnectionRow,
   DeleteLedgerRow,
   DeliveryRow,
@@ -61,13 +60,11 @@ import type {
   ThreadMessageRow,
   ThreadRow,
   ThreadsIdentity,
-  UsageRow,
 } from './rows';
 import { StoreCore, type StoreCoreOptions } from './store/storeCore';
 import * as agentWrites from './store/agentWrites';
 import * as connectionWrites from './store/connectionWrites';
 import * as credentialWrites from './store/credentialWrites';
-import * as eventWrites from './store/eventWrites';
 import * as reads from './store/reads';
 import * as feedWrites from './store/feedWrites';
 import * as threadReads from './store/threadReads';
@@ -146,16 +143,6 @@ export class PersistentAgentStore {
     return connectionWrites.refreshDescriptor(this.core, connectionId, descriptor, version);
   }
 
-  /** A swap target an older build left (boot cleanup): removed, or retired when thread messages name it. */
-  discardSwapTarget(connectionId: string): Promise<boolean> {
-    return connectionWrites.discardSwapTarget(this.core, connectionId);
-  }
-
-  /** A retired connection an older build was still revoking (boot cleanup): 'done' when revoked, else 'gave_up'. */
-  settleLeftoverRevoke(connectionId: string, revoked: boolean): Promise<boolean> {
-    return connectionWrites.settleLeftoverRevoke(this.core, connectionId, revoked);
-  }
-
   /** Requires the current connection to be revoked (or absent). */
   archiveAgent(agentId: string): Promise<void> {
     return agentWrites.archiveAgent(this.core, agentId);
@@ -186,10 +173,6 @@ export class PersistentAgentStore {
     return credentialWrites.forgetCredential(this.core, id, detach);
   }
 
-  pruneEvents(olderThanIso: string): Promise<number> {
-    return eventWrites.pruneEvents(this.core, olderThanIso);
-  }
-
   getAgentRow(id: string): AgentRow | null {
     return reads.getAgentRow(this.core, id);
   }
@@ -209,24 +192,6 @@ export class PersistentAgentStore {
   /** Everything listAgents needs, one query per table, joined in JS. */
   listAgentsWithConnections(includeArchived: boolean): AgentListData {
     return reads.listAgentsWithConnections(this.core, includeArchived);
-  }
-
-  listActivity(agentId: string, scope: string | null, limit: number): EventRow[] {
-    return reads.listActivity(this.core, agentId, scope, limit);
-  }
-
-  listUsage(agentId: string): UsageRow[] {
-    return reads.listUsage(this.core, agentId);
-  }
-
-  /** Swap targets an older build left (boot cleanup). */
-  listResumableSwaps(): ConnectionRow[] {
-    return reads.listResumableSwaps(this.core);
-  }
-
-  /** Retired connections an older build was still revoking (boot cleanup). */
-  listLeftoverRevokes(): ConnectionRow[] {
-    return reads.listLeftoverRevokes(this.core);
   }
 
   listCreatingRemote(): ConnectionRow[] {

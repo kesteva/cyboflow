@@ -32,7 +32,7 @@ async function seed(opts: { registered?: boolean; bind?: string | null } = {}): 
     identity: ID,
   });
   await store.completeConnectionCreate(created.connectionId, {
-    remoteId: `relay-${created.connectionId}`, transport: 'relay-mcp', inboundCursor: null, relayEpoch: null, pairing: null, facts: [],
+    remoteId: `relay-${created.connectionId}`, transport: 'relay-mcp', pairing: null, facts: [],
     remote: { v: 1, origin: ID.origin, accountId: ID.accountId, relayConnectionId: `relay-${created.connectionId}`, transport: 'relay-mcp' },
   });
   raw.prepare(`UPDATE persistent_agents SET account_id = ?, origin = ? WHERE id = ?`).run(ID.accountId, ID.origin, created.agentId);

@@ -44,8 +44,6 @@ export interface FakeRow {
   generation: number;
   remoteId: string | null;
   remote: Record<string, unknown>;
-  inboundCursor: string | null;
-  relayEpoch: number | null;
 }
 
 export class FakeCore implements ConnectorWiringContext {
@@ -109,8 +107,6 @@ export class FakeCore implements ConnectorWiringContext {
       generation: 1,
       remoteId: outcome.remoteId,
       remote: { ...outcome.remote, remoteId: outcome.remoteId, transport: outcome.transport },
-      inboundCursor: outcome.inboundCursor,
-      relayEpoch: outcome.relayEpoch,
     };
     this.rows.set(connectionId, row);
     return row;
@@ -139,8 +135,6 @@ export class FakeCore implements ConnectorWiringContext {
       remoteId: r.remoteId,
       remote: { ...r.remote },
       credential: null,
-      inboundCursor: r.inboundCursor,
-      relayEpoch: r.relayEpoch,
     };
   }
 }

@@ -49,7 +49,7 @@ export interface PersistentAgentsStatus {
   enabled: boolean;
   /** CYBOFLOW_DISABLE_PERSISTENT_AGENTS=1. */
   killed: boolean;
-  /** enabled && !killed: nav item, rail section, pane, credentials list, pump/outbox. */
+  /** enabled && !killed: nav item, rail section, pane, credentials list, the thread workers. */
   running: boolean;
   /** CYBOFLOW_DISABLE_BRIDGE=1. */
   bridgeDisabled: boolean;
@@ -85,7 +85,7 @@ export type SendState = (typeof SEND_STATES)[number];
 export const MESSAGE_KINDS = ['text', 'brief', 'delivery_report', 'system'] as const;
 export type MessageKind = (typeof MESSAGE_KINDS)[number];
 
-/** 'local' = a note cyboflow wrote itself (swap note, gap note); it never went over any wire. */
+/** 'local' = a note cyboflow wrote itself; it never went over any wire. */
 export const MESSAGE_DIRECTIONS = ['in', 'out', 'local'] as const;
 export type MessageDirection = (typeof MESSAGE_DIRECTIONS)[number];
 
@@ -108,18 +108,6 @@ export type VendorCredentialVendor = (typeof VENDOR_CREDENTIAL_VENDORS)[number];
 
 export const VENDOR_CREDENTIAL_STATES = ['ok', 'auth_failed', 'revoked', 'undecryptable'] as const;
 export type VendorCredentialState = (typeof VENDOR_CREDENTIAL_STATES)[number];
-
-export const REMOTE_REVOKE_STATES = ['pending', 'done', 'gave_up'] as const;
-export type RemoteRevokeState = (typeof REMOTE_REVOKE_STATES)[number];
-
-export const ACTIVITY_TYPES = [
-  'tool_call', 'tool_result', 'status', 'error', 'model_request', 'unknown',
-  'delivery_hint', 'late_receipt', // core-internal rows
-] as const;
-export type ActivityType = (typeof ACTIVITY_TYPES)[number];
-
-export const USAGE_COVERAGES = ['complete', 'vendor-cumulative', 'partial'] as const;
-export type UsageCoverage = (typeof USAGE_COVERAGES)[number];
 
 /** A connector-level (or, with a handle, connection-level) gate consulted before every connector call. */
 export const CONNECTOR_AVAILABILITY_STATES = [
@@ -308,7 +296,7 @@ export interface ConnectorAvailability {
   retryAt: string | null;
 }
 
-/** Whether pump/outbox/connect/verify may call the connector now. */
+/** Whether a connect, a revoke or a thread request may call the connector now. */
 export function isConnectorCallable(a: ConnectorAvailability): boolean {
   return a.state === 'ok' || (a.state === 'unavailable' && a.retryAt === null);
 }
@@ -428,19 +416,8 @@ export interface ConnectionView {
   /** Live: `connector.describeFacts(handle)` when the connector implements it (the Bridge does), else the
    *  facts stored by the last connect/verify (`verify_json`), else []. Ordered; render top to bottom. */
   verifyFacts: VerifyFact[];
-  remoteRevoke: { state: RemoteRevokeState; attempts: number; lastError: string | null; surfaced: boolean } | null;
   lastError: string | null;
 }
-
-/** A non-current connection whose remote revoke is still failing. */
-export interface RetiredConnectionView {
-  connectionId: string;
-  connectorDisplayName: string;
-  /** 'pending' with attempts >= REVOKE_SURFACE_AFTER, or 'gave_up'. */
-  remoteRevoke: { state: Extract<RemoteRevokeState, 'pending' | 'gave_up'>; attempts: number; lastError: string | null };
-}
-/** A failing remote revoke is surfaced to the user after this many attempts. */
-export const REVOKE_SURFACE_AFTER = 3;
 
 export interface AgentView {
   id: string;
@@ -455,9 +432,6 @@ export interface AgentView {
   /** The current connection. After Disconnect it is still present with state 'revoked'; null only in the
    *  defensive abortConnectionCreate branch. */
   connection: ConnectionView | null;
-  /** Non-current connections with remote_revoke_state 'gave_up', or 'pending' with
-   *  remote_revoke_attempts >= REVOKE_SURFACE_AFTER; oldest first. [] normally. */
-  retiredConnections: RetiredConnectionView[];
   /**
    * Why this agent needs a new handle ("Rename to use"); never renamed automatically.
    * - 'handle_conflict': another agent in the account already holds the handle this agent asked for, so the account
@@ -704,25 +678,6 @@ export interface AgentThreadsStatusView {
   state: 'off' | 'killed' | 'not_signed_in' | 'paused' | 'ready';
   /** The signed-in account (null when signed out). */
   account: { origin: string; accountId: string } | null;
-}
-
-export interface ActivityView {
-  id: string; connectionId: string; remoteScope: string | null; type: ActivityType;
-  summary: string | null; payloadJson: string | null; occurredAt: string;
-}
-
-export interface UsageRowView {
-  connectionId: string; remoteScope: string;
-  inputTokens: number | null; outputTokens: number | null; cacheReadTokens: number | null;
-  cacheCreationTokens: number | null; costUsd: number | null; activeSeconds: number | null;
-  coverage: UsageCoverage; computedAt: string;
-}
-export interface UsageView {
-  agentId: string;
-  rows: UsageRowView[];
-  totals: { inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheCreationTokens: number; costUsd: number; activeSeconds: number };
-  /** 'none' = no rows; else the weakest coverage among rows (partial < vendor-cumulative < complete). */
-  coverage: UsageCoverage | 'none';
 }
 
 export interface CredentialReference { agentId: string; displayName: string; connectionId: string }

@@ -80,7 +80,6 @@ export function makeConnection(over: Partial<ConnectionViewT> = {}): ConnectionV
     endpoints: { mcpUrl: 'https://relay.example/mcp/c1', httpBase: 'https://relay.example/c/c1' },
     pairedClient: null,
     verifyFacts: [],
-    remoteRevoke: null,
     lastError: null,
     ...over,
   };
@@ -98,7 +97,6 @@ export function makeAgent(over: Partial<AgentViewT> = {}): AgentViewT {
     unreadCount: 0,
     lastMessageAt: null,
     connection: makeConnection(),
-    retiredConnections: [],
     registration: 'ok',
     accountHandle: null,
     adopted: false,

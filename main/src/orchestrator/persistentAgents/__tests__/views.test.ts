@@ -1,18 +1,16 @@
 /**
- * Pure view builders: ConnectionView endpoints / pairedClient / availability / verifyFacts / remoteRevoke,
- * AgentView retired connections and ordering, thread message views, usage coverage.
+ * Pure view builders: ConnectionView endpoints / pairedClient / availability / verifyFacts / shown state, AgentView
+ * registration and ordering.
  */
 import { describe, it, expect } from 'vitest';
 import {
   buildAgentView,
   buildConnectionView,
-  buildThreadMessageView,
-  buildUsageView,
   sortAgentViews,
   type ConnectorLookup,
   type ViewConnector,
 } from '../views';
-import { HANDLE_CONFLICT_COPY, HANDLE_PLACEHOLDER_COPY, type AgentRow, type ConnectionRow, type MessageRow, type UsageRow } from '../rows';
+import { HANDLE_CONFLICT_COPY, HANDLE_PLACEHOLDER_COPY, type AgentRow, type ConnectionRow } from '../rows';
 import { BRIDGE_FIXTURE_DEFINITION } from '../../../../../shared/types/__tests__/persistentAgentsFixtures';
 import type { AgentView, ConnectorAvailability } from '../../../../../shared/types/persistentAgents';
 
@@ -58,7 +56,7 @@ describe('buildConnectionView', () => {
   });
 
   it('a connection mirrored from the account shows the URLs the account reported, like any other', () => {
-    const remote = { mcpUrl: 'https://relay.test/mcp/r9', httpBase: 'https://relay.test/h/r9', directoryMirror: true };
+    const remote = { mcpUrl: 'https://relay.test/mcp/r9', httpBase: 'https://relay.test/h/r9' };
     const v = buildConnectionView(connRow({ remote_json: JSON.stringify(remote) }), ctx(lookupWith()));
     expect(v.endpoints).toEqual({ mcpUrl: 'https://relay.test/mcp/r9', httpBase: 'https://relay.test/h/r9' });
   });
@@ -95,14 +93,6 @@ describe('buildConnectionView', () => {
     expect(broken.verifyFacts).toEqual([]);
   });
 
-  it('remoteRevoke.surfaced at 3 attempts', () => {
-    expect(buildConnectionView(connRow(), ctx(none)).remoteRevoke).toBeNull();
-    const two = buildConnectionView(connRow({ remote_revoke_state: 'pending', remote_revoke_attempts: 2 }), ctx(none));
-    expect(two.remoteRevoke?.surfaced).toBe(false);
-    const three = buildConnectionView(connRow({ remote_revoke_state: 'pending', remote_revoke_attempts: 3, remote_revoke_error: 'Revoke pending' }), ctx(none));
-    expect(three.remoteRevoke).toEqual({ state: 'pending', attempts: 3, lastError: 'Revoke pending', surfaced: true });
-  });
-
   it('unknown enum values map to safe defaults', () => {
     const v = buildConnectionView(connRow({ state: 'weird', capabilities_json: 'nope' }), ctx(none));
     expect(v.state).toBe('revoked');
@@ -123,19 +113,18 @@ describe('buildConnectionView', () => {
 });
 
 describe('buildAgentView', () => {
-  it('fills retiredConnections', () => {
-    const retired = connRow({ id: 'c0', is_current: 0, state: 'revoked', remote_revoke_state: 'gave_up', remote_revoke_attempts: 20, remote_revoke_error: 'x' });
+  it('carries the current connection and the unread count', () => {
     const v = buildAgentView({
-      agent, connections: { current: connRow(), retired: [retired] },
+      agent, connections: { current: connRow() },
       unreadCount: 2, lastMessageAt: null, credentials: new Map(), nowMs: NOW_MS,
     }, lookupWith());
-    expect(v.retiredConnections).toEqual([{ connectionId: 'c0', connectorDisplayName: 'cyboflow Bridge', remoteRevoke: { state: 'gave_up', attempts: 20, lastError: 'x' } }]);
+    expect(v.connection?.id).toBe('c1');
     expect(v.unreadCount).toBe(2);
   });
 
   it('registration and adopted: a handle conflict (either kind) and an agent adopted from another computer', () => {
     const view = (over: Partial<AgentRow>): AgentView => buildAgentView({
-      agent: { ...agent, ...over }, connections: { current: connRow(), retired: [] },
+      agent: { ...agent, ...over }, connections: { current: connRow() },
       unreadCount: 0, lastMessageAt: null, credentials: new Map(), nowMs: NOW_MS,
     }, lookupWith());
     expect(view({})).toMatchObject({ registration: 'ok', accountHandle: null, adopted: false });
@@ -159,7 +148,7 @@ describe('buildAgentView', () => {
   it('sortAgentViews orders by COALESCE(lastMessageAt, createdAt) DESC', () => {
     const mk = (id: string, createdAt: string, lastMessageAt: string | null): AgentView => ({
       id, handle: id, displayName: id, vendor: 'other', githubLogin: null, archivedAt: null, createdAt, unreadCount: 0,
-      lastMessageAt, connection: null, retiredConnections: [],
+      lastMessageAt, connection: null,
       registration: 'ok', accountHandle: null, adopted: false,
     });
     const out = sortAgentViews([
@@ -168,47 +157,5 @@ describe('buildAgentView', () => {
       mk('new', '2026-10-05T00:00:00.000Z', null),
     ]);
     expect(out.map((a) => a.id)).toEqual(['chatty', 'new', 'old']);
-  });
-});
-
-describe('buildThreadMessageView', () => {
-  const base: MessageRow = {
-    _rowid: 1, id: 'm1', agent_id: 'a1', connection_id: 'c1', direction: 'in', author: 'agent', kind: 'delivery_report',
-    body: 'done', links_json: JSON.stringify(['https://github.com/o/r/pull/1', 'nonsense']),
-    delivery_json: JSON.stringify({ prUrl: 'https://github.com/o/r/pull/1', summary: 's' }), attachments_json: null,
-    brief_entity_type: null, brief_entity_id: null, remote_ref: null, relay_seq: 1, relay_epoch: 1, remote_out_seq: null,
-    remote_event_id: 'e1', remote_created_at: null, is_probe: 0, send_state: null, send_attempts: 0, reconcile_attempts: 0,
-    next_attempt_at: null, last_error: null, content_hash: null, claim_generation: null, sent_at: null, picked_up_at: null,
-    remote_ack: null, remote_ack_at: null, read_at: null, client_correlation_id: null, intent_id: null,
-    assignment_generation: null, created_at: NOW, updated_at: NOW,
-  };
-
-  it('inbound: link domains and delivery domain, no outbound fields', () => {
-    const v = buildThreadMessageView(base);
-    expect(v.links).toEqual([{ url: 'https://github.com/o/r/pull/1', domain: 'github.com' }]);
-    expect(v.delivery).toEqual({ prUrl: 'https://github.com/o/r/pull/1', prDomain: 'github.com', summary: 's', briefId: null });
-    expect(v.sendState).toBeNull();
-  });
-
-  it('outbound: send fields and remote ack', () => {
-    const v = buildThreadMessageView({ ...base, direction: 'out', author: 'user', kind: 'text', send_state: 'on_bridge', send_attempts: 2, remote_ack: 'acked', delivery_json: null });
-    expect(v.sendState).toBe('on_bridge');
-    expect(v.sendAttempts).toBe(2);
-    expect(v.remoteAck).toBe('acked');
-    expect(v.readAt).toBeNull();
-  });
-});
-
-describe('buildUsageView', () => {
-  it('totals and weakest coverage', () => {
-    const row = (scope: string, coverage: string, input: number): UsageRow => ({
-      connection_id: 'c1', remote_scope: scope, agent_id: 'a1', input_tokens: input, output_tokens: 1, cache_read_tokens: null,
-      cache_creation_tokens: null, cost_usd: 0.5, active_seconds: null, coverage, computed_at: NOW,
-    });
-    expect(buildUsageView('a1', []).coverage).toBe('none');
-    const v = buildUsageView('a1', [row('s1', 'complete', 10), row('s2', 'vendor-cumulative', 5)]);
-    expect(v.totals.inputTokens).toBe(15);
-    expect(v.totals.costUsd).toBe(1);
-    expect(v.coverage).toBe('vendor-cumulative');
   });
 });

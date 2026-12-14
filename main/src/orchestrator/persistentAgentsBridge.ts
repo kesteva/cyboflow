@@ -12,13 +12,13 @@
  */
 import { EventEmitter } from 'node:events';
 import type {
-  ActivityView, AddCredentialInput, AgentThreadAddMemberInput, AgentThreadContinueOutcome, AgentThreadCreateInput,
+  AddCredentialInput, AgentThreadAddMemberInput, AgentThreadContinueOutcome, AgentThreadCreateInput,
   AgentThreadDeleteOutcome, AgentThreadMoveInput, AgentThreadRemoveMemberInput, AgentThreadSummaryView,
   AgentThreadUpdateInput, AgentThreadsHistoryView, AgentThreadsStatusView, AgentView, ConnectInput, DeleteLedgerState,
   SetHistoryInput,
   ConnectResultData, ConnectorView, ControlVerb, CredentialReference, CredentialView, GetThreadInput, MarkReadInput,
   PairingPayload, PersistentAgentsChangedEvent, PersistentAgentsStatus, PersistentAgentThreadEvent,
-  RenameAgentInput, RenameAgentOutcome, RotateCredentialInput, SendInput, SwitchConnectionInput, ThreadLoadOlderResult, ThreadPage, UsageView, VerifyView,
+  RenameAgentInput, RenameAgentOutcome, RotateCredentialInput, SendInput, SwitchConnectionInput, ThreadLoadOlderResult, ThreadPage, VerifyView,
 } from '../../../shared/types/persistentAgents';
 
 export interface DisconnectOutcome {
@@ -87,8 +87,6 @@ export interface PersistentAgentsFacade {
   addCredential(input: AddCredentialInput): Promise<CredentialView>;
   rotateCredential(input: RotateCredentialInput): Promise<CredentialView>;
   forgetCredential(input: { id: string; detach: boolean }): Promise<ForgetCredentialOutcome>;
-  getActivity(input: { agentId: string; scope?: string; limit: number }): ActivityView[];
-  getUsage(input: { agentId: string }): UsageView;
   repairPairing(input: { connectionId: string }): Promise<PairingPayload>;
   /** In-memory, token/brief always null; null when expired or unknown. */
   getPairing(input: { connectionId: string }): PairingPayload | null;

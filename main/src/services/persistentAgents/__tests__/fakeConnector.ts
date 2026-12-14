@@ -154,8 +154,6 @@ export function createFakeConnector(opts: FakeConnectorOptions = {}): FakeConnec
           remoteId,
           remote: kind === 'bridge' ? { mcpUrl: pairing?.mcpUrl, httpBase: pairing?.httpBase, label: 'x' } : { agent: 'a' },
           transport: req.input.kind === 'bridge' ? req.input.transport : 'stream',
-          inboundCursor: null,
-          relayEpoch: kind === 'bridge' ? 1 : null,
           pairing,
           facts: [{ key: 'pairing-issued', label: 'Pairing code issued', at: now().toISOString(), status: 'done' as const }],
         };

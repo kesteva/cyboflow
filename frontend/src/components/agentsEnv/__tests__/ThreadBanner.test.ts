@@ -184,12 +184,4 @@ describe('selectMemberBanners / worstTone', () => {
     expect(tone(pending, quiet, revoked)).toBe('error');
     expect(tone(healthy)).toBe('neutral');
   });
-
-  it('a revoke that keeps failing makes a quiet thread a warning', () => {
-    const retired = makeAgent({
-      id: 'rt',
-      retiredConnections: [{ connectionId: 'old', connectorDisplayName: 'cyboflow Bridge', remoteRevoke: { state: 'gave_up', attempts: 9, lastError: null } }],
-    });
-    expect(worstTone([{ agent: retired, banner: null }])).toBe('warning');
-  });
 });

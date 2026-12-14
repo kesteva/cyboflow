@@ -55,8 +55,7 @@ export function installConnection(
     const id = known?.id ?? input.connectionId;
     core.stmt(
       `UPDATE persistent_agent_connections
-          SET is_current = 0, replaced_at = COALESCE(replaced_at, ?), state = 'revoked', swap_state = NULL,
-              remote_revoke_state = 'done', remote_revoke_next_at = NULL, updated_at = ?
+          SET is_current = 0, replaced_at = COALESCE(replaced_at, ?), state = 'revoked', updated_at = ?
         WHERE agent_id = ? AND is_current = 1 AND id != ?`,
     ).run(now, now, agentId, id);
     if (!known) insertConnectionRow(core, id, agentId, input.row, now, { isCurrent: 1 });
@@ -64,13 +63,10 @@ export function installConnection(
     const bind = input.bindState !== null && BIND_RANK[input.bindState] > BIND_RANK[prev] ? input.bindState : known?.bind_state ?? null;
     core.stmt(
       `UPDATE persistent_agent_connections
-          SET is_current = 1, connect_state = NULL, swap_state = NULL, swap_error = NULL, remote_id = ?, remote_json = ?,
-              transport = ?, inbound_cursor = ?, relay_epoch = ?, verify_json = ?, bind_state = ?, updated_at = ?
+          SET is_current = 1, connect_state = NULL, remote_id = ?, remote_json = ?, transport = ?, verify_json = ?,
+              bind_state = ?, updated_at = ?
         WHERE id = ?`,
-    ).run(
-      outcome.remoteId, remoteJsonOf(outcome), outcome.transport, outcome.inboundCursor, outcome.relayEpoch,
-      JSON.stringify(outcome.facts ?? []), bind, now, id,
-    );
+    ).run(outcome.remoteId, remoteJsonOf(outcome), outcome.transport, JSON.stringify(outcome.facts ?? []), bind, now, id);
     raiseGenerationInTxn(core, agentId, input.generation, now);
     return { result: { connectionId: id }, emits: [a('connection', agentId), a('agents', agentId)] };
   });
@@ -110,8 +106,8 @@ export function recordThreadsRepair(core: StoreCore, connectionId: string, gener
 
 /**
  * The agent's current connection `connectionId` was disconnected remotely (the directory accepted the disconnect or
- * reported it already done, or the v1 revoke of a connection it never took answered): revoked here, its remote
- * revoke done, and the agent takes `generation` when one was reported. A current row that changed meanwhile is left
+ * reported it already done, or the v1 revoke of a connection it never took answered): revoked here, and the agent
+ * takes `generation` when one was reported. A current row that changed meanwhile is left
  * alone (the feed brings what happened). Also says whether this was the last live use of its credential.
  */
 export function recordDisconnected(
@@ -123,10 +119,7 @@ export function recordDisconnected(
     const cur = getCurrentConnection(core, agentId);
     if (cur && cur.id === connectionId) {
       core.stmt(
-        `UPDATE persistent_agent_connections
-            SET state = 'revoked', remote_revoke_state = 'done', remote_revoke_next_at = NULL, remote_revoke_error = NULL,
-                remote_json = ?, updated_at = ?
-          WHERE id = ?`,
+        `UPDATE persistent_agent_connections SET state = 'revoked', remote_json = ?, updated_at = ? WHERE id = ?`,
       ).run(mergeRemoteJson(cur.remote_json, { relayState: 'revoked' }), now, cur.id);
     }
     raiseGenerationInTxn(core, agentId, generation, now);

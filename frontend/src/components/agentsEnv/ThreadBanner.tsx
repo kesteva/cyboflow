@@ -4,7 +4,6 @@ import { shownConnectionState } from '../../../../shared/types/persistentAgents'
 import { parseTimestamp } from '../../utils/timestampUtils';
 import { useNow } from '../../hooks/useNow';
 import { usePersistentAgentsStore } from '../../stores/persistentAgentsStore';
-import { RetiredRevokeWarnings } from './AgentCard';
 import { CloudSignInPrompt } from './CloudSignInPrompt';
 import { formatClock } from './agentsEnvFormat';
 import { vendorAppName } from './agentsVocabulary';
@@ -149,22 +148,17 @@ export function selectMemberBanners(args: {
   return out;
 }
 
-/** A member needs attention while it shows a banner or an old connection that will not revoke. */
-function needsAttention(agent: AgentViewT, banner: ThreadBanner | null): boolean {
-  return banner !== null || agent.retiredConnections.length > 0;
-}
-
-/** The worst tone among the banners (error, else warning, else neutral); a revoke that keeps failing is a warning. */
-export function worstTone(entries: ReadonlyArray<{ banner: ThreadBanner | null; agent: AgentViewT }>): ThreadBanner['tone'] {
+/** The worst tone among the banners (error, else warning, else neutral). */
+export function worstTone(entries: ReadonlyArray<{ banner: ThreadBanner | null }>): ThreadBanner['tone'] {
   let tone: ThreadBanner['tone'] = 'neutral';
-  for (const { banner, agent } of entries) {
+  for (const { banner } of entries) {
     if (banner?.tone === 'error') return 'error';
-    if (banner?.tone === 'warning' || agent.retiredConnections.length > 0) tone = 'warning';
+    if (banner?.tone === 'warning') tone = 'warning';
   }
   return tone;
 }
 
-/** One agent's banner and revoke warnings; `prefix` names the member in a thread of several. */
+/** One agent's banner; `prefix` names the member in a thread of several. */
 function AgentBanner({
   agent,
   banner,
@@ -178,45 +172,37 @@ function AgentBanner({
   onOpenPairing: (agentId: string) => void;
   onReconnect: (agentId: string) => void;
 }): React.JSX.Element | null {
-  const retired = agent.retiredConnections;
-  if (banner === null && retired.length === 0) return null;
+  if (banner === null) return null;
   const who = prefix !== undefined ? <span className="font-bold">{`${prefix}: `}</span> : null;
 
   return (
     <div className="flex flex-col gap-1" data-testid={prefix !== undefined ? `thread-banner-member-${agent.id}` : undefined}>
-      {banner !== null && (
-        <div
-          role="status"
-          data-testid="thread-banner"
-          data-kind={banner.kind}
-          className={`flex flex-wrap items-center gap-x-3 gap-y-1 border-b px-7 py-2 text-[12px] ${TONE_CLASS[banner.tone]}`}
-        >
-          {/* A locked sign-in: the header's connection line already says why, so only the remedy shows here. */}
-          {banner.kind !== 'cloud_locked' && (
-            <span className="min-w-0 break-words">
-              {who}
-              {banner.copy}
-            </span>
-          )}
-          {banner.kind === 'cloud_locked' && who}
-          {banner.action === 'sign_in' && <CloudSignInPrompt compact />}
-          {banner.action === 'pairing' && (
-            <Button variant="ghost" size="sm" onClick={() => onOpenPairing(agent.id)}>
-              Pairing details
-            </Button>
-          )}
-          {banner.action === 'reconnect' && (
-            <Button variant="ghost" size="sm" data-testid="thread-banner-reconnect" onClick={() => onReconnect(agent.id)}>
-              Reconnect…
-            </Button>
-          )}
-        </div>
-      )}
-      {retired.length > 0 && (
-        <div className="px-7 py-1">
-          <RetiredRevokeWarnings retired={retired} />
-        </div>
-      )}
+      <div
+        role="status"
+        data-testid="thread-banner"
+        data-kind={banner.kind}
+        className={`flex flex-wrap items-center gap-x-3 gap-y-1 border-b px-7 py-2 text-[12px] ${TONE_CLASS[banner.tone]}`}
+      >
+        {/* A locked sign-in: the header's connection line already says why, so only the remedy shows here. */}
+        {banner.kind !== 'cloud_locked' && (
+          <span className="min-w-0 break-words">
+            {who}
+            {banner.copy}
+          </span>
+        )}
+        {banner.kind === 'cloud_locked' && who}
+        {banner.action === 'sign_in' && <CloudSignInPrompt compact />}
+        {banner.action === 'pairing' && (
+          <Button variant="ghost" size="sm" onClick={() => onOpenPairing(agent.id)}>
+            Pairing details
+          </Button>
+        )}
+        {banner.action === 'reconnect' && (
+          <Button variant="ghost" size="sm" data-testid="thread-banner-reconnect" onClick={() => onReconnect(agent.id)}>
+            Reconnect…
+          </Button>
+        )}
+      </div>
     </div>
   );
 }
@@ -251,7 +237,7 @@ export function ThreadBanner({
   }
 
   const entries = members.map((agent) => ({ agent, banner: selectThreadBanner({ agent, bridgeDisabled, now }) }));
-  const attention = entries.filter((e) => needsAttention(e.agent, e.banner));
+  const attention = entries.filter((e) => e.banner !== null);
   if (attention.length === 0) return null;
   const tone = worstTone(attention);
   const text = attention.length === 1 ? '1 member needs attention' : `${attention.length} members need attention`;

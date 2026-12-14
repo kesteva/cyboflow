@@ -31,11 +31,9 @@ import {
 import {
   DISABLED_AVAILABILITY,
   digestRecordIds,
-  buildActivityView,
   buildAgentView,
   buildThreadMessageViewFromRecord,
   buildThreadSummaryView,
-  buildUsageView,
   sortAgentViews,
   type ConnectorLookup,
 } from '../../orchestrator/persistentAgents/views';
@@ -51,7 +49,6 @@ import {
   THREAD_BAND_SEQUENCED,
   isConnectorCallable,
   shownConnectionState,
-  type ActivityView,
   type AddCredentialInput,
   type AgentThreadAddMemberInput,
   type AgentThreadContinueOutcome,
@@ -84,7 +81,6 @@ import {
   type ThreadLoadOlderResult,
   type ThreadPage,
   type ThreadRef,
-  type UsageView,
   type VerifyFact,
   type VerifyView,
 } from '../../../../shared/types/persistentAgents';
@@ -202,7 +198,7 @@ export class PersistentAgentsService implements PersistentAgentsFacade {
     const nowMs = this.deps.now().getTime();
     const views = data.agents.map((agent) => buildAgentView({
       agent,
-      connections: data.connections.get(agent.id) ?? { current: null, retired: [] },
+      connections: data.connections.get(agent.id) ?? { current: null },
       unreadCount: data.unread.get(agent.id) ?? 0,
       lastMessageAt: data.lastMessageAt.get(agent.id) ?? null,
       credentials: data.credentials,
@@ -674,7 +670,7 @@ export class PersistentAgentsService implements PersistentAgentsFacade {
   }
 
   // -------------------------------------------------------------------------
-  // Credentials, activity, usage
+  // Credentials
   // -------------------------------------------------------------------------
 
   listCredentials(): CredentialView[] {
@@ -694,16 +690,5 @@ export class PersistentAgentsService implements PersistentAgentsFacade {
   async forgetCredential(input: { id: string; detach: boolean }): Promise<ForgetCredentialOutcome> {
     this.guard();
     return this.deps.credentials.forget(input.id, input.detach);
-  }
-
-  getActivity(input: { agentId: string; scope?: string; limit: number }): ActivityView[] {
-    if (!this.deps.store.getAgentRow(input.agentId)) throw new AgentNotFoundError(input.agentId);
-    const limit = Math.max(1, Math.min(500, Math.floor(input.limit)));
-    return this.deps.store.listActivity(input.agentId, input.scope ?? null, limit).map(buildActivityView);
-  }
-
-  getUsage(input: { agentId: string }): UsageView {
-    if (!this.deps.store.getAgentRow(input.agentId)) throw new AgentNotFoundError(input.agentId);
-    return buildUsageView(input.agentId, this.deps.store.listUsage(input.agentId));
   }
 }

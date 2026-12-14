@@ -246,7 +246,7 @@ export async function completeBridgeCreate(
       mcpUrl: 'https://cloud.test/mcp', httpBase: 'https://cloud.test/h', pairingIssuedAt: null, pairedClient: null,
       pairCalledAt: null, firstInboundAt: null, firstPickupAt: null, relayState: 'active',
     },
-    transport, inboundCursor: null, relayEpoch: null, pairing: null, facts: [],
+    transport, pairing: null, facts: [],
   });
   return relayConnectionId;
 }
@@ -350,7 +350,7 @@ export function lifecycleConnections(m: Machine, relay: FakeThreadsRelay) {
       mcpUrl: `https://cloud.test/mcp/${relayConnectionId}`, httpBase: 'https://cloud.test/h', pairingIssuedAt: null,
       pairedClient: null, pairCalledAt: null, firstInboundAt: null, firstPickupAt: null, relayState: 'active',
     },
-    transport: 'relay-mcp', inboundCursor: null, relayEpoch: null, pairing: pairingFor(connectionId, relayConnectionId), facts: [],
+    transport: 'relay-mcp', pairing: pairingFor(connectionId, relayConnectionId), facts: [],
   });
   const row = {
     kind: 'bridge' as const, connectorId: 'bridge', connectorVersion: 1, transport: 'relay-mcp' as const, credentialId: null,

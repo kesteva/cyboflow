@@ -6,7 +6,6 @@ let disconnectMutate: ReturnType<typeof vi.fn>;
 let archiveMutate: ReturnType<typeof vi.fn>;
 let renameMutate: ReturnType<typeof vi.fn>;
 let listAgentsQuery: ReturnType<typeof vi.fn>;
-let openDevicesMutate: ReturnType<typeof vi.fn>;
 let cloudStatusQuery: ReturnType<typeof vi.fn>;
 
 vi.mock('../../../trpc/client', () => ({
@@ -21,7 +20,6 @@ vi.mock('../../../trpc/client', () => ({
         onAgentsChanged: { subscribe: vi.fn().mockReturnValue({ unsubscribe: vi.fn() }) },
       },
       cloud: {
-        openDevicesPage: { get mutate() { return openDevicesMutate; } },
         status: { get query() { return cloudStatusQuery; } },
         onCloudChanged: { subscribe: vi.fn().mockReturnValue({ unsubscribe: vi.fn() }) },
         unlock: { mutate: vi.fn().mockResolvedValue(makeCloudStatus('secrets_unavailable')) },
@@ -44,7 +42,6 @@ beforeEach(() => {
   archiveMutate = vi.fn().mockResolvedValue({ ok: true });
   renameMutate = vi.fn().mockResolvedValue({ ok: true });
   listAgentsQuery = vi.fn().mockResolvedValue([]);
-  openDevicesMutate = vi.fn().mockResolvedValue({ opened: true });
   cloudStatusQuery = vi.fn().mockResolvedValue(makeCloudStatus('signed_out'));
   useNavigationStore.setState({ agentsEnvOpen: true, agentsEnvThreadId: null });
   usePersistentAgentsStore.setState({ threadList: [] });
@@ -231,34 +228,6 @@ describe('AgentCard', () => {
     fireEvent.click(screen.getByTestId('agent-archive'));
     fireEvent.click(screen.getByRole('button', { name: 'Archive' }));
     await waitFor(() => expect(useNavigationStore.getState().agentsEnvThreadId).toBeNull());
-  });
-
-  it('a retired connection with failed revokes shows the warning; gave_up points to the Devices page', () => {
-    const { rerender } = render(
-      <AgentCard
-        agent={makeAgent({
-          retiredConnections: [{ connectionId: 'r1', connectorDisplayName: 'cyboflow Bridge', remoteRevoke: { state: 'pending', attempts: 3, lastError: null } }],
-        })}
-        {...handlers()}
-      />,
-    );
-    expect(screen.getByTestId('agent-retired-revoke-warning')).toHaveTextContent(
-      "cyboflow couldn't revoke this agent's old Bridge access (3 tries) · retrying",
-    );
-    expect(screen.queryByRole('button', { name: 'Manage devices…' })).toBeNull();
-    rerender(
-      <AgentCard
-        agent={makeAgent({
-          retiredConnections: [{ connectionId: 'r1', connectorDisplayName: 'cyboflow Bridge', remoteRevoke: { state: 'gave_up', attempts: 9, lastError: null } }],
-        })}
-        {...handlers()}
-      />,
-    );
-    expect(screen.getByTestId('agent-retired-revoke-warning')).toHaveTextContent(
-      "cyboflow couldn't revoke this agent's old Bridge access and stopped retrying. Revoke it from the Devices page.",
-    );
-    fireEvent.click(screen.getByRole('button', { name: 'Manage devices…' }));
-    expect(openDevicesMutate).toHaveBeenCalledTimes(1);
   });
 
   describe('a handle conflict and an adopted agent', () => {

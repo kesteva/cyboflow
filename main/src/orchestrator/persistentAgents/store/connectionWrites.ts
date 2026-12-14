@@ -1,6 +1,5 @@
 /**
- * Connection rows: create/complete/abort, state, descriptor refresh, and the boot
- * cleanup of what an older build left (a swap target, a retired connection it was still revoking).
+ * Connection rows: create/complete/abort, state, and descriptor refresh.
  *
  * Part of the persistent-agents store (storeCore.ts has the write discipline): each function takes the
  * StoreCore; a write runs as one queued transaction and emits after it commits.
@@ -41,13 +40,9 @@ export async function completeConnectionCreate(
     const row = requireConnection(core, connectionId);
     const r = core.stmt(
       `UPDATE persistent_agent_connections
-          SET connect_state = NULL, remote_id = ?, remote_json = ?, transport = ?, inbound_cursor = ?,
-              relay_epoch = ?, verify_json = ?, updated_at = ?
+          SET connect_state = NULL, remote_id = ?, remote_json = ?, transport = ?, verify_json = ?, updated_at = ?
         WHERE id = ? AND connect_state = 'creating_remote'`,
-    ).run(
-      o.remoteId, remoteJsonOf(o), o.transport, o.inboundCursor, o.relayEpoch, JSON.stringify(o.facts ?? []),
-      now, connectionId,
-    );
+    ).run(o.remoteId, remoteJsonOf(o), o.transport, JSON.stringify(o.facts ?? []), now, connectionId);
     if (r.changes !== 1) throw new ConnectionNotFoundError(connectionId);
     return { result: undefined, emits: [a('connection', row.agent_id)] };
   });
@@ -81,7 +76,7 @@ export async function abortConnectionCreate(
     } else {
       core.stmt(
         `UPDATE persistent_agent_connections
-            SET state = 'revoked', is_current = 0, swap_state = NULL, swap_error = ?, connect_state = NULL, updated_at = ?
+            SET state = 'revoked', is_current = 0, last_error = ?, connect_state = NULL, updated_at = ?
           WHERE id = ?`,
       ).run(cut(reason, MAX_ERROR_CHARS), now, connectionId);
     }
@@ -139,46 +134,5 @@ export async function refreshDescriptor(
       `UPDATE persistent_agent_connections SET connector_version = ?, capabilities_json = ?, updated_at = ? WHERE id = ?`,
     ).run(version, JSON.stringify({ descriptor, descriptorVersion: version, observed }), core.iso(), connectionId);
     return { result: undefined, emits: [a('connection', conn.agent_id)] };
-  });
-}
-
-/**
- * A retired connection an older build was still revoking (boot cleanup; nothing retries a revoke now): 'done' once
- * the boot's one revoke succeeded, else 'gave_up' (the agent card says so and points to the Devices page). Only on a
- * non-current row still 'pending'.
- */
-export async function settleLeftoverRevoke(core: StoreCore, connectionId: string, revoked: boolean): Promise<boolean> {
-  return core.write(queueKeyForConnection(core, connectionId), () => {
-    const row = getConnectionRow(core, connectionId);
-    if (!row || row.is_current === 1 || row.remote_revoke_state !== 'pending') return { result: false, emits: [] };
-    core.stmt(
-      `UPDATE persistent_agent_connections
-          SET remote_revoke_state = ?, remote_revoke_next_at = NULL, updated_at = ?
-        WHERE id = ?`,
-    ).run(revoked ? 'done' : 'gave_up', core.iso(), connectionId);
-    return { result: true, emits: [a('connection', row.agent_id)] };
-  });
-}
-
-/**
- * A swap target an older build left (a reconnect is now one inline replace; boot cleanup): removed, or, when thread
- * messages still name it, kept as a retired revoked row.
- */
-export async function discardSwapTarget(core: StoreCore, connectionId: string): Promise<boolean> {
-  return core.write(queueKeyForConnection(core, connectionId), () => {
-    const row = getConnectionRow(core, connectionId);
-    if (!row || row.swap_state === null) return { result: false, emits: [] };
-    const used = core.stmt('SELECT 1 FROM persistent_agent_thread_messages WHERE legacy_connection_id = ? LIMIT 1').get(connectionId);
-    if (used === undefined) {
-      core.stmt('DELETE FROM persistent_agent_connections WHERE id = ?').run(connectionId);
-    } else {
-      core.stmt(
-        `UPDATE persistent_agent_connections
-            SET is_current = 0, swap_state = NULL, swap_error = NULL, state = 'revoked', remote_revoke_state = 'done',
-                remote_revoke_next_at = NULL, updated_at = ?
-          WHERE id = ?`,
-      ).run(core.iso(), connectionId);
-    }
-    return { result: true, emits: [a('connection', row.agent_id)] };
   });
 }

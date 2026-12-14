@@ -231,7 +231,7 @@ describe('directory adoption', () => {
     await a.device.replaceAgent(second.agentId, { clientOpId: op('re'), expectGeneration: 1, newConnectionId: next });
     await b.feed.runNow();
     const gone = b.store.getCurrentConnection(first.agentId)!;
-    expect([gone.state, gone.remote_revoke_state]).toEqual(['revoked', 'done']);
+    expect(gone.state).toBe('revoked');
     const cur = b.store.getCurrentConnection(second.agentId)!;
     expect([cur.remote_id, cur.is_current]).toEqual([next, 1]);
     expect(count(b, 'SELECT COUNT(*) AS n FROM persistent_agent_connections WHERE agent_id = ? AND is_current = 1', second.agentId)).toBe(1);

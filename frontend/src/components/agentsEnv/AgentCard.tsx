@@ -6,7 +6,6 @@ import { deriveHealth, type HealthView } from '../../../../shared/types/persiste
 import { useNow } from '../../hooks/useNow';
 import { useNavigationStore } from '../../stores/navigationStore';
 import { usePersistentAgentsStore } from '../../stores/persistentAgentsStore';
-import { useCloudAccountStore } from '../../stores/cloudAccountStore';
 import { CapabilityChips } from './CapabilityChips';
 import { RenameAgentDialog } from './RenameAgentDialog';
 import { RenameToUseForm } from './RenameToUseForm';
@@ -15,7 +14,7 @@ import { HealthDot } from './HealthDot';
 import { VendorAvatar } from './VendorAvatar';
 import { failureCopyAndUnlock, kindChipLabel } from './agentsVocabulary';
 import { unreadBadgeText } from './threadDerive';
-import type { AgentViewT, ConnectionViewT, RetiredConnectionViewT } from './types';
+import type { AgentViewT, ConnectionViewT } from './types';
 
 /** Health for a connection row (card, rail, thread header). */
 export function healthFor(
@@ -42,44 +41,6 @@ export function healthFor(
 /** The agent's health (card, rail, thread header, member controls): its current connection's; null with none. */
 export function agentHealthFor(agent: AgentViewT, now: number): HealthView | null {
   return agent.connection !== null ? healthFor(agent, agent.connection, now) : null;
-}
-
-/** One warning per retired connection whose remote revoke keeps failing. */
-export function RetiredRevokeWarnings({
-  retired,
-}: {
-  retired: readonly RetiredConnectionViewT[];
-}): React.JSX.Element | null {
-  const openDevicesPage = useCloudAccountStore((s) => s.openDevicesPage);
-  if (retired.length === 0) return null;
-  return (
-    <>
-      {retired.map((r) => (
-        <div
-          key={r.connectionId}
-          role="status"
-          data-testid="agent-retired-revoke-warning"
-          className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-status-warning"
-        >
-          {r.remoteRevoke.state === 'pending' ? (
-            <span>
-              {`cyboflow couldn't revoke this agent's old Bridge access (${r.remoteRevoke.attempts} tries) · retrying`}
-            </span>
-          ) : (
-            <>
-              <span>
-                cyboflow couldn&apos;t revoke this agent&apos;s old Bridge access and stopped retrying. Revoke it
-                from the Devices page.
-              </span>
-              <Button variant="ghost" size="sm" onClick={() => void openDevicesPage()}>
-                Manage devices…
-              </Button>
-            </>
-          )}
-        </div>
-      ))}
-    </>
-  );
 }
 
 /** Whether Reconnect… applies: a revoked Bridge connection (a live one gets a new pairing code instead). */
@@ -215,8 +176,6 @@ export function AgentCard({
           )}
         </div>
       )}
-
-      <RetiredRevokeWarnings retired={agent.retiredConnections} />
 
       {c !== null && c.availability.state !== 'locked' && (
         <CapabilityChips snapshot={c.capabilities} transport={c.transport} vendor={agent.vendor} />

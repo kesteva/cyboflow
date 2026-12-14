@@ -43,8 +43,6 @@ export interface ConnectionHandle {
   remote: Record<string, unknown>;
   /** Client caches key on (id, version). */
   credential: { id: string; version: number } | null;
-  inboundCursor: string | null;
-  relayEpoch: number | null;
 }
 
 export type ConnectRequestInput =
@@ -68,8 +66,6 @@ export interface ConnectOutcome {
   /** MUST be non-secret; persisted in remote_json (merged with {remoteId, transport}). */
   remote: Record<string, unknown>;
   transport: PersistentAgentTransport | null;
-  inboundCursor: string | null;
-  relayEpoch: number | null;
   /** With oneTimeToken/instructionBrief; the core returns it once and caches a copy with both nulled. */
   pairing: PairingPayload | null;
   facts: VerifyFact[];
