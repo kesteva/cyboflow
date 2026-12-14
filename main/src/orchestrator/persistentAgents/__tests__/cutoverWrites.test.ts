@@ -1,6 +1,6 @@
 /**
- * The per-connection cut-over as the store records it: a pre-cut-over row an older build left, matched by the
- * bind's import; the bind state, the bind candidates, and posts held back while a connection is not bound.
+ * The per-connection bind as the store records it: a pre-cut-over row an older build left, matched by the bind's
+ * import; the bind state, the bind candidates, and posts held back while a connection is not bound.
  */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import type Database from 'better-sqlite3';
@@ -110,10 +110,8 @@ describe('bind state and candidates', () => {
     const a = await seed({ registered: true });
     await seed({ registered: false });
     const bound = await seed({ registered: true, bind: 'bound' });
-    const mirror = await seed({ registered: true, bind: 'importing' });
-    raw.prepare(`UPDATE persistent_agent_connections SET remote_json = json_set(remote_json, '$.directoryMirror', json('true')) WHERE id = ?`)
-      .run(mirror.connectionId);
-    expect(store.listBindCandidates(ID).map((c) => c.agentId)).toEqual([a.agentId, mirror.agentId]);
+    const importing = await seed({ registered: true, bind: 'importing' });
+    expect(store.listBindCandidates(ID).map((c) => c.agentId)).toEqual([a.agentId, importing.agentId]);
     expect(store.listBindCandidates({ ...ID, accountId: 'acct_2' })).toEqual([]);
     expect(bound.agentId).toBeTruthy();
   });

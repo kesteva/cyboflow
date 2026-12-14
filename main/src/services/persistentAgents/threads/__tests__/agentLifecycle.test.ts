@@ -311,8 +311,6 @@ describe('AgentLifecycle: reconnect', () => {
     expect(mirrorId).toBeDefined();
     expect(r.connectionId).toBe(mirrorId);
     expect(rows(m, agent.agentId).filter((x) => x.is_current === 1)).toHaveLength(1);
-    const remote = JSON.parse(m.store.getConnectionRow(r.connectionId)?.remote_json ?? '{}') as Record<string, unknown>;
-    expect(remote.directoryMirror).toBeUndefined();
   });
 
   it('an agent the directory does not know is registered over the new connection and bound', async () => {

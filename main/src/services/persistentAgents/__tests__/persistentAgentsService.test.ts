@@ -346,9 +346,8 @@ describe('PersistentAgentsService', () => {
     const { agentId, connectionId } = await seed('Muse', 'other');
     // As adoption leaves it: directory state 'adopted', and a current connection another computer created.
     h.raw.prepare(`UPDATE persistent_agents SET relay_generation = 1, directory_state = 'adopted', relay_handle = handle WHERE id = ?`).run(agentId);
-    const row = h.store.getConnectionRow(connectionId)!;
-    h.raw.prepare(`UPDATE persistent_agent_connections SET state = 'verified', bind_state = 'bound', remote_json = ?, credential_id = NULL WHERE id = ?`)
-      .run(JSON.stringify({ ...JSON.parse(row.remote_json ?? '{}'), directoryMirror: true }), connectionId);
+    h.raw.prepare(`UPDATE persistent_agent_connections SET state = 'verified', bind_state = 'bound', credential_id = NULL WHERE id = ?`)
+      .run(connectionId);
     expect(svc.listAgents({ includeArchived: false })[0]).toMatchObject({ adopted: true });
 
     await svc.control({ agentId, verb: 'interrupt' });

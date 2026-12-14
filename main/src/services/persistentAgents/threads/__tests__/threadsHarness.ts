@@ -243,8 +243,8 @@ export async function completeBridgeCreate(
     remoteId: relayConnectionId,
     remote: {
       v: 1, origin: relay.origin, accountId: opts.accountId ?? relay.accountId, relayConnectionId, transport, label: null,
-      mcpUrl: 'https://cloud.test/mcp', httpBase: 'https://cloud.test/h', pairingIssuedAt: null, pairedClient: null,
-      pairCalledAt: null, firstInboundAt: null, firstPickupAt: null, relayState: 'active',
+      mcpUrl: 'https://cloud.test/mcp', httpBase: 'https://cloud.test/h', pairedClient: null,
+      pairCalledAt: null, lastVendorCallAt: null, lastPickupAt: null, relayState: 'active',
     },
     transport, pairing: null, facts: [],
   });
@@ -347,8 +347,8 @@ export function lifecycleConnections(m: Machine, relay: FakeThreadsRelay) {
     remoteId: relayConnectionId,
     remote: {
       v: 1, origin: relay.origin, accountId: relay.accountId, relayConnectionId, transport: 'relay-mcp', label: null,
-      mcpUrl: `https://cloud.test/mcp/${relayConnectionId}`, httpBase: 'https://cloud.test/h', pairingIssuedAt: null,
-      pairedClient: null, pairCalledAt: null, firstInboundAt: null, firstPickupAt: null, relayState: 'active',
+      mcpUrl: `https://cloud.test/mcp/${relayConnectionId}`, httpBase: 'https://cloud.test/h',
+      pairedClient: null, pairCalledAt: null, lastVendorCallAt: null, lastPickupAt: null, relayState: 'active',
     },
     transport: 'relay-mcp', pairing: pairingFor(connectionId, relayConnectionId), facts: [],
   });

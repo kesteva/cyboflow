@@ -91,8 +91,8 @@ function seedPreCutover(relay: FakeThreadsRelay, relayConnectionId: string): (ra
     ).run(AGENT, relay.accountId, relay.origin, at(120), at(120));
     const remote = {
       v: 1, origin: relay.origin, accountId: relay.accountId, relayConnectionId, transport: 'relay-mcp', label: null,
-      mcpUrl: 'https://relay.example.test/mcp/x', httpBase: 'https://relay.example.test/http/x', pairingIssuedAt: null,
-      pairedClient: null, pairCalledAt: null, firstInboundAt: null, firstPickupAt: null, relayState: 'active',
+      mcpUrl: 'https://relay.example.test/mcp/x', httpBase: 'https://relay.example.test/http/x',
+      pairedClient: null, pairCalledAt: null, lastVendorCallAt: null, lastPickupAt: null, relayState: 'active',
     };
     raw.prepare(
       `INSERT INTO persistent_agent_connections (id, agent_id, kind, connector_id, connector_version, transport, state,
