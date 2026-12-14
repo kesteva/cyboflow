@@ -60,7 +60,9 @@ describe('AgentCard', () => {
     const cases: Array<[string, Parameters<typeof makeConnection>[0], string]> = [
       ['green', { state: 'verified', lastSeenAt: new Date(now - 60_000).toISOString() }, 'Connected via cyboflow Bridge · last seen 1m ago'],
       ['amber', { state: 'verified', lastSeenAt: new Date(now - 2 * 3_600_000).toISOString() }, 'Connected via cyboflow Bridge · last seen 2h ago'],
-      ['neutral', { state: 'stale', lastSeenAt: null }, 'Quiet · messages wait on the bridge'],
+      ['neutral', { state: 'stale', lastSeenAt: null, verifiedAt: new Date(now - 3 * 86_400_000).toISOString() }, 'Quiet · messages wait on the bridge'],
+      // Reported stale, then called again within the day: shown verified.
+      ['green', { state: 'stale', lastSeenAt: new Date(now - 60_000).toISOString() }, 'Connected via cyboflow Bridge · last seen 1m ago'],
       ['hollow', { state: 'pending' }, 'Not yet verified · waiting for its first reply'],
       ['red', { state: 'revoked' }, 'Token revoked'],
     ];

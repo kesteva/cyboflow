@@ -112,7 +112,7 @@ describe('ThreadBanner with the inline cloud prompt', () => {
 
   describe('a thread with several members', () => {
     const ok = makeAgent({ id: 'ok', displayName: 'Healthy' });
-    const quiet = makeAgent({ id: 'st', displayName: 'Quiet one', connection: makeConnection({ state: 'stale', lastSeenAt: null }) });
+    const quiet = makeAgent({ id: 'st', displayName: 'Quiet one', connection: makeConnection({ state: 'stale', lastSeenAt: null, verifiedAt: '2026-01-01T00:00:00.000Z' }) });
     const revoked = makeAgent({ id: 'rv', displayName: 'Revoked one', connection: makeConnection({ state: 'revoked' }) });
     const pending = makeAgent({ id: 'pd', displayName: 'New one', connection: makeConnection({ state: 'pending' }) });
     const handlers = () => ({ onOpenPairing: vi.fn(), onReconnect: vi.fn() });

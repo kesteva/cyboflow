@@ -287,10 +287,11 @@ describe('ConnectAgentDialog: bridge setup form', () => {
     expect(screen.getByTestId('connect-submit')).toBeDisabled();
   });
 
-  it('the one-computer note is always shown on the form', async () => {
+  it('the form carries no one-computer note: every computer of the account sees the agent\'s messages', async () => {
     open();
     await pickVendor('openai-dots');
-    expect(await screen.findByTestId('connect-one-desktop-note')).toHaveTextContent('Use one computer for this agent.');
+    await screen.findByTestId('connect-name');
+    expect(screen.queryByTestId('connect-one-desktop-note')).toBeNull();
   });
 
   it('submit sends the canonical connect input with the trimmed name', async () => {

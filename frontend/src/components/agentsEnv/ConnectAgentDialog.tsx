@@ -688,14 +688,6 @@ function BridgeSetupStep({
         </div>
       </fieldset>
 
-      <p
-        data-testid="connect-one-desktop-note"
-        className="border border-border-primary bg-surface-secondary px-3 py-2 text-[11px] text-text-secondary"
-      >
-        Use one computer for this agent. If another computer signed in to the same cyboflow account also collects
-        Bridge messages, whichever checks first receives them — the other never sees them.
-      </p>
-
       {banner !== null && (
         <div role="alert" className="flex flex-wrap items-center gap-2 text-[12px] text-status-error">
           <span>{banner.message}</span>

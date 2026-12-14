@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { Button } from '../ui/Button';
+import { shownConnectionState } from '../../../../shared/types/persistentAgents';
 import { parseTimestamp } from '../../utils/timestampUtils';
 import { useNow } from '../../hooks/useNow';
 import { usePersistentAgentsStore } from '../../stores/persistentAgentsStore';
@@ -31,7 +32,10 @@ export interface ThreadBanner {
 
 const BRIDGE_OFF_COPY = 'The Bridge is turned off on this computer; messages are not being collected.';
 
-/** Pure; first match in table order; null for a healthy connection. */
+/**
+ * Pure; first match in table order; null for a healthy connection. The connection's state is the one shown at `now`
+ * (shownConnectionState): a quiet connection turns stale as time passes, with no change reported.
+ */
 export function selectThreadBanner(args: {
   agent: AgentViewT;
   bridgeDisabled: boolean;
@@ -42,8 +46,9 @@ export function selectThreadBanner(args: {
   if (c === null) return { kind: 'not_connected', tone: 'neutral', copy: 'Not connected.', action: null };
   const a = c.availability;
   const isBridge = c.kind === 'bridge';
+  const state = shownConnectionState(c, now);
 
-  if (c.state === 'revoked') {
+  if (state === 'revoked') {
     return {
       kind: 'revoked',
       tone: 'error',
@@ -51,7 +56,7 @@ export function selectThreadBanner(args: {
       action: isBridge ? 'reconnect' : null,
     };
   }
-  if (c.state === 'auth_failed') {
+  if (state === 'auth_failed') {
     return { kind: 'auth_failed', tone: 'error', copy: 'API key rejected · reconnect.', action: null };
   }
   if (a.state === 'signed_out' || a.state === 'device_revoked') {
@@ -89,7 +94,7 @@ export function selectThreadBanner(args: {
       action: null,
     };
   }
-  if (c.state === 'pending') {
+  if (state === 'pending') {
     return {
       kind: 'pending',
       tone: 'neutral',
@@ -97,7 +102,7 @@ export function selectThreadBanner(args: {
       action: isBridge ? 'pairing' : null,
     };
   }
-  if (c.state === 'stale') {
+  if (state === 'stale') {
     const since = c.lastSeenAt !== null ? formatClock(c.lastSeenAt, new Date(now)) : '';
     const quiet = since !== '' ? `Quiet since ${since}` : 'Quiet';
     // What to do if checking in is not enough depends on how it reaches cyboflow: a pairing code or a token.
