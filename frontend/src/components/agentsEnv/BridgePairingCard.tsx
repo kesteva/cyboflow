@@ -2,7 +2,12 @@ import { useState } from 'react';
 import { Check, Loader2, X } from 'lucide-react';
 import { Button } from '../ui/Button';
 import { ConfirmDialog } from '../ConfirmDialog';
-import type { BridgeTransport, PersistentAgentVendor, VerifyFact } from '../../../../shared/types/persistentAgents';
+import {
+  shownConnectionState,
+  type BridgeTransport,
+  type PersistentAgentVendor,
+  type VerifyFact,
+} from '../../../../shared/types/persistentAgents';
 import { useNow } from '../../hooks/useNow';
 import { CopyButton } from './CopyButton';
 import { formatClock, formatCountdown, pairingRemainingMs } from './agentsEnvFormat';
@@ -33,7 +38,11 @@ export function BridgePairingCard(props: BridgePairingCardProps): React.JSX.Elem
   const { agent, vendor, transport, pairing, busy, error } = props;
   // The agent's connection, live from the store (its row id can change when the account installs it elsewhere).
   const connection: ConnectionViewT | null = agent?.connection ?? null;
-  const verified = connection?.state === 'verified';
+  // The state as shown now: a quiet working connection turns stale as time passes, with no change reported.
+  const working = connection !== null && (connection.state === 'verified' || connection.state === 'stale');
+  const tick = useNow(30_000, working);
+  const state = connection === null ? null : shownConnectionState(connection, tick);
+  const verified = state === 'verified';
   const paired = connection?.pairedClient ?? null;
   const facts = connection?.verifyFacts ?? [];
   const mcp = transport === 'relay-mcp';
@@ -47,15 +56,11 @@ export function BridgePairingCard(props: BridgePairingCardProps): React.JSX.Elem
   // The unconfirmed code row is for a connection still being paired (or a code already in hand). A working
   // connection (verified, stale) gets the confirmed path even when its paired client is unknown here: a new code
   // signs the vendor out.
-  const showCodeRow = paired === null && (code !== null || connection?.state === 'pending');
-  const newCodeNeedsConfirm = connection != null && connection.state !== 'pending';
+  const showCodeRow = paired === null && (code !== null || state === 'pending');
+  const newCodeNeedsConfirm = state !== null && state !== 'pending';
   const onNewCodeClick = newCodeNeedsConfirm ? () => setConfirmRepair(true) : props.onNewCode;
   const canRepair =
-    mcp &&
-    connection != null &&
-    !showCodeRow &&
-    connection.state !== 'revoked' &&
-    (paired !== null || connection.state !== 'pending');
+    mcp && state !== null && !showCodeRow && state !== 'revoked' && (paired !== null || state !== 'pending');
   const repairApp = vendor === 'openai-dots' ? 'ChatGPT' : vendor === 'anthropic-duet' ? 'Claude' : null;
   const url = pairing?.mcpUrl ?? connection?.endpoints?.mcpUrl ?? null;
   const brief = pairing?.instructionBrief ?? null;

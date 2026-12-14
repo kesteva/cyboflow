@@ -483,6 +483,24 @@ describe('ConnectAgentDialog: pairing', () => {
     expect(onOpenThread).toHaveBeenCalledWith('a1');
   });
 
+  it('a verified connection that stays quiet past the stale threshold stops showing the success line', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
+    const lastCall = new Date(Date.now() - 24 * 60 * 60_000 + 60_000).toISOString();
+    serverAgents = [makeAgent({
+      connection: makeConnection({ state: 'verified', lastSeenAt: lastCall, verifiedAt: lastCall, verifyFacts: DEFAULT_PAIRING_FACTS }),
+    })];
+    usePersistentAgentsStore.setState({ agents: serverAgents });
+    open();
+    await pickVendor('openai-dots');
+    fireEvent.click(await screen.findByTestId('connect-submit'));
+    const success = 'Connected. Messages, links and pull request reports will show up in its thread.';
+    expect(await screen.findByText(success)).toBeInTheDocument();
+    act(() => {
+      vi.advanceTimersByTime(2 * 60_000);
+    });
+    expect(screen.queryByText(success)).toBeNull();
+  });
+
   it('the HTTP instructions render once, are copyable, and warn the token is shown only now', async () => {
     const brief = 'You have a cyboflow mailbox.\nAuthorization: Bearer cbh_secret_token';
     connectMutate.mockResolvedValue({
