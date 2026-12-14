@@ -11,9 +11,7 @@ import { GLOBAL_QUEUE, type StoreCore } from './storeCore';
 
 export interface AgentConnectionsData {
   current: ConnectionRow | null;
-  swap: ConnectionRow | null;
   retired: ConnectionRow[];
-  lastSwitchError: string | null;
 }
 
 export interface AgentListData {
@@ -67,11 +65,6 @@ export function getCurrentConnection(core: StoreCore, agentId: string): Connecti
     .get(agentId) as ConnectionRow | undefined) ?? null;
 }
 
-export function getSwapTarget(core: StoreCore, agentId: string): ConnectionRow | null {
-  return (core.stmt('SELECT * FROM persistent_agent_connections WHERE agent_id = ? AND swap_state IS NOT NULL')
-    .get(agentId) as ConnectionRow | undefined) ?? null;
-}
-
 export function listConnectionsForConnector(core: StoreCore, connectorId: string): ConnectionRow[] {
   return core.stmt('SELECT * FROM persistent_agent_connections WHERE connector_id = ?').all(connectorId) as ConnectionRow[];
 }
@@ -83,29 +76,18 @@ export function listAgentsWithConnections(core: StoreCore, includeArchived: bool
   ).all(includeArchived ? 1 : 0) as AgentRow[];
   const conns = core.stmt(
     `SELECT * FROM persistent_agent_connections
-      WHERE is_current = 1 OR swap_state IS NOT NULL OR swap_error IS NOT NULL
+      WHERE is_current = 1
          OR (is_current = 0 AND swap_state IS NULL
              AND (remote_revoke_state = 'gave_up' OR (remote_revoke_state = 'pending' AND remote_revoke_attempts >= ?)))
       ORDER BY created_at ASC, rowid ASC`,
   ).all(REVOKE_SURFACE_AFTER) as ConnectionRow[];
   const connections = new Map<string, AgentConnectionsData>();
-  const lastSwitchAt = new Map<string, string>();
-  for (const a of agents) connections.set(a.id, { current: null, swap: null, retired: [], lastSwitchError: null });
+  for (const a of agents) connections.set(a.id, { current: null, retired: [] });
   for (const c of conns) {
     const entry = connections.get(c.agent_id);
     if (!entry) continue;
     if (c.is_current === 1) entry.current = c;
-    if (c.swap_state !== null) entry.swap = c;
-    if (c.is_current === 0 && c.swap_state === null
-      && (c.remote_revoke_state === 'gave_up'
-        || (c.remote_revoke_state === 'pending' && c.remote_revoke_attempts >= REVOKE_SURFACE_AFTER))) {
-      entry.retired.push(c);
-    }
-    // A pending swap's swap_error says why it waits (PendingSwitchView.waiting), not how a switch ended.
-    if (c.swap_error !== null && c.swap_state === null && (lastSwitchAt.get(c.agent_id) ?? '') <= c.updated_at) {
-      lastSwitchAt.set(c.agent_id, c.updated_at);
-      entry.lastSwitchError = c.swap_error;
-    }
+    else entry.retired.push(c);
   }
   // From each agent's home thread (thread id = agent id).
   const unread = new Map<string, number>();
@@ -145,20 +127,7 @@ export function listUsage(core: StoreCore, agentId: string): UsageRow[] {
     .all(agentId) as UsageRow[];
 }
 
-/**
- * Protocol-1 revokes that are due. The current connection of an agent the account directory knows is left out:
- * its revoke goes through the directory's disconnect (lifecycleWrites.listRelayRevokesDue).
- */
-export function listRevokeDue(core: StoreCore, nowIso: string): ConnectionRow[] {
-  return core.stmt(
-    `SELECT c.* FROM persistent_agent_connections c JOIN persistent_agents ag ON ag.id = c.agent_id
-      WHERE c.remote_revoke_state = 'pending' AND (c.remote_revoke_next_at IS NULL OR c.remote_revoke_next_at <= ?)
-        AND COALESCE(CASE WHEN json_valid(c.remote_json) THEN json_extract(c.remote_json, '$.directoryMirror') END, 0) != 1
-        AND NOT (c.is_current = 1 AND ag.relay_generation IS NOT NULL AND ag.directory_state != 'local')
-      ORDER BY c.remote_revoke_next_at ASC`,
-  ).all(nowIso) as ConnectionRow[];
-}
-
+/** Swap targets an older build left (boot cleanup). */
 export function listResumableSwaps(core: StoreCore): ConnectionRow[] {
   return core.stmt('SELECT * FROM persistent_agent_connections WHERE swap_state IS NOT NULL').all() as ConnectionRow[];
 }

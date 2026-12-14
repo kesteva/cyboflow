@@ -9,7 +9,7 @@ import {
   PERSISTENT_AGENTS_CHANNEL,
 } from '../../persistentAgentsBridge';
 import { PersistentAgentStore } from '../persistentAgentStore';
-import { HandleTakenError, SwapInProgressError } from '../errors';
+import { HandleTakenError } from '../errors';
 import type { NewConnectionRow } from '../rows';
 import { BRIDGE_DESCRIPTOR, CMA_DESCRIPTOR } from '../../../../../shared/types/__tests__/persistentAgentsFixtures';
 import type { PersistentAgentsChangedEvent } from '../../../../../shared/types/persistentAgents';
@@ -63,23 +63,6 @@ async function seedAgent(
     pairing: null, facts: [],
   });
   return { agentId, connectionId };
-}
-
-/** A swap target n for the agent, completed (awaiting_verify). */
-async function seedSwap(agentId: string, conn: NewConnectionRow = BRIDGE_CONN): Promise<string> {
-  const { connectionId } = await store.createPendingConnection(agentId, conn);
-  remote += 1;
-  await store.completeConnectionCreate(connectionId, {
-    remoteId: `r-${remote}`, remote: {}, transport: conn.transport, inboundCursor: null, relayEpoch: 1, pairing: null, facts: [],
-  });
-  return connectionId;
-}
-
-async function toActivating(n: string): Promise<void> {
-  expect(await store.markSwapState(n, 'awaiting_verify', 'fencing')).toBe(true);
-  expect(await store.markSwapState(n, 'fencing', 'reconciling')).toBe(true);
-  expect(await store.markSwapState(n, 'reconciling', 'revoking_remote')).toBe(true);
-  expect(await store.markSwapState(n, 'revoking_remote', 'activating')).toBe(true);
 }
 
 function threadMsg(id: string): Record<string, unknown> {
@@ -148,97 +131,84 @@ describe('renameAgent', () => {
   });
 });
 
-describe('repair', () => {
-  it('applyRepair resets the cursor', async () => {
-    const { connectionId } = await seedAgent();
-    setConn(connectionId, { inbound_cursor: 'bridge:v1:1:42', state: 'verified', verified_at: clock.now().toISOString() });
-    await store.applyRepair(connectionId, {
-      pairing: { kind: 'bridge', connectionId, transport: 'relay-mcp', mcpUrl: 'm', httpBase: 'h', pairingCode: 'A-B-1', pairingExpiresAt: null, oneTimeToken: null, instructionBrief: null },
-      relayEpoch: 3, inboundCursor: 'bridge:v1:3:0',
-    });
-    const c = conn(connectionId);
-    expect(c.inbound_cursor).toBe('bridge:v1:3:0');
-    expect(c.relay_epoch).toBe(3);
-    expect(c.state).toBe('pending');
-    expect(c.verified_at).not.toBeNull();
-  });
-});
-
-describe('swap', () => {
-  it('activateSwap promotes n and retires o in one transaction, moves no message, and writes the note once into the home thread', async () => {
-    for (const oConn of [BRIDGE_CONN, nativeConn()]) {
-      const { agentId, connectionId: o } = await seedAgent(oConn);
-      const n = await seedSwap(agentId);
-      await toActivating(n);
-      expect(await store.activateSwap(n)).toBe(true);
-      expect(conn(o)).toMatchObject({ is_current: 0, state: 'revoked' });
-      expect(conn(n)).toMatchObject({ is_current: 1, swap_state: null });
-      const notes = () => raw.prepare(
-        `SELECT body, legacy_direction FROM persistent_agent_thread_messages WHERE thread_id = ? AND legacy_remote_event_id = ?`,
-      ).all(agentId, `swap:${n}`) as Array<{ body: string; legacy_direction: string }>;
-      expect(notes()).toHaveLength(1);
-      expect(notes()[0]).toMatchObject({ legacy_direction: 'local' });
-      expect(notes()[0].body).toMatch(/^Switched to /);
-      // re-run on a finished swap is a no-op
-      expect(await store.activateSwap(n)).toBe(false);
-      expect(notes()).toHaveLength(1);
-    }
+describe('connections the directory took or retired', () => {
+  const outcome = (remoteId: string) => ({
+    remoteId, remote: { mcpUrl: 'https://relay.test/mcp', httpBase: 'https://relay.test/h' }, transport: 'relay-mcp' as const,
+    inboundCursor: null, relayEpoch: null, pairing: null, facts: [],
   });
 
-  it('activateSwap on a non-activating swap returns false and writes nothing', async () => {
+  it('installConnection retires the current row and makes the new one current, in one transaction, with the generation', async () => {
     const { agentId, connectionId: o } = await seedAgent();
-    const n = await seedSwap(agentId);
-    const before = JSON.stringify(raw.prepare('SELECT * FROM persistent_agent_connections ORDER BY id').all())
-      + JSON.stringify(raw.prepare('SELECT * FROM persistent_agent_thread_messages ORDER BY id').all());
-    expect(await store.activateSwap(n)).toBe(false);
-    const after = JSON.stringify(raw.prepare('SELECT * FROM persistent_agent_connections ORDER BY id').all())
-      + JSON.stringify(raw.prepare('SELECT * FROM persistent_agent_thread_messages ORDER BY id').all());
-    expect(after).toBe(before);
-    expect(conn(o).is_current).toBe(1);
+    const r = await store.installConnection(agentId, {
+      connectionId: 'new-row', row: BRIDGE_CONN, outcome: outcome('r-new'), generation: 4, bindState: 'bound',
+    });
+    expect(r).toEqual({ connectionId: 'new-row' });
+    expect(conn(o)).toMatchObject({ is_current: 0, state: 'revoked', remote_revoke_state: 'done' });
+    expect(conn('new-row')).toMatchObject({
+      is_current: 1, state: 'pending', connect_state: null, swap_state: null, remote_id: 'r-new', bind_state: 'bound',
+    });
+    expect(JSON.parse(String(conn('new-row').remote_json))).toMatchObject({ remoteId: 'r-new', mcpUrl: 'https://relay.test/mcp' });
+    expect(store.getAgentRow(agentId)?.relay_generation).toBe(4);
   });
 
-  it('disconnect between the activating CAS and activateSwap leaves n non-current', async () => {
-    const { agentId } = await seedAgent();
-    const n = await seedSwap(agentId);
-    await toActivating(n);
-    await store.disconnectAgent(agentId);
-    expect(await store.activateSwap(n)).toBe(false);
-    expect(conn(n).is_current).toBe(0);
-    expect(conn(n).state).toBe('revoked');
-    expect(conn(n).swap_state).toBeNull();
+  it('installConnection promotes a row the feed already brought for that relay connection instead of adding one', async () => {
+    const { agentId, connectionId: o } = await seedAgent();
+    await store.installConnection(agentId, { connectionId: 'first', row: BRIDGE_CONN, outcome: outcome('r-x'), generation: 2, bindState: 'importing' });
+    setConn('first', { is_current: 0, remote_json: JSON.stringify({ directoryMirror: true }) });
+    setConn(o, { is_current: 1 });
+    const r = await store.installConnection(agentId, { connectionId: 'second', row: BRIDGE_CONN, outcome: outcome('r-x'), generation: 3, bindState: null });
+    expect(r).toEqual({ connectionId: 'first' });
+    expect(conn('second')).toBeUndefined();
+    expect(conn('first')).toMatchObject({ is_current: 1, bind_state: 'importing' });
+    expect(JSON.parse(String(conn('first').remote_json)).directoryMirror).toBeUndefined();
+    expect(conn(o)).toMatchObject({ is_current: 0, state: 'revoked' });
   });
 
-  it('swap target revoked by setConnectionState fails the swap and frees the agent for a new switch', async () => {
-    const { agentId } = await seedAgent();
-    const n = await seedSwap(agentId);
-    await store.setConnectionState(n, { state: 'revoked', errorKind: 'not_found', lastError: 'gone' });
-    expect(conn(n).swap_state).toBeNull();
-    expect(conn(n).swap_error).toBe('New connection failed before verifying');
-    await expect(store.createPendingConnection(agentId, BRIDGE_CONN)).resolves.toHaveProperty('connectionId');
-  });
-
-  it('createPendingConnection refuses a second swap', async () => {
-    const { agentId } = await seedAgent();
-    await seedSwap(agentId);
-    await expect(store.createPendingConnection(agentId, BRIDGE_CONN)).rejects.toBeInstanceOf(SwapInProgressError);
-  });
-
-  it('failSwap and markSwapState are compare-and-sets', async () => {
-    const { agentId } = await seedAgent();
-    const n = await seedSwap(agentId);
-    expect(await store.markSwapState(n, 'fencing', 'reconciling')).toBe(false);
-    expect(await store.markSwapState(n, 'awaiting_verify', 'fencing')).toBe(true);
-    expect(await store.failSwap(n, 'x', { revokeNew: true, fromStates: ['connecting', 'awaiting_verify'] })).toBe(false);
-    expect(conn(n).swap_state).toBe('fencing');
-  });
-
-  it('a revoked connection is not read by the read-only pull', async () => {
+  it('recordDisconnected revokes the current row once the remote side accepted; a row that changed meanwhile is left alone', async () => {
     const { agentId, connectionId } = await seedAgent();
-    expect(store.listLegacyPullTargets().map((t) => t.id)).toContain(connectionId);
-    await store.disconnectAgent(agentId);
+    await store.recordDisconnected(agentId, 'someone-else', 5);
+    expect(conn(connectionId).state).toBe('pending');
+    expect(store.getAgentRow(agentId)?.relay_generation).toBe(5);
+    const res = await store.recordDisconnected(agentId, connectionId, null);
+    expect(res).toEqual({ connectionId, credentialId: null, lastReference: false });
+    expect(conn(connectionId)).toMatchObject({ state: 'revoked', remote_revoke_state: 'done' });
+    expect(JSON.parse(String(conn(connectionId).remote_json)).relayState).toBe('revoked');
+    // The read-only pull stops reading a revoked connection.
     expect(store.listLegacyPullTargets().map((t) => t.id)).not.toContain(connectionId);
   });
 
+  it('recordDisconnected offers to forget a credential only for its last live reference', async () => {
+    const { id: credentialId } = await store.insertCredential({ vendor: 'anthropic', label: 'k', cipher: Buffer.from('c'), fingerprint: 'fp' });
+    const a = await seedAgent(nativeConn(credentialId), 'A');
+    const b = await seedAgent(nativeConn(credentialId), 'B');
+    expect((await store.recordDisconnected(a.agentId, a.connectionId, null)).lastReference).toBe(false);
+    expect(await store.recordDisconnected(b.agentId, b.connectionId, null)).toMatchObject({ credentialId, lastReference: true });
+  });
+
+  it('discardSwapTarget removes a leftover swap target, or retires it when thread messages name it', async () => {
+    const { agentId, connectionId } = await seedAgent();
+    const insertSwap = (id: string, remoteId: string): void => {
+      raw.prepare(
+        `INSERT INTO persistent_agent_connections (id, agent_id, kind, connector_id, connector_version, transport, state,
+           capabilities_json, is_current, generation, remote_id, swap_state, swap_from_connection_id, created_at, updated_at)
+         VALUES (?, ?, 'bridge', 'bridge', 1, 'relay-mcp', 'pending', '{}', 0, 1, ?, 'awaiting_verify', ?, ?, ?)`,
+      ).run(id, agentId, remoteId, connectionId, clock.now().toISOString(), clock.now().toISOString());
+    };
+    insertSwap('leftover', 'r-left');
+    expect(store.listResumableSwaps().map((r) => r.id)).toEqual(['leftover']);
+    expect(await store.discardSwapTarget('leftover')).toBe(true);
+    expect(conn('leftover')).toBeUndefined();
+    insertSwap('used', 'r-used');
+    raw.prepare(
+      `INSERT INTO persistent_agent_thread_messages (id, thread_id, band, order_key, record_kind, sender_kind, body,
+         legacy_direction, legacy_connection_id, created_at, updated_at)
+       VALUES ('m1', ?, 0, 1, 'message', 'agent', 'hi', 'in', 'used', ?, ?)`,
+    ).run(agentId, clock.now().toISOString(), clock.now().toISOString());
+    expect(await store.discardSwapTarget('used')).toBe(true);
+    expect(conn('used')).toMatchObject({ is_current: 0, swap_state: null, state: 'revoked', remote_revoke_state: 'done' });
+    expect(await store.discardSwapTarget(connectionId)).toBe(false);
+    expect(conn(connectionId).is_current).toBe(1);
+  });
 });
 
 describe('credentials', () => {

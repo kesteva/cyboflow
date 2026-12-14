@@ -31,9 +31,6 @@ export interface ThreadBanner {
 
 const BRIDGE_OFF_COPY = 'The Bridge is turned off on this computer; messages are not being collected.';
 
-/** A reconnect (a pending switch) waiting for its new connection, when the switch gives no reason of its own. */
-export const SWITCH_WAITING_COPY = 'Reconnecting · waiting for the new connection to verify.';
-
 /** Pure; first match in table order; null for a healthy connection. */
 export function selectThreadBanner(args: {
   agent: AgentViewT;
@@ -51,8 +48,7 @@ export function selectThreadBanner(args: {
       kind: 'revoked',
       tone: 'error',
       copy: "Token revoked. This agent can't receive messages.",
-      // A reconnect already in flight is shown in the strip below; a second one would orphan its new connection.
-      action: isBridge && agent.pendingSwitch === null ? 'reconnect' : null,
+      action: isBridge ? 'reconnect' : null,
     };
   }
   if (c.state === 'auth_failed') {
@@ -148,9 +144,9 @@ export function selectMemberBanners(args: {
   return out;
 }
 
-/** A member needs attention while it shows a banner, a reconnect in flight, or an old connection that will not revoke. */
+/** A member needs attention while it shows a banner or an old connection that will not revoke. */
 function needsAttention(agent: AgentViewT, banner: ThreadBanner | null): boolean {
-  return banner !== null || agent.pendingSwitch?.connection.kind === 'bridge' || agent.retiredConnections.length > 0;
+  return banner !== null || agent.retiredConnections.length > 0;
 }
 
 /** The worst tone among the banners (error, else warning, else neutral); a revoke that keeps failing is a warning. */
@@ -163,7 +159,7 @@ export function worstTone(entries: ReadonlyArray<{ banner: ThreadBanner | null; 
   return tone;
 }
 
-/** One agent's banner, reconnect strip and revoke warnings; `prefix` names the member in a thread of several. */
+/** One agent's banner and revoke warnings; `prefix` names the member in a thread of several. */
 function AgentBanner({
   agent,
   banner,
@@ -177,9 +173,8 @@ function AgentBanner({
   onOpenPairing: (agentId: string) => void;
   onReconnect: (agentId: string) => void;
 }): React.JSX.Element | null {
-  const switching = agent.pendingSwitch?.connection.kind === 'bridge';
   const retired = agent.retiredConnections;
-  if (banner === null && !switching && retired.length === 0) return null;
+  if (banner === null && retired.length === 0) return null;
   const who = prefix !== undefined ? <span className="font-bold">{`${prefix}: `}</span> : null;
 
   return (
@@ -210,21 +205,6 @@ function AgentBanner({
               Reconnect…
             </Button>
           )}
-        </div>
-      )}
-      {switching && (
-        <div
-          role="status"
-          data-testid="thread-banner-switching"
-          className={`flex flex-wrap items-center gap-x-3 gap-y-1 border-b px-7 py-2 text-[12px] ${TONE_CLASS.neutral}`}
-        >
-          <span>
-            {who}
-            {agent.pendingSwitch?.waiting ?? SWITCH_WAITING_COPY}
-          </span>
-          <Button variant="ghost" size="sm" onClick={() => onOpenPairing(agent.id)}>
-            Pairing details
-          </Button>
         </div>
       )}
       {retired.length > 0 && (

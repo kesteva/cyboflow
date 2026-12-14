@@ -72,9 +72,6 @@ export const INBOUND_TRUNCATION_SUFFIX = '\n[truncated by cyboflow]';
 /** At most one Sentry capture per (seam, code) in this window. */
 export const CAPTURE_THROTTLE_MS = 10 * 60_000;
 
-/** Probe text the core may queue to finish verifying a connection (any agent reply counts). */
-export const BRIDGE_PROBE_TEXT = 'This is cyboflow checking the connection. Please reply with the word "lantern".';
-
 /** Clamp a server-provided Retry-After (ms) into RETRY_AFTER_CLAMP_MS. */
 export function clampRetryAfterMs(ms: number): number {
   if (!Number.isFinite(ms)) return RETRY_AFTER_CLAMP_MS.min;

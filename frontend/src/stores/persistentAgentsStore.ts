@@ -132,7 +132,6 @@ export interface PersistentAgentsState {
   moveToThread: (input: MoveToThreadInputT) => Promise<MoveToThreadResultT | LocalFailure>;
   connect: (input: ConnectInputT) => Promise<ConnectResult | LocalFailure>;
   switchConnection: (agentId: string, input: ConnectionInputT) => Promise<SwitchResult | LocalFailure>;
-  cancelSwitch: (agentId: string) => Promise<OkResultT | LocalFailure>;
   archiveAgent: (agentId: string) => Promise<OkResultT | LocalFailure>;
   /** Rename (name and/or handle; "Rename to use" sends the handle): never called without the user pressing the button. */
   renameAgent: (agentId: string, input: { displayName?: string; handle?: string }) => Promise<OkResultT | LocalFailure>;
@@ -715,8 +714,6 @@ export const usePersistentAgentsStore = create<PersistentAgentsState>((set, get)
         MUTATION_FALLBACK,
       ),
 
-    cancelSwitch: (agentId) =>
-      mutate(() => trpc.cyboflow.persistentAgents.cancelSwitch.mutate({ agentId }), MUTATION_FALLBACK),
 
     archiveAgent: (agentId) =>
       mutate(() => trpc.cyboflow.persistentAgents.archiveAgent.mutate({ agentId }), MUTATION_FALLBACK),

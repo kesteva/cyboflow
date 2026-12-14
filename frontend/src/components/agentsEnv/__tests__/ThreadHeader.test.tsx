@@ -27,7 +27,6 @@ vi.mock('../../../trpc/client', () => ({
 }));
 
 import { ThreadHeader } from '../ThreadHeader';
-import { SWITCH_WAITING_COPY } from '../ThreadBanner';
 
 const props = () => ({ onBack: vi.fn(), onOpenPairing: vi.fn(), onReconnect: vi.fn() });
 
@@ -129,24 +128,6 @@ describe('ThreadHeader', () => {
     expect(screen.queryByText(/Archive/)).toBeNull();
   });
 
-  it('while a switch is pending the connection line shows its status, not the old connection\'s Token revoked', () => {
-    const agent = makeAgent({
-      connection: makeConnection({ state: 'revoked' }),
-      pendingSwitch: {
-        connectionId: 'c2', swapState: 'awaiting_verify', startedAt: '2026-10-07T10:00:00.000Z', waiting: null,
-        connection: makeConnection({ id: 'c2', state: 'pending' }),
-      },
-    });
-    render(<Header agent={agent} {...props()} />);
-    const line = screen.getByTestId('thread-connection-line');
-    expect(line).toHaveTextContent(SWITCH_WAITING_COPY);
-    expect(line).not.toHaveTextContent('Token revoked');
-    expect(within(line).getByRole('img').getAttribute('data-dot')).toBe('hollow');
-    // No second Reconnect while one is in flight; its pairing details are offered instead.
-    expect(screen.queryByTestId('thread-reconnect')).toBeNull();
-    expect(screen.getByTestId('thread-pairing-details')).toBeInTheDocument();
-  });
-
   it('a locked sign-in hides the capability chips', () => {
     const { rerender } = render(<Header agent={makeAgent()} {...props()} />);
     expect(screen.getByTestId('thread-chips')).toBeInTheDocument();
@@ -219,21 +200,6 @@ describe('ThreadHeader with several members', () => {
     expect(screen.queryByTestId('thread-stop')).toBeNull();
     expect(screen.queryByTestId('thread-chips')).toBeNull();
     expect(screen.queryByText('cf/my-dot/')).toBeNull();
-  });
-
-  it('a member with a pending switch shows the switch status on its chip, with a hollow dot', () => {
-    const moving = makeAgent({
-      ...muse,
-      connection: makeConnection({ id: 'conn-2', state: 'revoked' }),
-      pendingSwitch: {
-        connectionId: 'c3', swapState: 'awaiting_verify', startedAt: '2026-10-07T10:00:00.000Z', waiting: null,
-        connection: makeConnection({ id: 'c3', state: 'pending' }),
-      },
-    });
-    render(<GroupHeader agents={[dots, moving]} />);
-    const dot = within(screen.getByTestId('thread-member-a2')).getByRole('img');
-    expect(dot.getAttribute('data-dot')).toBe('hollow');
-    expect(dot).toHaveAttribute('aria-label', SWITCH_WAITING_COPY);
   });
 
   it('an untitled group is headed by its members\' names', () => {

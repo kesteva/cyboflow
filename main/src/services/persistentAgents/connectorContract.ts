@@ -55,7 +55,10 @@ export type ConnectRequestInput =
   | { kind: 'native'; connectorId: string; remote: NativeRemoteSelection };  // credential stripped
 
 export interface ConnectRequest {
-  /** The local row, already inserted (connect_state='creating_remote'). */
+  /**
+   * The local row's id: already inserted (connect_state='creating_remote') for a new agent; for a reconnect, the id
+   * its row gets once the account directory took the connection.
+   */
   connectionId: string;
   agent: { id: string; handle: string; displayName: string; vendor: PersistentAgentVendor };
   /** Never carries a secret. For the Bridge, `label` is filled by the core (default displayName.slice(0,100)). */
@@ -80,11 +83,6 @@ export interface VerifyOutcome {
   /** Shallow-merged into remote_json (null stores null). Non-secret. */
   remotePatch?: Record<string, unknown>;
   observed?: VerifiedFlag[];
-  /**
-   * When set, the connection is not bound to agent threads yet and no probe went to it in the last 10 min, the
-   * core sends this text over protocol 1 (through reconcile, under a probe envelope id; it is not a thread post).
-   */
-  probe?: { body: string };
 }
 
 /** A pre-thread outbound message as the protocol-1 reconcile re-posts it (idempotent on id: the envelope id). */
@@ -166,16 +164,6 @@ export type ReconcileResult =
   | { messageId: string; outcome: 'not_found' }
   | { messageId: string; outcome: 'unknown' };
 
-export interface RepairOutcome {
-  /** With oneTimeToken/instructionBrief for relay-http. */
-  pairing: PairingPayload;
-  /** e.g. clears pairedClient. */
-  remotePatch?: Record<string, unknown>;
-  relayEpoch?: number;
-  /** When set, replaces inbound_cursor (Bridge: bridge:v1:<newEpoch>:0). */
-  inboundCursor?: string;
-}
-
 export interface AgentConnector {
   readonly definition: ConnectorDefinition;
   /** Synchronous, cheap, no network; consulted before EVERY call. With a handle: may add connection-level gates (other_account). */
@@ -203,7 +191,6 @@ export interface AgentConnector {
   /** Remote revoke. Idempotent. Throw ConnectorError('retryable') to be retried; resolve when already gone. */
   disconnect(h: ConnectionHandle, o: ConnectorCallOptions): Promise<void>;
   control?(h: ConnectionHandle, verb: ControlVerb, o: ConnectorCallOptions): Promise<void>;
-  repairPairing?(h: ConnectionHandle, o: ConnectorCallOptions): Promise<RepairOutcome>;
   /**
    * Sync, no network: the pairing payload for a re-pairing the account directory performed on this connection
    * (its new pairing code, and token when the transport uses one). Null when the connection is not this

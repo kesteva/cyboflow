@@ -9,9 +9,9 @@ import { agentHandleConflict, agentRegistration } from '../../../../orchestrator
 import { FakeThreadsRelay } from '../../connectors/bridge/__tests__/fakeThreadsRelay';
 import { AgentLifecycle } from '../agentLifecycle';
 import { DirectorySync } from '../directorySync';
-import { BRIDGE_FIXTURE_DEFINITION } from '../../../../../../shared/types/__tests__/persistentAgentsFixtures';
+import { ConnectionBinder } from '../connectionBinder';
 import {
-  SharedClock, completeBridgeCreate, makeMachine, op, seedLocalAgent, uuidIds, type Machine,
+  SharedClock, lifecycleConnections, makeMachine, op, seedLocalAgent, uuidIds, type Machine,
 } from './threadsHarness';
 
 const machines: Machine[] = [];
@@ -27,11 +27,8 @@ function lifecycleOf(m: Machine, clock: SharedClock, relay: FakeThreadsRelay): A
   return new AgentLifecycle({
     store: m.store,
     transport: m.transport,
-    revokeUnregistered: async (id) => {
-      const row = m.store.getConnectionRow(id);
-      if (row?.remote_id) relay.v1Revoke(row.remote_id);
-      await m.store.recordRemoteRevoke(id, { ok: true });
-    },
+    connections: lifecycleConnections(m, relay).connections,
+    sleep: async () => undefined,
     isRunning: () => true,
     isThreadsKilled: () => false,
     now: clock.now,
@@ -261,7 +258,7 @@ describe('directory adoption', () => {
     await a.feed.runNow();
     expect(a.store.getAgentRow(agent.agentId)?.relay_generation).toBe(2);
     expect(a.store.getCurrentConnection(agent.agentId)?.state).toBe('pending');
-    expect((await lb.disconnect(agent.agentId)).remoteRevoke).toBe('done');
+    await lb.disconnect(agent.agentId);
     await a.feed.runNow();
     expect(a.store.getCurrentConnection(agent.agentId)?.state).toBe('revoked');
   });
@@ -288,46 +285,40 @@ describe('directory adoption', () => {
     expect(remote().mcpUrl).toBe(`https://relay.example.test/mcp/${agent.relayConnectionId}`);
   });
 
-  it('Reconnect from the adopting machine after a disconnect: a new connection made on B is installed through the account', async () => {
+  it('Reconnect from the adopting machine after a disconnect: a new connection made on B replaces it at once', async () => {
     const { relay, clock, a, b } = await twoMachines();
     const agent = await agentOnA(relay, a);
     await b.feed.runNow();
     await lifecycleOf(a, clock, relay).disconnect(agent.agentId);
     await b.feed.runNow();
     expect(b.store.getCurrentConnection(agent.agentId)?.state).toBe('revoked');
-    // Reconnect on B: a new connection created over protocol 1 here, then verified (the Bridge's switch).
-    const { connectionId: n } = await b.store.createPendingConnection(agent.agentId, {
-      kind: 'bridge', connectorId: 'bridge', connectorVersion: 1, transport: 'relay-mcp', credentialId: null,
-      descriptor: BRIDGE_FIXTURE_DEFINITION.capabilities,
+    const r = await lifecycleOf(b, clock, relay).reconnect({
+      agentId: agent.agentId, connection: { kind: 'bridge', connectorId: 'bridge', transport: 'relay-mcp' },
     });
-    const next = await completeBridgeCreate(b, relay, n);
-    await b.store.setConnectionState(n, { state: 'verified' });
-    expect(await lifecycleOf(b, clock, relay).onConnectionVerified(n)).toMatchObject({ outcome: 'replaced' });
     const cur = b.store.getCurrentConnection(agent.agentId)!;
-    expect([cur.id, cur.remote_id]).toEqual([n, next]);
+    expect(cur.id).toBe(r.connectionId);
     expect(JSON.parse(cur.remote_json ?? '{}').directoryMirror).toBeUndefined();
     // A follows: the agent is connected again, through B's connection (a mirror on A).
     await a.feed.runNow();
     const onA = a.store.getCurrentConnection(agent.agentId)!;
-    expect(onA.remote_id).toBe(next);
+    expect(onA.remote_id).toBe(cur.remote_id);
     expect(JSON.parse(onA.remote_json ?? '{}').directoryMirror).toBe(true);
   });
 
-  it('a replace from B of a connection A never bound binds it through the account first, then replaces; B keeps its new connection', async () => {
+  it('a connection A registered but never bound is bound from B (any computer finishes a bind)', async () => {
     const { relay, clock, a, b } = await twoMachines();
     const agent = await seedLocalAgent(a, relay, { displayName: 'Muse' });
     await directoryOf(a).registerPending();
     await b.feed.runNow();
     expect(b.store.getCurrentConnection(agent.agentId)?.bind_state ?? 'unbound').not.toBe('bound');
-    const { connectionId: n } = await b.store.createPendingConnection(agent.agentId, {
-      kind: 'bridge', connectorId: 'bridge', connectorVersion: 1, transport: 'relay-mcp', credentialId: null,
-      descriptor: BRIDGE_FIXTURE_DEFINITION.capabilities,
+    const binder = new ConnectionBinder({
+      store: b.store, transport: b.transport, reconcile: () => null, isRunning: () => true, isThreadsKilled: () => false,
+      now: clock.now, logger: b.logger, captureSeamError: () => undefined,
     });
-    const next = await completeBridgeCreate(b, relay, n);
-    await b.store.setConnectionState(n, { state: 'verified' });
-    expect(await lifecycleOf(b, clock, relay).onConnectionVerified(n)).toMatchObject({ outcome: 'replaced' });
-    expect(b.store.getCurrentConnection(agent.agentId)?.remote_id).toBe(next);
-    expect(relay.connectionInfo(next)?.active).toBe(true);
+    expect(await binder.run()).toMatchObject({ outcome: 'done', bound: [agent.agentId] });
+    expect(b.store.getCurrentConnection(agent.agentId)?.bind_state).toBe('bound');
+    await a.feed.runNow();
+    expect(a.store.getCurrentConnection(agent.agentId)?.bind_state).toBe('bound');
   });
 
   it('an archive on another machine reaches B', async () => {

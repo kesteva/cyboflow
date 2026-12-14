@@ -23,7 +23,6 @@ import type {
 
 export interface DisconnectOutcome {
   connectionId: string;
-  remoteRevoke: 'done' | 'pending';
   offerForgetCredentialId: string | null;
 }
 export type ForgetCredentialOutcome = { forgotten: true } | { forgotten: false; referencedBy: CredentialReference[] };
@@ -75,7 +74,6 @@ export interface PersistentAgentsFacade {
   connect(input: ConnectInput): Promise<ConnectResultData>;
   verify(input: { connectionId: string }): Promise<VerifyView>;
   switchConnection(input: SwitchConnectionInput): Promise<ConnectResultData>;
-  cancelSwitch(input: { agentId: string }): Promise<void>;
   disconnect(input: { agentId: string }): Promise<DisconnectOutcome>;
   archiveAgent(input: { agentId: string }): Promise<void>;
   /**

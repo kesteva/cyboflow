@@ -24,7 +24,7 @@ vi.mock('../../../trpc/client', () => ({
   },
 }));
 
-import { SWITCH_WAITING_COPY, ThreadBanner } from '../ThreadBanner';
+import { ThreadBanner } from '../ThreadBanner';
 import { useCloudAccountStore } from '../../../stores/cloudAccountStore';
 
 const initial = useCloudAccountStore.getState();
@@ -100,49 +100,14 @@ describe('ThreadBanner with the inline cloud prompt', () => {
     expect(onReconnect).toHaveBeenCalledWith('a1');
   });
 
-  it('a revoked connection with a reconnect already in flight offers no second Reconnect…, and shows the switch', () => {
-    const onReconnect = vi.fn();
+  it('a failing remote revoke adds its warning', () => {
     const agent = makeAgent({
-      connection: makeConnection({ state: 'revoked' }),
-      pendingSwitch: {
-        connectionId: 'conn-2', swapState: 'awaiting_verify', startedAt: '2026-10-07T10:00:00.000Z', waiting: null,
-        connection: makeConnection({ id: 'conn-2', state: 'pending' }),
-      },
-    });
-    const onOpenPairing = vi.fn();
-    render(<ThreadBanner members={[agent]} onOpenPairing={onOpenPairing} onReconnect={onReconnect} />);
-    expect(screen.getByTestId('thread-banner')).toHaveAttribute('data-kind', 'revoked');
-    expect(screen.queryByRole('button', { name: 'Reconnect…' })).toBeNull();
-    expect(screen.queryByTestId('thread-banner-reconnect')).toBeNull();
-    expect(screen.getByTestId('thread-banner-switching')).toHaveTextContent(SWITCH_WAITING_COPY);
-    fireEvent.click(screen.getByRole('button', { name: 'Pairing details' }));
-    expect(onOpenPairing).toHaveBeenCalledWith('a1');
-    expect(onReconnect).not.toHaveBeenCalled();
-  });
-
-  it('a pending switch adds the reconnecting line, and a failing remote revoke adds its warning', () => {
-    const pending = makeConnection({ id: 'conn-2', state: 'pending' });
-    const agent = makeAgent({
-      pendingSwitch: { connectionId: 'conn-2', swapState: 'awaiting_verify', startedAt: '2026-10-07T10:00:00.000Z', waiting: null, connection: pending },
       retiredConnections: [
         { connectionId: 'old', connectorDisplayName: 'cyboflow Bridge', remoteRevoke: { state: 'pending', attempts: 3, lastError: null } },
       ],
     });
     render(<ThreadBanner members={[agent]} onOpenPairing={vi.fn()} onReconnect={vi.fn()} />);
-    expect(screen.getByText('Reconnecting · waiting for the new connection to verify.')).toBeInTheDocument();
     expect(screen.getByTestId('agent-retired-revoke-warning')).toHaveTextContent('(3 tries) · retrying');
-  });
-
-  it('a switch that waits for the current connection to move onto agent threads says so', () => {
-    const pending = makeConnection({ id: 'conn-2', state: 'verified' });
-    const agent = makeAgent({
-      pendingSwitch: {
-        connectionId: 'conn-2', swapState: 'activating', startedAt: '2026-10-07T10:00:00.000Z',
-        waiting: 'Reconnecting · finishing the switch to agent threads first.', connection: pending,
-      },
-    });
-    render(<ThreadBanner members={[agent]} onOpenPairing={vi.fn()} onReconnect={vi.fn()} />);
-    expect(screen.getByTestId('thread-banner-switching')).toHaveTextContent('Reconnecting · finishing the switch to agent threads first.');
   });
 
   describe('a thread with several members', () => {
@@ -202,21 +167,19 @@ describe('ThreadBanner with the inline cloud prompt', () => {
       expect(h.onOpenPairing).toHaveBeenCalledWith('pd');
     });
 
-    it('a reconnect in flight and a failing revoke count, and show per member inside the expanded list', () => {
-      const switching = makeAgent({
+    it('a failing revoke counts, and shows per member inside the expanded list', () => {
+      const failing = makeAgent({
         id: 'sw',
         displayName: 'Moving',
-        pendingSwitch: { connectionId: 'c2', swapState: 'awaiting_verify', startedAt: '2026-10-07T10:00:00.000Z', waiting: null, connection: makeConnection({ id: 'c2', state: 'pending' }) },
         retiredConnections: [
           { connectionId: 'old', connectorDisplayName: 'cyboflow Bridge', remoteRevoke: { state: 'pending', attempts: 3, lastError: null } },
         ],
       });
-      render(<ThreadBanner members={[ok, switching]} {...handlers()} />);
+      render(<ThreadBanner members={[ok, failing]} {...handlers()} />);
       expect(screen.getByTestId('thread-banner-summary')).toHaveTextContent('1 member needs attention');
       expect(screen.getByTestId('thread-banner-summary')).toHaveAttribute('data-tone', 'warning');
-      expect(screen.queryByTestId('thread-banner-switching')).toBeNull();
+      expect(screen.queryByTestId('agent-retired-revoke-warning')).toBeNull();
       fireEvent.click(screen.getByTestId('thread-banner-toggle'));
-      expect(screen.getByTestId('thread-banner-switching')).toHaveTextContent('Moving: Reconnecting');
       expect(screen.getByTestId('agent-retired-revoke-warning')).toBeInTheDocument();
     });
   });

@@ -211,16 +211,6 @@ describe.skipIf(!enabled)('Bridge against staging', () => {
     expect(doorbell.state()).toBe('stopped');
   }, 60_000);
 
-  it('repair bumps the epoch and re-drain dedupes', async () => {
-    const before = core.messagesFor(connectionId).length;
-    const repaired = await bridge.connector.repairPairing(core.handle(connectionId), opts(AbortSignal.timeout(15_000)));
-    core.applyRepair(connectionId, repaired);
-    await core.drain(bridge.connector, connectionId);
-    const ids = core.messagesFor(connectionId).map((m) => m.remoteEventId);
-    expect(new Set(ids).size).toBe(ids.length);
-    expect(core.messagesFor(connectionId).length).toBeGreaterThanOrEqual(before);
-  });
-
   it('revoke', async () => {
     await bridge.connector.disconnect(core.handle(connectionId), opts(AbortSignal.timeout(30_000)));
     await expect(bridge.connector.pull(core.handle(connectionId), core.row(connectionId).inboundCursor, opts(AbortSignal.timeout(15_000))))

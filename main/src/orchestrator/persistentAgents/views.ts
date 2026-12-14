@@ -29,7 +29,6 @@ import {
   type CredentialView,
   type LinkView,
   type PairedClientView,
-  type PendingSwitchView,
   type RetiredConnectionView,
   type ThreadMessageView,
   type ThreadPostState,
@@ -59,7 +58,6 @@ import {
   toMessageKind,
   toRemoteRevokeState,
   toSendState,
-  toSwapState,
   toTransport,
   toUsageCoverage,
   toVendor,
@@ -190,7 +188,6 @@ export function buildConnectionView(conn: ConnectionRow, ctx: ConnectionViewCont
       ? { id: cred.id, label: cred.label, fingerprint: cred.fingerprint, state: toCredentialState(cred.state) }
       : null,
     endpoints: mcpUrl !== null || httpBase !== null ? { mcpUrl, httpBase } : null,
-    mirrored: remote.directoryMirror === true,
     pairedClient: toPairedClientView(remote),
     verifyFacts: factsFor(conn, ctx),
     remoteRevoke: revokeState === null
@@ -215,20 +212,7 @@ export interface AgentViewInput {
 
 export function buildAgentView(input: AgentViewInput, lookup: ConnectorLookup): AgentView {
   const ctx: ConnectionViewContext = { lookup, agent: input.agent, credentials: input.credentials };
-  const { current, swap, retired } = input.connections;
-  let pendingSwitch: PendingSwitchView | null = null;
-  if (swap) {
-    const swapState = toSwapState(swap.swap_state);
-    if (swapState !== null) {
-      pendingSwitch = {
-        connectionId: swap.id,
-        swapState,
-        startedAt: swap.swap_started_at ?? swap.created_at,
-        waiting: swap.swap_error,
-        connection: buildConnectionView(swap, ctx),
-      };
-    }
-  }
+  const { current, retired } = input.connections;
   const retiredConnections: RetiredConnectionView[] = [];
   for (const r of retired) {
     const state = r.remote_revoke_state;
@@ -251,8 +235,6 @@ export function buildAgentView(input: AgentViewInput, lookup: ConnectorLookup): 
     unreadCount: input.unreadCount,
     lastMessageAt: input.lastMessageAt,
     connection: current ? buildConnectionView(current, ctx) : null,
-    pendingSwitch,
-    lastSwitchError: input.connections.lastSwitchError,
     retiredConnections,
     registration: agentRegistration(input.agent),
     accountHandle: input.agent.relay_handle ?? null,

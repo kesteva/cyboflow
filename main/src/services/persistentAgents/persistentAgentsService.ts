@@ -25,7 +25,8 @@ import type {
 import type { PersistentAgentStore } from '../../orchestrator/persistentAgents/persistentAgentStore';
 import { checkAgentRename, isValidLink } from '../../orchestrator/persistentAgents/persistentAgentStore';
 import {
-  isDirectoryAgent, parseSystemView, toConnectionHandle, type AgentRow, type DeleteLedgerRow, type ThreadsIdentity,
+  parseSystemView, parseVerifyFacts, toConnectionHandle, toConnectionState, type AgentRow, type ConnectionRow,
+  type DeleteLedgerRow, type ThreadsIdentity,
 } from '../../orchestrator/persistentAgents/rows';
 import {
   DISABLED_AVAILABILITY,
@@ -83,6 +84,7 @@ import {
   type ThreadPage,
   type ThreadRef,
   type UsageView,
+  type VerifyFact,
   type VerifyView,
 } from '../../../../shared/types/persistentAgents';
 import type { ConnectionService } from './connectionService';
@@ -114,8 +116,8 @@ export interface PersistentAgentsThreadsDeps {
   feed: Pick<ThreadFeed, 'kick' | 'noteActivity' | 'noteThreadOpen' | 'noteThreadClosed'>;
   outbox: Pick<PostOutbox, 'kick' | 'resend'>;
   pager: Pick<HistoryPager, 'view' | 'loadOlder'>;
-  directory: Pick<DirectorySync, 'registerPending' | 'renameAgent'>;
-  lifecycle: Pick<AgentLifecycle, 'disconnect' | 'repair' | 'probe'>;
+  directory: Pick<DirectorySync, 'renameAgent'>;
+  lifecycle: Pick<AgentLifecycle, 'connect' | 'reconnect' | 'disconnect' | 'repair' | 'probe'>;
   management: Pick<ThreadManagement, 'create' | 'update' | 'remove' | 'addMember' | 'removeMember' | 'continueRound' | 'moveToThread'>;
   history: Pick<HistorySettings, 'view' | 'refresh' | 'setEnabled' | 'deleteHistory'>;
 }
@@ -179,12 +181,6 @@ export class PersistentAgentsService implements PersistentAgentsFacade {
     return id === null ? null : storeIdentity(id);
   }
 
-  /** The agent, when the account directory runs its connection lifecycle; else null. */
-  private directoryAgent(agentId: string): AgentRow | null {
-    const agent = this.deps.store.getAgentRow(agentId);
-    return agent && this.deps.threads && isDirectoryAgent(agent) ? agent : null;
-  }
-
   listConnectors(): ConnectorView[] {
     return this.deps.registry.list().map((definition) => {
       const c = this.lookup(definition.id);
@@ -204,7 +200,7 @@ export class PersistentAgentsService implements PersistentAgentsFacade {
     const data = this.deps.store.listAgentsWithConnections(input.includeArchived);
     const views = data.agents.map((agent) => buildAgentView({
       agent,
-      connections: data.connections.get(agent.id) ?? { current: null, swap: null, retired: [], lastSwitchError: null },
+      connections: data.connections.get(agent.id) ?? { current: null, retired: [] },
       unreadCount: data.unread.get(agent.id) ?? 0,
       lastMessageAt: data.lastMessageAt.get(agent.id) ?? null,
       credentials: data.credentials,
@@ -557,69 +553,61 @@ export class PersistentAgentsService implements PersistentAgentsFacade {
   // Connections
   // -------------------------------------------------------------------------
 
+  /** Connect a new agent: created, registered in the account directory and bound, inline (AgentLifecycle.connect). */
   async connect(input: ConnectInput): Promise<ConnectResultData> {
     this.guard();
-    const res = await this.deps.connections.connect(input);
-    // A new agent goes into the account directory (its home thread on cyboflow cloud) when it can.
-    void this.deps.threads?.directory.registerPending().catch((err: unknown) => {
-      this.deps.logger.warn('[persistent-agents] directory registration failed', { error: errorName(err) });
-    });
-    return res;
+    return this.threadWorkers().lifecycle.connect(input);
   }
 
+  /**
+   * "Send a test message": the account directory's probe to the agent's current connection. Its pickup verifies the
+   * connection (the feed reports it). The answer carries the connection's facts as this computer holds them.
+   */
   async verify(input: { connectionId: string }): Promise<VerifyView> {
     this.guard();
     const row = this.deps.store.getConnectionRow(input.connectionId);
     if (!row) throw new ConnectionNotFoundError(input.connectionId);
-    const agent = row.is_current === 1 ? this.directoryAgent(row.agent_id) : null;
-    // The directory probes only a BOUND connection (its probe is an envelope on the bound mailbox; one not bound yet,
-    // an adopted mirror of a connection its owner never bound included, is refused), and refuses while an operation
-    // on the agent runs (a bind importing, a replace). Anything else, or a probe that fails, is verified as before the
-    // cut-over (ConnectionService.verify), so Verify still refreshes the connection's state.
-    let probeQueued = false;
-    if (agent && row.state !== 'revoked' && row.bind_state === 'bound' && this.deps.threads) {
+    if (row.is_current !== 1) throw new ConnectionNotFoundError(input.connectionId);
+    if (row.state === 'revoked') throw new AgentNotSendableError('revoked');
+    await this.threadWorkers().lifecycle.probe(row.agent_id);
+    const after = this.deps.store.getConnectionRow(input.connectionId) ?? row;
+    return { connectionId: after.id, state: toConnectionState(after.state), facts: this.factsOf(after), probeQueued: true };
+  }
+
+  /** The connection's verify checklist: the connector's live facts when it has them, else the stored ones. */
+  private factsOf(row: ConnectionRow): VerifyFact[] {
+    const agent = this.deps.store.getAgentRow(row.agent_id);
+    const connector = this.lookup(row.connector_id);
+    if (agent && connector?.describeFacts) {
+      const version = row.credential_id !== null ? this.deps.store.getCredentialRow(row.credential_id)?.version ?? null : null;
       try {
-        // Round-trip evidence through the directory: the probe's pickup verifies the connection (the feed reports it).
-        await this.deps.threads.lifecycle.probe(agent.id);
-        probeQueued = true;
-      } catch (err) {
-        this.deps.logger.info('[persistent-agents] the directory probe failed; verifying the connection directly', {
-          error: err instanceof ConnectorError ? err.code ?? err.kind : errorName(err),
-        });
+        return connector.describeFacts(toConnectionHandle(row, agent, version));
+      } catch {
+        // the stored facts below
       }
     }
-    const view = await this.deps.connections.verify(input.connectionId);
-    return probeQueued ? { ...view, probeQueued: true } : view;
+    return parseVerifyFacts(row.verify_json);
   }
 
+  /** Reconnect an agent whose connection is revoked or absent: a new connection, replaced at once. */
   async switchConnection(input: SwitchConnectionInput): Promise<ConnectResultData> {
     this.guard();
-    return this.deps.connections.switchConnection(input);
+    return this.threadWorkers().lifecycle.reconnect(input);
   }
 
-  async cancelSwitch(input: { agentId: string }): Promise<void> {
-    this.guard();
-    await this.deps.connections.cancelSwitch(input.agentId);
-  }
-
+  /** The account directory's disconnect, awaited. */
   async disconnect(input: { agentId: string }): Promise<DisconnectOutcome> {
     this.guard();
-    if (this.directoryAgent(input.agentId) && this.deps.threads) {
-      const out = await this.deps.threads.lifecycle.disconnect(input.agentId);
-      return { connectionId: out.connectionId, remoteRevoke: out.remoteRevoke, offerForgetCredentialId: out.offerForgetCredentialId };
-    }
-    return this.deps.connections.disconnect(input.agentId);
+    return this.threadWorkers().lifecycle.disconnect(input.agentId);
   }
 
+  /** Disconnected first when still connected (that must be accepted, or already done), then archived here. */
   async archiveAgent(input: { agentId: string }): Promise<void> {
     this.guard();
-    if (this.directoryAgent(input.agentId) && this.deps.threads) {
-      const cur = this.deps.store.getCurrentConnection(input.agentId);
-      if (cur && cur.state !== 'revoked') await this.deps.threads.lifecycle.disconnect(input.agentId);
-      await this.deps.store.archiveAgent(input.agentId);
-      return;
-    }
-    await this.deps.connections.archive(input.agentId);
+    if (!this.deps.store.getAgentRow(input.agentId)) throw new AgentNotFoundError(input.agentId);
+    const cur = this.deps.store.getCurrentConnection(input.agentId);
+    if (cur && cur.state !== 'revoked') await this.threadWorkers().lifecycle.disconnect(input.agentId);
+    await this.deps.store.archiveAgent(input.agentId);
   }
 
   /**
@@ -651,22 +639,27 @@ export class PersistentAgentsService implements PersistentAgentsFacade {
     await this.deps.connections.control(input.agentId, input.verb);
   }
 
+  /**
+   * A new pairing code for the agent's current connection: always the account directory's repair, from any computer
+   * of the account. The payload is remembered here (without the one-time token) and returned once.
+   */
   async repairPairing(input: { connectionId: string }): Promise<PairingPayload> {
     this.guard();
     const row = this.deps.store.getConnectionRow(input.connectionId);
     if (!row) throw new ConnectionNotFoundError(input.connectionId);
-    const agent = row.is_current === 1 ? this.directoryAgent(row.agent_id) : null;
-    if (!agent || !this.deps.threads) return this.deps.connections.repairPairing(input.connectionId);
     const connector = this.deps.registry.getDefinition(row.connector_id) ? this.deps.registry.get(row.connector_id) : undefined;
     if (!connector?.pairingFor) throw new PairingNotSupportedError(row.connector_id);
-    const res = await this.deps.threads.lifecycle.repair(agent.id);
-    const credentialVersion = row.credential_id !== null ? this.deps.store.getCredentialRow(row.credential_id)?.version ?? null : null;
+    const res = await this.threadWorkers().lifecycle.repair(row.agent_id);
     const fresh = this.deps.store.getConnectionRow(res.connectionId) ?? row;
+    const agent = this.deps.store.getAgentRow(fresh.agent_id);
+    if (!agent) throw new AgentNotFoundError(fresh.agent_id);
+    const credentialVersion = fresh.credential_id !== null ? this.deps.store.getCredentialRow(fresh.credential_id)?.version ?? null : null;
     const payload = connector.pairingFor(toConnectionHandle(fresh, agent, credentialVersion), {
       pairingCode: res.pairingCode, token: res.token, issuedAtMs: this.deps.now().getTime(),
     });
-    if (payload === null) throw new PairingNotSupportedError(row.connector_id);
-    return this.deps.connections.notePairing(res.connectionId, payload);
+    if (payload === null || fresh.remote_id === null) throw new PairingNotSupportedError(row.connector_id);
+    this.deps.connections.rememberPairing(fresh.remote_id, payload);
+    return payload;
   }
 
   getPairing(input: { connectionId: string }): PairingPayload | null {

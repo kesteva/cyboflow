@@ -10,9 +10,10 @@
  *
  * Registration does not bind the connection (the cut-over moves the connection onto threads separately).
  *
+ * A new agent is registered inline by its connect (AgentLifecycle.connect, under registrationOpId).
  * - registerPending() registers every local agent of the signed-in account that the directory does not know yet,
- *   one at a time. It runs at start, again on sign-in, and when an agent is created; one run at a time, a call
- *   during a run causes exactly one more run. Agents of another account are never registered. The request is
+ *   one at a time: what a connect interrupted between its create and its registration left. It runs at start and
+ *   again on sign-in; one run at a time, a call during a run causes exactly one more run. Agents of another account are never registered. The request is
  *   named by a clientOpId derived from the agent and its connection, so a repeat after a lost response gets the
  *   original answer.
  * - A refusal (the connection cannot be used) is kept on the agent's row and the run moves on to the next agent;

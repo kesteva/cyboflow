@@ -15,7 +15,6 @@ import { HealthDot } from './HealthDot';
 import { VendorAvatar } from './VendorAvatar';
 import { failureCopyAndUnlock, kindChipLabel } from './agentsVocabulary';
 import { unreadBadgeText } from './threadDerive';
-import { SWITCH_WAITING_COPY } from './ThreadBanner';
 import type { AgentViewT, ConnectionViewT, RetiredConnectionViewT } from './types';
 
 /** Health for a connection row (card, rail, thread header). */
@@ -40,16 +39,8 @@ export function healthFor(
   );
 }
 
-/**
- * The agent's health (card, rail, thread header, member controls). While a switch is pending it is the switch's
- * status, never the old connection's (which may say "Token revoked" for a connection being replaced): the reason
- * the switch gives, else SWITCH_WAITING_COPY, with a hollow dot. Otherwise the current connection's health; null
- * with no connection.
- */
+/** The agent's health (card, rail, thread header, member controls): its current connection's; null with none. */
 export function agentHealthFor(agent: AgentViewT, now: number): HealthView | null {
-  if (agent.pendingSwitch !== null) {
-    return { dot: 'hollow', copy: agent.pendingSwitch.waiting ?? SWITCH_WAITING_COPY, banner: null };
-  }
   return agent.connection !== null ? healthFor(agent, agent.connection, now) : null;
 }
 
@@ -91,18 +82,15 @@ export function RetiredRevokeWarnings({
   );
 }
 
-/** Whether Reconnect… applies: a revoked Bridge connection with no swap in flight. */
+/** Whether Reconnect… applies: a revoked Bridge connection (a live one gets a new pairing code instead). */
 export function canReconnect(agent: AgentViewT): boolean {
   const c = agent.connection;
-  return c !== null && c.kind === 'bridge' && c.state === 'revoked' && agent.pendingSwitch === null;
+  return c !== null && c.kind === 'bridge' && c.state === 'revoked';
 }
 
 export function hasPairingDetails(agent: AgentViewT): boolean {
   const c = agent.connection;
-  return (
-    (c !== null && c.kind === 'bridge' && c.state !== 'revoked' && agent.pendingSwitch === null) ||
-    agent.pendingSwitch?.connection.kind === 'bridge'
-  );
+  return c !== null && c.kind === 'bridge' && c.state !== 'revoked';
 }
 
 export const DISCONNECT_MESSAGE =
@@ -144,7 +132,6 @@ export function AgentCard({
   const [confirm, setConfirm] = useState<'disconnect' | 'archive' | null>(null);
   const [renaming, setRenaming] = useState(false);
   const [renameOpen, setRenameOpen] = useState(false);
-  const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const c = agent.connection;
@@ -152,13 +139,8 @@ export function AgentCard({
 
   const doDisconnect = async (): Promise<void> => {
     setError(null);
-    setNotice(null);
     const res = await disconnect(agent.id);
-    if (!res.ok) {
-      setError(failureCopyAndUnlock(res).copy);
-    } else if (res.remoteRevoke === 'pending') {
-      setNotice('Revoking on the Bridge — cyboflow keeps retrying.');
-    }
+    if (!res.ok) setError(failureCopyAndUnlock(res).copy);
   };
 
   const doArchive = async (): Promise<void> => {
@@ -272,11 +254,6 @@ export function AgentCard({
         </Button>
       </div>
 
-      {notice !== null && (
-        <p role="status" className="text-[11px] text-text-secondary">
-          {notice}
-        </p>
-      )}
       {error !== null && (
         <p role="alert" className="text-[11px] text-status-error">
           {error}

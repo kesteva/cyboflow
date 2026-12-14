@@ -128,8 +128,6 @@ const FIXED_COPY: Partial<Record<PersistentAgentsErrorCode, string>> = {
 
 /** Codes whose copy is the server/connector message verbatim. */
 const VERBATIM: ReadonlySet<PersistentAgentsErrorCode> = new Set<PersistentAgentsErrorCode>([
-  'swap_in_progress',
-  'no_swap_in_progress',
   'connector_unavailable',
   'connector_disabled',
   'other_account',

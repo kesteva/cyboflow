@@ -532,6 +532,11 @@ export class FakeThreadsRelay {
     return id;
   }
 
+  /** A relay connection another double minted (the protocol-1 relay double's POST /connections), known here too. */
+  knowConnection(connectionId: string, transport: RelayTransport = 'relay-mcp'): void {
+    if (!this.s.connections.has(connectionId)) this.s.connections.set(connectionId, { connectionId, active: true, agentId: null, transport });
+  }
+
   /**
    * The protocol-1 revoke of a connection (POST /bridge/v1/connections/:id/revoke), as the machine that created
    * it calls it: an unbound connection (one never registered, or registered but not yet bound) is revoked; a

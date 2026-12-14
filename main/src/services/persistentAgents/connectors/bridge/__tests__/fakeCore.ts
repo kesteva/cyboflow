@@ -23,7 +23,6 @@ import type {
   ConnectOutcome,
   InboundBatch,
   InboundMessage,
-  RepairOutcome,
 } from '../../../connectorContract';
 import type { BridgeConnector } from '../bridgeConnector';
 import { BRIDGE_DEFINITION } from '../descriptor';
@@ -271,15 +270,6 @@ export class FakeCore implements ConnectorWiringContext {
     }
     this.trace.push(`apply:${inserted}${fenced ? ':fenced' : ''}`);
     return { inserted, fenced };
-  }
-
-  applyRepair(connectionId: string, outcome: RepairOutcome): void {
-    const r = this.row(connectionId);
-    if (outcome.inboundCursor !== undefined) r.inboundCursor = outcome.inboundCursor;
-    if (outcome.relayEpoch !== undefined) r.relayEpoch = outcome.relayEpoch;
-    if (outcome.remotePatch) r.remote = { ...r.remote, ...outcome.remotePatch };
-    r.state = 'pending';
-    delete r.observed['round-trip'];
   }
 
   /** The pump loop: pull → apply (one transaction) → acknowledge AFTER commit; loop while hasMore (≤ maxPages). */

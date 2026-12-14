@@ -34,14 +34,12 @@ import type {
   OutboundMessage,
   ReconcileItem,
   ReconcileResult,
-  RepairOutcome,
   SendReceipt,
   VerifyOutcome,
 } from '../../connectorContract';
 import { ConnectorError } from '../../connectorErrors';
 import {
   bridgeRemoteMatchesAccount,
-  encodeBridgeCursor,
   parseBridgeCursor,
   parseBridgeRemote,
   samePairedClient,
@@ -58,7 +56,6 @@ import {
   BRIDGE_LINK_RE,
   BRIDGE_MAX_LINK_CHARS,
   BRIDGE_MAX_LINKS,
-  BRIDGE_PROBE_TEXT,
   CONNECT_INIT_FAILED_RETRIES,
   RELAY_BUDGET_CAPACITY,
   RELAY_BUDGET_REFILL_PER_MIN,
@@ -421,14 +418,7 @@ export class BridgeConnector implements AgentConnector {
       this.deps.logger.debug('[bridge] pairedClient dropped (invalid redirect host)', { relay: remote.relayConnectionId.slice(0, 10) });
     }
     const merged: ConnectionHandle = { ...h, remote: { ...h.remote, pairedClient } };
-    const facts = this.describeFacts(merged);
-    const needsProbe = h.state !== 'verified'
-      && (remote.transport === 'relay-http' || pairedClient !== null);
-    return {
-      facts,
-      ...(remotePatch ? { remotePatch } : {}),
-      ...(needsProbe ? { probe: { body: BRIDGE_PROBE_TEXT } } : {}),
-    };
+    return { facts: this.describeFacts(merged), ...(remotePatch ? { remotePatch } : {}) };
   }
 
   private async reportGone(connectionId: string, reason: BridgeGoneReason): Promise<void> {
@@ -560,7 +550,7 @@ export class BridgeConnector implements AgentConnector {
     return results;
   }
 
-  // ---- disconnect / repair ----------------------------------------------------------------------
+  // ---- disconnect / pairing ----------------------------------------------------------------------
 
   async disconnect(h: ConnectionHandle, o: ConnectorCallOptions): Promise<void> {
     const remote = this.ensureCallable(h);
@@ -597,38 +587,6 @@ export class BridgeConnector implements AgentConnector {
         }
       }
       throw revokePending(lastPendingMs ?? REVOKE_DEFAULT_RETRY_MS);
-    });
-  }
-
-  async repairPairing(h: ConnectionHandle, o: ConnectorCallOptions): Promise<RepairOutcome> {
-    const remote = this.ensureCallable(h);
-    const relayId = remote.relayConnectionId;
-    return this.withLock(relayId, o.signal, async () => {
-      let res;
-      try {
-        res = await this.deps.relay.repair(relayId, { signal: o.signal });
-      } catch (e) {
-        throw toConnectorError(e, 'repair');
-      }
-      if (remote.transport === 'relay-http' && (typeof res.token !== 'string' || res.token === '')) {
-        this.deps.captureSeamError('connector-verify', new Error('Bridge relay-http repair returned no token'), {
-          connectorId: 'bridge', relayCode: 'missing_token',
-        });
-        throw new ConnectorError('permanent', 'Bridge repair failed (missing_token)', { code: 'missing_token' });
-      }
-      const issuedAt = this.now();
-      const pairing = this.pairingPayload(h.connectionId, remote, issuedAt, res.pairingCode, res.token ?? null, h.agentHandle);
-      return {
-        pairing,
-        remotePatch: {
-          pairedClient: null,
-          pairCalledAt: null,
-          firstPickupAt: null,
-          pairingIssuedAt: new Date(issuedAt).toISOString(),
-        },
-        relayEpoch: res.epoch,
-        inboundCursor: encodeBridgeCursor({ epoch: res.epoch, seq: 0 }),
-      };
     });
   }
 

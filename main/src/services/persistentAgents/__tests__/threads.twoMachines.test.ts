@@ -7,7 +7,7 @@
  * content in its mailbox. A registers the agent, settles the ambiguous send with the protocol-1 reconcile, binds
  * the connection (the double imports the mailbox), sends the queued post under its old id, and shows every
  * message exactly once. Machine B adopts the agent from the directory and shows the same home thread. A receipt
- * reaches both. Probe, repair and replace work from either machine, each seeing the other's change.
+ * reaches both. Probe, repair, disconnect and reconnect work from either machine, each seeing the other's change.
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
@@ -22,10 +22,8 @@ import { FakeThreadsRelay } from '../connectors/bridge/__tests__/fakeThreadsRela
 import { checked } from '../threads/__tests__/threadsHarness';
 import type { ReconcileItem, ReconcileResult } from '../connectorContract';
 import { THREADS_CUTOVER_MIGRATION, THREADS_MIGRATIONS, readThreadsMigration } from './threadsFixtures';
-import { createFakeConnector, emptyBatch, makeLogger, type FakeConnector } from './fakeConnector';
-import { mapInboundPage } from '../connectors/bridge/inboundMapper';
+import { createFakeConnector, makeLogger, type FakeConnector } from './fakeConnector';
 import { FEED_DISABLED_RECHECK_MS } from '../threads/threadFeed';
-import type { InboundPage, RelayEnvelope } from '../../../../../shared/types/relayProtocol';
 
 const AGENT = 'aaaaaaaa-1111-4222-8333-444444444444';
 const MIN = 60_000;
@@ -113,29 +111,6 @@ function seedPreCutover(relay: FakeThreadsRelay, relayConnectionId: string): (ra
     msg.run('amb-1', AGENT, 'out', 'user', 'maybe sent', null, 'in_flight', at(40), at(40));
     msg.run('q-1', AGENT, 'out', 'user', 'queued one', null, 'queued', at(30), at(30));
   };
-}
-
-/**
- * A protocol-1 inbound page of what a connection's mailbox holds in the double, as the relay serves it to the desktop:
- * a pickup receipt for every outbound envelope the vendor picked up, then the vendor's messages.
- */
-function v1Page(relay: FakeThreadsRelay, connectionId: string): InboundPage {
-  const box = relay.v1Mailbox(connectionId);
-  const items: RelayEnvelope[] = [];
-  const iso = (ms: number | undefined): string => new Date(ms ?? relay.nowMs).toISOString();
-  for (const e of box.outbound.filter((x) => x.pickedUp)) {
-    items.push({
-      id: `rcpt:${e.id}:picked_up`, connectionId, direction: 'in', kind: 'receipt', body: '', links: [], relaySeq: items.length + 1,
-      createdAt: iso(e.createdAt), pickedUpAt: null, receipt: { refId: e.id, event: 'picked_up', at: iso(e.createdAt) },
-    });
-  }
-  for (const e of box.inbound) {
-    items.push({
-      id: e.id, connectionId, direction: 'in', kind: 'text', body: e.body, links: e.links ?? [], relaySeq: items.length + 1,
-      createdAt: iso(e.createdAt), pickedUpAt: null,
-    });
-  }
-  return { epoch: 1, items, head: items.length };
 }
 
 /** The message bodies of a thread (records and posts; system records left out), in display order. */
@@ -327,50 +302,20 @@ describe('two machines, one account: the cut-over and parity of the home thread'
     expect(generation(a)).toBe(2);
     expect(generation(b)).toBe(2);
 
-    // Replace from B: a new connection created on B, verified by its own mailbox, installed through the directory.
+    // Disconnect from B, then Reconnect from B: a new connection created on B replaces the revoked one at once,
+    // without waiting for any verification.
+    await b.comp.service.disconnect({ agentId: AGENT });
+    await settle(a);
+    expect(a.raw.prepare('SELECT state FROM persistent_agent_connections WHERE id = ?').get('conn-a')).toEqual({ state: 'revoked' });
     const replacement = relay.createConnection();
     b.fake.script.pushConnect({
       remoteId: replacement,
       remote: { v: 1, origin: relay.origin, accountId: relay.accountId, relayConnectionId: replacement, transport: 'relay-mcp' },
       transport: 'relay-mcp', inboundCursor: null, relayEpoch: 1, pairing: null, facts: [],
     });
-    // B reads the replacement's protocol-1 mailbox (not bound yet) through the real inbound mapping, so the
-    // round-trip evidence comes from what the mailbox holds: a pickup of B's probe, then the agent's reply.
-    b.fake.connector.pull = async (h, cursor) => (h.remoteId === replacement
-      ? mapInboundPage({
-        page: v1Page(relay, replacement), requested: { epoch: 1, seq: 0 }, nowMs: relay.nowMs,
-        remote: {
-          v: 1, origin: relay.origin, accountId: relay.accountId, relayConnectionId: replacement, transport: 'relay-mcp',
-          label: null, mcpUrl: 'https://relay.example.test/mcp/r', httpBase: 'https://relay.example.test/http/r',
-          pairingIssuedAt: null, pairedClient: null, pairCalledAt: null, firstInboundAt: null, firstPickupAt: null,
-          relayState: 'active',
-        },
-      }).batch
-      : emptyBatch({ nextCursor: cursor }));
     const sw = await b.comp.service.switchConnection({ agentId: AGENT, connection: { kind: 'bridge', connectorId: 'bridge', transport: 'relay-mcp' } });
-    // Nothing verifies it yet: no probe was sent, so there is no pickup.
-    expect(b.raw.prepare('SELECT state, is_current FROM persistent_agent_connections WHERE id = ?').get(sw.connectionId))
-      .toEqual({ state: 'pending', is_current: 0 });
-    // Verify on B: the connection is not bound, so the probe goes to its own mailbox over protocol 1.
-    b.fake.script.pushVerify({ facts: [], probe: { body: 'Please reply with lantern.' } });
-    b.fake.script.pushReconcile(async (): Promise<ReconcileResult[]> => {
-      const items = b.fake.calls.filter((c) => c.method === 'reconcile').at(-1)?.args[0] as ReconcileItem[];
-      for (const i of items) relay.v1Outbound(replacement, { id: i.messageId, body: i.body });
-      return items.map((i) => ({ messageId: i.messageId, outcome: 'found', receipt: { state: 'on_bridge', acceptedAt: new Date(relay.nowMs).toISOString() } }));
-    });
-    expect((await b.comp.service.verify({ connectionId: sw.connectionId })).probeQueued).toBe(true);
-    const probe = relay.v1Mailbox(replacement).outbound;
-    expect(probe).toEqual([expect.objectContaining({ body: 'Please reply with lantern.' })]);
-    expect(probe[0].id.startsWith('probe:')).toBe(true);
-    // The vendor picks the probe up and replies.
-    relay.v1Outbound(replacement, { ...probe[0], pickedUp: true });
-    relay.advance(1_000);
-    relay.v1Inbound(replacement, { id: 'env-lantern', body: 'lantern' });
-    // Another verify reads the mailbox (no second probe inside the window): pickup + reply = round trip.
-    expect((await b.comp.service.verify({ connectionId: sw.connectionId })).probeQueued).toBe(false);
-    expect(relay.v1Mailbox(replacement).outbound).toHaveLength(1);
-    await vi.waitFor(() => expect(b.raw.prepare('SELECT is_current FROM persistent_agent_connections WHERE id = ?').get(sw.connectionId))
-      .toEqual({ is_current: 1 }), { timeout: 5_000 });
+    expect(b.raw.prepare('SELECT state, is_current, swap_state FROM persistent_agent_connections WHERE id = ?').get(sw.connectionId))
+      .toEqual({ state: 'pending', is_current: 1, swap_state: null });
     expect(relay.connectionInfo(replacement)).toMatchObject({ active: true, agentId: AGENT });
     await settle(a);
     // A follows: its own connection is retired, the agent is connected through B's connection (a mirror on A).
@@ -378,7 +323,7 @@ describe('two machines, one account: the cut-over and parity of the home thread'
       .toEqual({ is_current: 0, state: 'revoked' });
     const aConn = a.comp.service.listAgents({ includeArchived: false })[0].connection;
     expect(aConn?.id).not.toBe('conn-a');
-    expect(generation(a)).toBe(3);
+    expect(generation(a)).toBe(4);
     // And a probe works from A on the connection it only mirrors.
     if (!aConn) throw new Error('A has no current connection');
     expect((await a.comp.service.verify({ connectionId: aConn.id })).probeQueued).toBe(true);

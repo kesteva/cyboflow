@@ -151,7 +151,7 @@ describe('failureCopy', () => {
     expect(failureCopy({ error, message: 'server text that must not leak' }).copy).toBe(copy);
   });
 
-  it.each(['swap_in_progress', 'no_swap_in_progress', 'connector_unavailable', 'connector_disabled', 'other_account', 'upgrade_required', 'conflict'] as const)(
+  it.each(['connector_unavailable', 'connector_disabled', 'other_account', 'upgrade_required', 'conflict'] as const)(
     '%s shows the message verbatim',
     (error) => {
       expect(failureCopy({ error, message: 'Exact words.' }).copy).toBe('Exact words.');

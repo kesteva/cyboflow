@@ -109,12 +109,6 @@ export type VendorCredentialVendor = (typeof VENDOR_CREDENTIAL_VENDORS)[number];
 export const VENDOR_CREDENTIAL_STATES = ['ok', 'auth_failed', 'revoked', 'undecryptable'] as const;
 export type VendorCredentialState = (typeof VENDOR_CREDENTIAL_STATES)[number];
 
-/** Persisted on the NEW connection while a swap is in progress; NULL otherwise. */
-export const SWAP_STATES = [
-  'connecting', 'awaiting_verify', 'fencing', 'reconciling', 'revoking_remote', 'activating',
-] as const;
-export type SwapState = (typeof SWAP_STATES)[number];
-
 export const REMOTE_REVOKE_STATES = ['pending', 'done', 'gave_up'] as const;
 export type RemoteRevokeState = (typeof REMOTE_REVOKE_STATES)[number];
 
@@ -154,7 +148,7 @@ export type ConnectorErrorKind = (typeof CONNECTOR_ERROR_KINDS)[number];
 /** Codes a persistentAgents mutation failure carries (see toPersistentAgentsFailure in the router). */
 export const PERSISTENT_AGENTS_ERROR_CODES = [
   'feature_disabled', 'not_found', 'invalid_input', 'too_large', 'handle_taken',
-  'swap_in_progress', 'no_swap_in_progress', 'no_connection', 'connection_revoked', 'agent_archived',
+  'no_connection', 'connection_revoked', 'agent_archived',
   'control_not_supported', 'pairing_not_supported', 'connector_unavailable', 'connector_disabled',
   'not_signed_in', 'cloud_locked', 'device_revoked', 'other_account', 'not_entitled', 'upgrade_required',
   'rate_limited', 'service_unavailable', 'connection_limit', 'connection_gone', 'conflict',
@@ -175,8 +169,6 @@ export const PERSISTENT_AGENTS_ERROR_NAMES = {
   connectorUnavailable: 'ConnectorUnavailableError',
   controlNotSupported: 'ControlNotSupportedError',
   agentNotSendable: 'AgentNotSendableError',
-  swapInProgress: 'SwapInProgressError',
-  noSwapInProgress: 'NoSwapInProgressError',
   invalidInput: 'InvalidAgentInputError',
   handleTaken: 'HandleTakenError',
   pairingNotSupported: 'PairingNotSupportedError',
@@ -429,12 +421,6 @@ export interface ConnectionView {
   credential: { id: string; label: string; fingerprint: string; state: VendorCredentialState } | null;
   /** Non-secret Bridge endpoints for display/copy (never the token). */
   endpoints: { mcpUrl: string | null; httpBase: string | null } | null;
-  /**
-   * Another computer of the account made this connection; this one only mirrors what the account reports. Pairing
-   * details, Reconnect, Disconnect and verify still work from here (they are account operations); Stop does not
-   * (no vendor control goes through the account), so it is not offered.
-   */
-  mirrored: boolean;
   pairedClient: PairedClientView | null;
   /** Live: `connector.describeFacts(handle)` when the connector implements it (the Bridge does), else the
    *  facts stored by the last connect/verify (`verify_json`), else []. Ordered; render top to bottom. */
@@ -453,15 +439,6 @@ export interface RetiredConnectionView {
 /** A failing remote revoke is surfaced to the user after this many attempts. */
 export const REVOKE_SURFACE_AFTER = 3;
 
-export interface PendingSwitchView {
-  connectionId: string;
-  swapState: SwapState;
-  startedAt: string;
-  /** Why the switch waits, in the user's words (null: waiting for the new connection to verify, or nothing). */
-  waiting: string | null;
-  connection: ConnectionView;
-}
-
 export interface AgentView {
   id: string;
   handle: string;
@@ -475,8 +452,6 @@ export interface AgentView {
   /** The current connection. After Disconnect it is still present with state 'revoked'; null only in the
    *  defensive abortConnectionCreate branch. */
   connection: ConnectionView | null;
-  pendingSwitch: PendingSwitchView | null;
-  lastSwitchError: string | null;
   /** Non-current connections with remote_revoke_state 'gave_up', or 'pending' with
    *  remote_revoke_attempts >= REVOKE_SURFACE_AFTER; oldest first. [] normally. */
   retiredConnections: RetiredConnectionView[];
@@ -885,8 +860,6 @@ export type VerifyResult = PersistentAgentsResult<VerifyView>;
 export type RepairPairingResult = PersistentAgentsResult<{ pairing: PairingPayload }>;
 export type DisconnectResult = PersistentAgentsResult<{
   connectionId: string;
-  /** 'pending' = remote revoke not confirmed yet; the core keeps retrying. */
-  remoteRevoke: 'done' | 'pending';
   /** Set only when this was the credential's last live reference ("Also forget this key"). */
   offerForgetCredentialId: string | null;
 }>;

@@ -10,7 +10,7 @@ let h: Harness;
 afterEach(() => { h?.raw.close(); });
 
 async function connectNative(fake: FakeConnector, secret = SECRET): Promise<{ agentId: string; connectionId: string; credentialId: string }> {
-  const r = await h.connections.connect({
+  const r = await h.connect({
     agent: { displayName: 'Cma', vendor: 'anthropic-cma' },
     connection: { kind: 'native', connectorId: fake.registration.definition.id, credential: { mode: 'new', label: 'Work key', secret }, remote: {} },
   });

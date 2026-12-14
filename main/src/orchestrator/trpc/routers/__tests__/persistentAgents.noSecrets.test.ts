@@ -5,7 +5,8 @@
  *
  * A vendor key added through addCredential never appears in ANY response or change event. A Bridge
  * one-time token and its instruction brief appear ONLY in the responses of connect / switchConnection /
- * repairPairing — never in getPairing, listAgents, getThread, listCredentials or any other procedure.
+ * repairPairing — never in getPairing, listAgents, getThread, listCredentials or any other procedure. The account
+ * directory is the in-memory thread store double.
  */
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 import { EventEmitter } from 'node:events';
@@ -22,7 +23,8 @@ import {
   type PersistentAgentsComposition,
   type PersistentAgentsCompositionDeps,
 } from '../../../../persistentAgentsComposition';
-import type { ConnectOutcome, ConnectRequest, RepairOutcome } from '../../../../services/persistentAgents/connectorContract';
+import type { ConnectOutcome, ConnectRequest } from '../../../../services/persistentAgents/connectorContract';
+import { FakeThreadsRelay } from '../../../../services/persistentAgents/connectors/bridge/__tests__/fakeThreadsRelay';
 import {
   createFakeConnector,
   makeLogger,
@@ -34,8 +36,7 @@ const SECRET = 'sk-ant-TEST-SECRET-123456';
 const ROTATED_SECRET = 'sk-ant-TEST-ROTATED-654321';
 const CONNECT_TOKEN = 'cbh_TESTTOKEN';
 const SWITCH_TOKEN = 'cbh_TESTTOKEN_SWITCH';
-const REPAIR_TOKEN = 'cbh_TESTTOKEN_REPAIR';
-const ALL_TOKENS = [CONNECT_TOKEN, SWITCH_TOKEN, REPAIR_TOKEN];
+const ALL_TOKENS = [CONNECT_TOKEN, SWITCH_TOKEN];
 const COLD_ROUTER_IMPORT_TIMEOUT_MS = 30_000;
 
 class FakeConfig extends EventEmitter {
@@ -50,13 +51,17 @@ function brief(token: string, httpBase: string): string {
   return `POST your replies to ${httpBase} with the header Authorization: Bearer ${token}`;
 }
 
-/** A relay-http connect outcome carrying a one-time token + a brief that contains it. */
+/** A relay-http connect outcome (a connection the directory double knows) carrying a one-time token + its brief. */
 function httpOutcome(fake: FakeConnector, token: string, n: number): ConnectOutcome {
   const req = fake.calls.at(-1)?.args[0] as ConnectRequest;
   const httpBase = `https://relay.example.test/http/remote-http-${n}`;
+  const relayConnectionId = relay.createConnection('relay-http');
   return {
-    remoteId: `remote-http-${n}`,
-    remote: { httpBase, mcpUrl: `https://relay.example.test/mcp/remote-http-${n}`, label: 'x' },
+    remoteId: relayConnectionId,
+    remote: {
+      v: 1, origin: relay.origin, accountId: relay.accountId, relayConnectionId, transport: 'relay-http', label: 'x',
+      httpBase, mcpUrl: `https://relay.example.test/mcp/remote-http-${n}`,
+    },
     transport: 'relay-http',
     inboundCursor: null,
     relayEpoch: 1,
@@ -76,6 +81,7 @@ function httpOutcome(fake: FakeConnector, token: string, n: number): ConnectOutc
 }
 
 let raw: Database.Database;
+let relay: FakeThreadsRelay;
 let comp: PersistentAgentsComposition;
 let bridge: FakeConnector;
 let native: FakeConnector;
@@ -91,6 +97,8 @@ function pa() {
 beforeEach(() => {
   const t = makeTestDb();
   raw = t.raw;
+  relay = new FakeThreadsRelay({ nowMs: Date.now() });
+  const device = relay.device({ deviceId: 'dev_nosecrets' });
   bridge = createFakeConnector({ kind: 'bridge' });
   native = createFakeConnector({ kind: 'native' });
   logger = makeLogger();
@@ -108,7 +116,7 @@ beforeEach(() => {
     wireConnectors: (ctx) => {
       ctx.register(bridge.registration);
       ctx.register(native.registration);
-      return { start() {}, stop() {} };
+      return { start() {}, stop() {}, threads: device };
     },
   };
   comp = composePersistentAgents(deps);
@@ -180,38 +188,29 @@ describe('cyboflow.persistentAgents: secrets never appear', () => {
 
     // Thread traffic
     clean.push(['send', await api.send({ agentId: bridgeAgentId, text: 'hello agent' })]);
-    bridge.script.pushVerify({ facts: [{ key: 'token-issued', label: 'Token issued', at: null, status: 'done' }] });
-    clean.push(['verify', await api.verify({ connectionId: bridgeConnectionId })]);
+    const verified = await api.verify({ connectionId: bridgeConnectionId });
+    expect(verified.ok).toBe(true);
+    clean.push(['verify', verified]);
     clean.push(['getThread', await api.getThread({ agentId: bridgeAgentId })]);
     clean.push(['getThread(native)', await api.getThread({ agentId: nativeConnected.agentId })]);
     clean.push(['markRead', await api.markRead({ agentId: bridgeAgentId })]);
     clean.push(['getActivity', await api.getActivity({ agentId: bridgeAgentId })]);
     clean.push(['getUsage', await api.getUsage({ agentId: bridgeAgentId })]);
 
-    // repairPairing: a NEW token, returned once
-    const repairOutcome = (): RepairOutcome => {
-      const httpBase = 'https://relay.example.test/http/remote-http-1';
-      return {
-        pairing: {
-          kind: 'bridge', connectionId: bridgeConnectionId, transport: 'relay-http',
-          mcpUrl: 'https://relay.example.test/mcp/remote-http-1', httpBase,
-          pairingCode: null, pairingExpiresAt: null,
-          oneTimeToken: REPAIR_TOKEN, instructionBrief: brief(REPAIR_TOKEN, httpBase),
-        },
-        remotePatch: { pairedClient: null },
-        relayEpoch: 2,
-        inboundCursor: 'bridge:v1:2:0',
-      };
-    };
-    bridge.script.pushRepair(repairOutcome());
+    // repairPairing: a NEW token from the account directory, returned once
     const repaired = await api.repairPairing({ connectionId: bridgeConnectionId });
     expect(repaired.ok).toBe(true);
     if (!repaired.ok) throw new Error(repaired.message);
-    expect(repaired.pairing.oneTimeToken).toBe(REPAIR_TOKEN);
+    const repairToken = repaired.pairing.oneTimeToken;
+    expect(repairToken).toMatch(/^cbh_/);
+    expect(repaired.pairing.instructionBrief).toContain(repairToken);
     tokenBearing.push(['repairPairing', repaired]);
     clean.push(['getPairing(after repair)', await api.getPairing({ connectionId: bridgeConnectionId })]);
 
-    // switchConnection: another token, returned once
+    // switchConnection (Reconnect, of a revoked connection): another token, returned once
+    const disconnected = await api.disconnect({ agentId: bridgeAgentId });
+    expect(disconnected.ok).toBe(true);
+    clean.push(['disconnect(bridge)', disconnected]);
     bridge.script.pushConnect(async () => httpOutcome(bridge, SWITCH_TOKEN, 2));
     const switched = await api.switchConnection({
       agentId: bridgeAgentId,
@@ -224,7 +223,6 @@ describe('cyboflow.persistentAgents: secrets never appear', () => {
     clean.push(['getPairing(switch)', await api.getPairing({ connectionId: switched.connectionId })]);
     clean.push(['listAgents(after switch)', await api.listAgents()]);
     clean.push(['getThread(after switch)', await api.getThread({ agentId: bridgeAgentId })]);
-    clean.push(['cancelSwitch', await api.cancelSwitch({ agentId: bridgeAgentId })]);
 
     // Key lifecycle
     const rotated = await api.rotateCredential({ id: credentialId, secret: ROTATED_SECRET });

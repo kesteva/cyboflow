@@ -47,7 +47,7 @@ export type ConnectDialogState =
       transport: BridgeTransport;
       /** null in resume mode until "Get a pairing code". */
       pairing: PairingPayloadT | null;
-      busy: 'repair' | 'verify' | 'cancel' | null;
+      busy: 'repair' | 'verify' | null;
       error: { code: string; message: string } | null;
       mode: PairingMode;
     };
@@ -68,7 +68,7 @@ export type ConnectDialogAction =
       mode?: PairingMode;
     }
   | { type: 'reconnect'; agentId: string; vendor: PersistentAgentVendor; displayName: string; transport: BridgeTransport }
-  | { type: 'busy'; busy: 'repair' | 'verify' | 'cancel' | null }
+  | { type: 'busy'; busy: 'repair' | 'verify' | null }
   | { type: 'repaired'; connectionId: string; pairing: PairingPayloadT }
   | { type: 'pairingFailed'; code: string; message: string }
   | { type: 'reset' };
@@ -215,7 +215,7 @@ export function bridgeSetupGate(args: {
 export interface ConnectAgentDialogProps {
   isOpen: boolean;
   onClose: () => void;
-  /** Resume mode: open at the pairing step for an existing agent with a pending Bridge connection. */
+  /** Resume mode: open at the pairing step for an existing agent's Bridge connection. */
   resumeAgentId?: string | null;
   /** Reconnect mode: pair a NEW Bridge connection for this agent (it keeps its name, handle and thread). */
   reconnectAgentId?: string | null;
@@ -267,7 +267,6 @@ export function ConnectAgentDialog({
   const loadConnectors = usePersistentAgentsStore((s) => s.loadConnectors);
   const connect = usePersistentAgentsStore((s) => s.connect);
   const switchConnection = usePersistentAgentsStore((s) => s.switchConnection);
-  const cancelSwitch = usePersistentAgentsStore((s) => s.cancelSwitch);
   const repairPairing = usePersistentAgentsStore((s) => s.repairPairing);
   const verify = usePersistentAgentsStore((s) => s.verify);
   const getPairing = usePersistentAgentsStore((s) => s.getPairing);
@@ -300,8 +299,7 @@ export function ConnectAgentDialog({
       }
     } else if (resumeAgentId !== null) {
       const agent = all.find((x) => x.id === resumeAgentId);
-      const switching = agent?.pendingSwitch?.connection.kind === 'bridge';
-      const conn = switching ? agent?.pendingSwitch?.connection : agent?.connection;
+      const conn = agent?.connection;
       if (agent === undefined || conn === undefined || conn === null || conn.kind !== 'bridge') {
         onClose();
       } else {
@@ -311,7 +309,6 @@ export function ConnectAgentDialog({
           connectionId: conn.id,
           vendor: agent.vendor,
           transport: bridgeTransportFor(conn.transport, agent.vendor),
-          mode: switching ? 'reconnect' : 'connect',
         });
         void getPairing(conn.id).then((p) => {
           if (cancelled || p === null || p.pairingCode === null || p.pairingExpiresAt === null) return;
@@ -361,32 +358,10 @@ export function ConnectAgentDialog({
     if (state.reconnectAgentId !== null) {
       const agentId = state.reconnectAgentId;
       const res = await switchConnection(agentId, { kind: 'bridge', connectorId: 'bridge', transport: state.transport });
-      if (res.ok && res.pairing !== null) {
-        dispatch({ type: 'connected', agentId, connectionId: res.connectionId, pairing: res.pairing, mode: 'reconnect' });
-        return;
-      }
-      if (!res.ok && res.error === 'swap_in_progress') {
-        const agent = usePersistentAgentsStore.getState().agents.find((x) => x.id === agentId);
-        const pending = agent?.pendingSwitch ?? null;
-        if (agent !== undefined && pending !== null && pending.connection.kind === 'bridge') {
-          dispatch({
-            type: 'resume',
-            agentId,
-            connectionId: pending.connectionId,
-            vendor: agent.vendor,
-            transport: bridgeTransportFor(pending.connection.transport, agent.vendor),
-            mode: 'reconnect',
-          });
-          void getPairing(pending.connectionId).then((p) => {
-            if (p !== null && p.pairingCode !== null && p.pairingExpiresAt !== null && pairingRemainingMs(p.pairingExpiresAt, Date.now()) > 0) {
-              dispatch({ type: 'repaired', connectionId: pending.connectionId, pairing: p });
-            }
-          });
-          return;
-        }
-      }
       if (res.ok) {
-        dispatch({ type: 'submitFailed', code: 'unknown', message: 'Something went wrong. Try again.' });
+        // A reconnect is finished when this answers: the new connection is the agent's. Without a pairing payload
+        // (its setup did not finish here), the card offers a new pairing code.
+        dispatch({ type: 'connected', agentId, connectionId: res.connectionId, pairing: res.pairing, mode: 'reconnect' });
         return;
       }
       const fc = handleFailure(res);
@@ -398,12 +373,10 @@ export function ConnectAgentDialog({
       agent: { displayName: state.displayName.trim(), vendor: state.vendor, handle: state.handle },
       connection: { kind: 'bridge', connectorId: 'bridge', transport: state.transport },
     });
-    if (res.ok && res.pairing !== null) {
-      dispatch({ type: 'connected', agentId: res.agentId, connectionId: res.connectionId, pairing: res.pairing });
-      return;
-    }
     if (res.ok) {
-      dispatch({ type: 'submitFailed', code: 'unknown', message: 'Something went wrong. Try again.' });
+      // Without a pairing payload (the agent is in the account but its setup did not finish here), the card offers a
+      // new pairing code.
+      dispatch({ type: 'connected', agentId: res.agentId, connectionId: res.connectionId, pairing: res.pairing });
       return;
     }
     const fc = handleFailure(res);
@@ -424,14 +397,6 @@ export function ConnectAgentDialog({
     dispatch({ type: 'busy', busy: 'verify' });
     const res = await verify(state.connectionId);
     if (res.ok) dispatch({ type: 'busy', busy: null });
-    else dispatch({ type: 'pairingFailed', code: res.error, message: handleFailure(res).copy });
-  };
-
-  const cancelReconnect = async (): Promise<void> => {
-    if (state.step !== 'pairing') return;
-    dispatch({ type: 'busy', busy: 'cancel' });
-    const res = await cancelSwitch(state.agentId);
-    if (res.ok) onClose();
     else dispatch({ type: 'pairingFailed', code: res.error, message: handleFailure(res).copy });
   };
 
@@ -471,16 +436,13 @@ export function ConnectAgentDialog({
           {state.step === 'pairing' && (
             <BridgePairingCard
               agent={pairingAgent}
-              connectionId={state.connectionId}
               vendor={state.vendor}
               transport={state.transport}
-              mode={state.mode}
               pairing={state.pairing}
               busy={state.busy}
               error={state.error}
               onNewCode={() => void newCode()}
               onSendTestMessage={() => void sendTest()}
-              onCancelReconnect={() => void cancelReconnect()}
             />
           )}
         </ModalBody>

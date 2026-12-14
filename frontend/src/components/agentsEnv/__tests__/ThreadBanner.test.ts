@@ -35,21 +35,6 @@ describe('selectThreadBanner', () => {
     expect(pick({ state: 'revoked', kind: 'native' })?.action).toBeNull();
   });
 
-  it('2b: revoked with a reconnect already in flight offers no second Reconnect', () => {
-    const banner = selectThreadBanner({
-      agent: makeAgent({
-        connection: makeConnection({ state: 'revoked' }),
-        pendingSwitch: {
-          connectionId: 'c2', swapState: 'awaiting_verify', startedAt: '2026-10-07T10:00:00.000Z', waiting: null,
-          connection: makeConnection({ id: 'c2', state: 'pending' }),
-        },
-      }),
-      bridgeDisabled: false,
-      now: NOW,
-    });
-    expect(banner).toMatchObject({ kind: 'revoked', tone: 'error', action: null });
-  });
-
   it('3: auth failed', () => {
     expect(pick({ state: 'auth_failed' })).toEqual({
       kind: 'auth_failed',

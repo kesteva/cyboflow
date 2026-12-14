@@ -26,7 +26,6 @@
  *   connect               : mutation     -> ConnectMutationResult    (may carry the one-time pairing secret)
  *   verify                : mutation     -> VerifyResult
  *   switchConnection      : mutation     -> ConnectMutationResult    (may carry the one-time pairing secret)
- *   cancelSwitch          : mutation     -> OkResult
  *   disconnect            : mutation     -> DisconnectResult
  *   archiveAgent          : mutation     -> OkResult
  *   renameAgent           : mutation     -> OkResult                 (name and/or handle; a refusal names its field)
@@ -302,10 +301,6 @@ export function toPersistentAgentsFailure(err: unknown): PersistentAgentsFailure
         : 'no_connection';
       return fail(code, errMessage(err, "This agent can't receive messages."));
     }
-    case N.swapInProgress:
-      return fail('swap_in_progress', errMessage(err, 'A reconnect is already in progress.'));
-    case N.noSwapInProgress:
-      return fail('no_swap_in_progress', errMessage(err, 'There is no reconnect to cancel.'));
     case N.invalidInput: {
       const reason = field<unknown>(err, 'reason');
       const f = field<unknown>(err, 'field');
@@ -605,13 +600,6 @@ export const persistentAgentsRouter = router({
   switchConnection: protectedProcedure
     .input(z.object({ agentId: id, connection: connectionInput }).strict())
     .mutation(({ input }): Promise<ConnectMutationResult> => run((f) => f.switchConnection(input))),
-
-  cancelSwitch: protectedProcedure
-    .input(z.object({ agentId: id }).strict())
-    .mutation(({ input }): Promise<OkResult> => run(async (f) => {
-      await f.cancelSwitch(input);
-      return EMPTY;
-    })),
 
   disconnect: protectedProcedure
     .input(z.object({ agentId: id }).strict())

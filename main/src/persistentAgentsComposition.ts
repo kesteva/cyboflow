@@ -26,7 +26,7 @@ import {
   setPersistentAgentsFacade,
 } from './orchestrator/persistentAgentsBridge';
 import { PersistentAgentStore } from './orchestrator/persistentAgents/persistentAgentStore';
-import { isDirectoryAgent, toConnectionHandle, type ConnectionRow } from './orchestrator/persistentAgents/rows';
+import { toConnectionHandle, type ConnectionRow } from './orchestrator/persistentAgents/rows';
 import type { PersistentAgentsChangedEvent } from '../../shared/types/persistentAgents';
 import { captureSeamError as defaultCaptureSeamError } from './services/telemetry';
 import { decryptSecret, encryptSecret } from './services/secrets/safeStorageSecret';
@@ -56,7 +56,7 @@ import { errorName } from './services/persistentAgents/threads/threadsWork';
 export const RETENTION_FIRST_SWEEP_MS = 60_000;
 export const RETENTION_SWEEP_INTERVAL_MS = 24 * 3_600_000;
 export const EVENT_RETENTION_MS = 30 * 24 * 3_600_000;
-/** Remote-revoke retries (protocol 1 and through the directory) and unfinished replaces. */
+/** The delete runner and the stale sweep. */
 export const MAINTENANCE_INTERVAL_MS = 30_000;
 /** Verified Bridge connections with no evidence for a day become stale. */
 export const STALE_SWEEP_INTERVAL_MS = 60_000;
@@ -145,29 +145,14 @@ export function composePersistentAgents(deps: PersistentAgentsCompositionDeps): 
   });
   registry.configure({ fetch: globalThis.fetch, now, log: logger, secret: (id) => credentials.secret(id) });
 
-  /** A connection showed round-trip evidence: the directory's replace for an agent it knows, else the local swap. */
-  const onConnectionVerified = (connectionId: string): void => {
-    const row = store.getConnectionRow(connectionId);
-    const agent = row ? store.getAgentRow(row.agent_id) : null;
-    if (threads && agent && isDirectoryAgent(agent)) {
-      void threads.lifecycle.onConnectionVerified(connectionId).catch(() => undefined);
-    } else {
-      void conn().onConnectionVerified(connectionId).catch(() => undefined);
-    }
-  };
-
+  /**
+   * Bind every live, unbound current connection of an agent in the directory, whichever computer created it: after
+   * each applied feed run and at start (signInChanged).
+   */
   const runBind = (): void => {
     if (!threads || !running()) return;
     void threads.binder.run().catch((err: unknown) => {
       logger.warn('[persistent-agents] bind run failed', { error: errorName(err) });
-    });
-  };
-
-  /** The automatic test message for bound connections the vendor paired with (ConnectionService decides which). */
-  const probeBound = (): void => {
-    if (!threads || !running()) return;
-    void conn().probeBoundAfterPairing().catch((err: unknown) => {
-      logger.warn('[persistent-agents] verification probe after pairing failed', { error: errorName(err) });
     });
   };
 
@@ -190,21 +175,12 @@ export function composePersistentAgents(deps: PersistentAgentsCompositionDeps): 
     setInterval: (fn, ms) => setInterval(fn, ms),
     clearInterval: (t) => clearInterval(t),
     connections: {
-      onConnectionVerified: (id) => onConnectionVerified(id),
       onAuthFailure: (id, e) => conn().onAuthFailure(id, e),
       onConnectionGone: (id, e) => conn().onConnectionGone(id, e),
     },
     onBound: () => {
       runBind();
       threads?.feed.kick();
-    },
-    // The vendor paired: send the verification probe without waiting for the user to ask (the connection service
-    // decides whether this connection gets one). A failure only means the manual "Send a test message" is needed.
-    onPairingConfirmed: (id) => {
-      if (!running()) return;
-      void conn().probeAfterPairing(id).catch((err: unknown) => {
-        logger.warn('[persistent-agents] verification probe after pairing failed', { connectionId: id, error: errorName(err) });
-      });
     },
   });
 
@@ -266,16 +242,13 @@ export function composePersistentAgents(deps: PersistentAgentsCompositionDeps): 
       doorbellOpen: () => wiring?.threadsDoorbell?.isOpen() === true,
       hasPendingPosts: (identity) => store.hasPendingThreadPosts(identity),
       onApplied: () => {
-        // The directory's pairing facts just arrived: a bound connection the vendor paired with gets its test message.
-        probeBound();
         outbox.kick();
         // After a server restore (a new epoch) this re-sends the delete ledger with its original bounds.
         deletes.kick();
-        // Threads may just have become enabled for this account: bind what is not bound yet.
+        // An agent may just have come in unbound (or threads become enabled for this account): bind what is not bound.
         runBind();
       },
       history: pager,
-      onConnectionVerified,
       // Threads were off on the server (registration and the bind stopped there): register and bind now.
       onThreadsEnabled: () => signInChanged(),
     });
@@ -296,35 +269,28 @@ export function composePersistentAgents(deps: PersistentAgentsCompositionDeps): 
       },
     });
     const lifecycle = new AgentLifecycle({
-      ...common, now,
-      // The losing candidate's revoke is queued on its row (failSwap with revokeNew); run the protocol-1 retries.
-      revokeUnregistered: () => conn().runRevokeRetries(),
-      // A replace refused because the current connection is not bound yet binds it first.
-      bindOwnConnections: () => binder.run(),
+      ...common, now, sleep,
+      connections: {
+        createAgentConnection: (input, identity) => conn().createAgentConnection(input, identity),
+        discardCreatedAgent: (created, opts) => conn().discardCreatedAgent(created, opts),
+        createDetachedConnection: (agent, input) => conn().createDetachedConnection(agent, input),
+        discardDetached: (d) => conn().discardDetached(d),
+        revokeUnclaimed: (connectionId) => conn().revokeUnclaimed(connectionId),
+        rememberPairing: (relayConnectionId, payload) => conn().rememberPairing(relayConnectionId, payload),
+      },
+      onChanged: () => {
+        feed.kick();
+        outbox.kick();
+        wiring?.threadsDoorbell?.changed();
+      },
     });
     const management = new ThreadManagement({ ...common, deletes, onChanged: () => feed.kick() });
     const history = new HistorySettings({ ...common, deletes, onChanged: () => feed.kick() });
     threads = { transport, feed, outbox, pager, directory, lifecycle, binder, deletes, management, history };
   }
 
-  const lifecycleRef: AgentLifecycle | null = threads?.lifecycle ?? null;
   connections = new ConnectionService({
-    store, registry, credentials, buildHandle, budget, now, sleep, logger, captureSeamError: capture,
-    pump: mirror,
-    outbox: { kick: () => threads?.outbox.kick() },
-    directoryManaged: (agentId) => {
-      const agent = threads ? store.getAgentRow(agentId) : null;
-      return agent !== null && isDirectoryAgent(agent);
-    },
-    ...(lifecycleRef !== null ? { directoryProbe: (agentId: string) => lifecycleRef.probe(agentId) } : {}),
-    // A switch of an agent in the directory with no live connection is replaced at once (AgentLifecycle).
-    onSwitchCreated: (agentId, connectionId) => {
-      const agent = threads ? store.getAgentRow(agentId) : null;
-      if (!threads || !agent || !isDirectoryAgent(agent)) return;
-      void threads.lifecycle.onSwapTargetCreated(connectionId).catch((err: unknown) => {
-        logger.warn('[persistent-agents] early replace failed', { connectionId, error: errorName(err) });
-      });
-    },
+    store, registry, credentials, buildHandle, budget, now, logger, captureSeamError: capture,
   });
 
   const service = new PersistentAgentsService({
@@ -355,14 +321,8 @@ export function composePersistentAgents(deps: PersistentAgentsCompositionDeps): 
 
   const maintain = (): void => {
     if (!running()) return;
-    void conn().runRevokeRetries().catch(() => undefined);
-    if (threads) {
-      void threads.lifecycle.runRevokeRetries().catch(() => undefined);
-      void threads.lifecycle.resumePending().catch(() => undefined);
-      probeBound();
-      // Deletes run while threads are switched off on the server too (the feed does not apply anything then).
-      threads.deletes.kick();
-    }
+    // Deletes run while threads are switched off on the server too (the feed does not apply anything then).
+    threads?.deletes.kick();
     const t = now().getTime();
     if (t - lastStaleSweep >= STALE_SWEEP_INTERVAL_MS) {
       lastStaleSweep = t;
@@ -407,16 +367,11 @@ export function composePersistentAgents(deps: PersistentAgentsCompositionDeps): 
     booted = true;
     paused = false;
     refreshDescriptors();
-    // Snapshot synchronously: a connect or switch this process starts after boot is never "recovered".
+    // Snapshot synchronously: a connect this process starts after boot is never "recovered".
     const leftover = conn().captureBootState();
     void conn().recoverOnBoot(leftover).catch((err: unknown) => {
       logger.warn('[persistent-agents] boot recovery failed', { error: err instanceof Error ? err.name : 'unknown' });
     });
-    if (threads) {
-      void threads.lifecycle.resumePending().catch((err: unknown) => {
-        logger.warn('[persistent-agents] resuming replaces failed', { error: errorName(err) });
-      });
-    }
     startWorkers();
     retentionFirst = setTimeout(sweepRetention, RETENTION_FIRST_SWEEP_MS);
     (retentionFirst as { unref?: () => void }).unref?.();

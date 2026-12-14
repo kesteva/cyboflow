@@ -3,7 +3,6 @@ import type { ConnectionHandle, ReconcileItem, ReconcileResult } from '../../../
 import { ConnectorError } from '../../../connectorErrors';
 import { parseBridgeRemote } from '../bridgeRemote';
 import { BRIDGE_COPY } from '../copy';
-import { BRIDGE_PROBE_TEXT } from '../constants';
 import { fakeDevice, FakeCloud } from './fakeCloud';
 import {
   connectAgent,
@@ -232,7 +231,7 @@ describe('BridgeConnector: reconcile', () => {
   });
 });
 
-describe('BridgeConnector: disconnect and repair', () => {
+describe('BridgeConnector: disconnect', () => {
   it('disconnect: 200 resolves; revoke_pending x2 then 200 after waits; x3 → retryable 5000; 404 resolves; other account → paused, no request', async () => {
     const h = make();
     const a = await connectAgent(h, 'relay-mcp', { connectionId: 'a' });
@@ -287,55 +286,13 @@ describe('BridgeConnector: disconnect and repair', () => {
     expect(h.relay.count(/revoke$/) - before).toBeLessThanOrEqual(3);
   });
 
-  it('repairPairing returns a new epoch cursor and code and clears pairing fields', async () => {
-    const h = make();
-    const { row, relayId, outcome } = await connectAgent(h);
-    h.relay.vendorSend(relayId, { body: 'x' });
-    await h.core.drain(h.connector, row.connectionId);
-    const oldCode = outcome.pairing?.pairingCode;
-    const repaired = await h.connector.repairPairing(h.core.handle(row.connectionId), opts());
-    const epoch = h.relay.epochOf(relayId);
-    expect(repaired.relayEpoch).toBe(epoch);
-    expect(repaired.inboundCursor).toBe(`bridge:v1:${epoch}:0`);
-    expect(repaired.pairing.pairingCode).not.toBe(oldCode);
-    expect(repaired.pairing.pairingCode).toBe(h.relay.pairingCodeOf(relayId));
-    expect(repaired.pairing.mcpUrl).toBe(outcome.pairing?.mcpUrl);
-    expect(repaired.remotePatch).toEqual({ pairedClient: null, pairCalledAt: null, firstPickupAt: null, pairingIssuedAt: new Date().toISOString() });
-  });
-
-  it('repair on a revoked connection → revoked (connection gone)', async () => {
-    const h = make();
-    const { row, relayId } = await connectAgent(h);
-    h.relay.revokeServerSide(relayId);
-    const e = await rejection(h.connector.repairPairing(h.core.handle(row.connectionId), opts()));
-    expect([e.kind, e.code]).toEqual(['revoked', 'relay_revoked']);
-  });
-
-  it('repair racing a committed old-epoch batch self-heals', async () => {
-    const h = make();
-    const { row, relayId } = await connectAgent(h);
-    await h.core.drain(h.connector, row.connectionId);
-    for (let i = 0; i < 5; i += 1) h.relay.vendorSend(relayId, { body: `m${i}` });
-    const stale = h.core.handle(row.connectionId);
-    const oldBatch = await h.connector.pull(stale, stale.inboundCursor, opts());
-    const repaired = await h.connector.repairPairing(h.core.handle(row.connectionId), opts());
-    h.core.applyRepair(row.connectionId, repaired);
-    const res = h.core.applyInboundBatch(row.connectionId, oldBatch, { expectedRelayEpoch: stale.relayEpoch });
-    expect(res.fenced).toBe(true);
-    expect(h.core.row(row.connectionId).inboundCursor).toBe(repaired.inboundCursor);
-    await h.core.drain(h.connector, row.connectionId);
-    expect(h.core.messagesFor(row.connectionId)).toHaveLength(5);
-    expect(ackRequests(h.relay)).toBe(0);
-    expect(h.relay.inboundRows(relayId)).toHaveLength(5);
-  });
-
-  it('per-connection serialization: concurrent pull and repairPairing never overlap', async () => {
+  it('per-connection serialization: concurrent pulls never overlap', async () => {
     const relay = new FakeRelay();
     let inflight = 0;
     let maxInflight = 0;
     const slow = (async (input: string | URL | Request, init?: RequestInit) => {
       const url = String(input);
-      const tracked = /\/(inbound|repair)/.test(url);
+      const tracked = /\/inbound/.test(url);
       if (tracked) {
         inflight += 1;
         maxInflight = Math.max(maxInflight, inflight);
@@ -352,7 +309,7 @@ describe('BridgeConnector: disconnect and repair', () => {
     const handle = h.core.handle(row.connectionId);
     const all = Promise.all([
       h.connector.pull(handle, null, opts()),
-      h.connector.repairPairing(handle, opts()),
+      h.connector.pull(handle, null, opts()),
       h.connector.pull(handle, null, opts()),
     ]);
     await vi.advanceTimersByTimeAsync(500);
@@ -363,12 +320,13 @@ describe('BridgeConnector: disconnect and repair', () => {
   it('per-connection serialization survives a waiter that aborts while queued', async () => {
     const relay = new FakeRelay();
     const log: string[] = [];
+    let pulls = 0;
     const slow = (async (input: string | URL | Request, init?: RequestInit) => {
       const url = String(input);
-      const kind = /\/repair/.test(url) ? 'repair' : /\/inbound/.test(url) ? 'pull' : null;
+      const kind = /\/inbound/.test(url) ? (++pulls === 1 ? 'hold' : 'pull') : null;
       if (kind) {
         log.push(`${kind}:start`);
-        if (kind === 'repair') await new Promise((r) => setTimeout(r, 200));
+        if (kind === 'hold') await new Promise((r) => setTimeout(r, 200));
       }
       try {
         return await relay.fetch(input, init);
@@ -379,7 +337,7 @@ describe('BridgeConnector: disconnect and repair', () => {
     const h = make({ relay, fetch: slow });
     const { row } = await connectAgent(h);
     const handle = h.core.handle(row.connectionId);
-    const holder = h.connector.repairPairing(handle, opts());
+    const holder = h.connector.pull(handle, null, opts());
     await vi.advanceTimersByTimeAsync(10);
     const waiterAbort = new AbortController();
     const waiter = rejection(h.connector.pull(handle, null, opts(waiterAbort.signal)));
@@ -388,16 +346,16 @@ describe('BridgeConnector: disconnect and repair', () => {
     expect((await waiter).code).toBe('timeout');
     const next = h.connector.pull(handle, null, opts());
     await vi.advanceTimersByTimeAsync(50);
-    expect(log).toEqual(['repair:start']);
+    expect(log).toEqual(['hold:start']);
     await vi.advanceTimersByTimeAsync(500);
     await holder;
     await next;
-    expect(log).toEqual(['repair:start', 'repair:end', 'pull:start', 'pull:end']);
+    expect(log).toEqual(['hold:start', 'hold:end', 'pull:start', 'pull:end']);
   });
 });
 
 describe('BridgeConnector: verify and facts', () => {
-  it('verify facts per state, probe when appropriate, uses h.state for round trip', async () => {
+  it('verify facts per state, uses h.state for round trip', async () => {
     const h = make();
     const { row, relayId } = await connectAgent(h);
     const v1 = await h.connector.verify(h.core.handle(row.connectionId), opts());
@@ -405,7 +363,6 @@ describe('BridgeConnector: verify and facts', () => {
       ['pairing-issued', 'done'], ['paired', 'waiting'], ['pair-called', 'waiting'], ['picked-up', 'waiting'], ['round-trip', 'waiting'],
     ]);
     expect(v1.facts[1].label).toBe('Waiting for ChatGPT to sign in with the code…');
-    expect(v1.probe).toBeUndefined();
     expect(v1.remotePatch).toBeUndefined();
 
     h.relay.completePairing(relayId, { name: 'ChatGPT', redirectHost: 'chatgpt.com' });
@@ -414,13 +371,11 @@ describe('BridgeConnector: verify and facts', () => {
     expect(v2.facts[1]).toEqual({
       key: 'paired', label: 'Paired with', at: new Date().toISOString(), status: 'done', subject: { name: 'ChatGPT', host: 'chatgpt.com' },
     });
-    expect(v2.probe).toEqual({ body: BRIDGE_PROBE_TEXT });
     expect(v2.observed).toBeUndefined();
 
     await h.core.reportRemotePatch(row.connectionId, v2.remotePatch ?? {});
     h.core.row(row.connectionId).state = 'verified';
     const v3 = await h.connector.verify(h.core.handle(row.connectionId), opts());
-    expect(v3.probe).toBeUndefined();
     expect(v3.remotePatch).toBeUndefined();
     expect(v3.facts.at(-1)).toEqual({ key: 'round-trip', label: 'Round trip verified', at: null, status: 'done' });
 
@@ -429,7 +384,6 @@ describe('BridgeConnector: verify and facts', () => {
     expect(v4.facts.map((f) => [f.key, f.status])).toEqual([
       ['token-issued', 'done'], ['first-call', 'waiting'], ['picked-up', 'waiting'], ['round-trip', 'waiting'],
     ]);
-    expect(v4.probe).toEqual({ body: BRIDGE_PROBE_TEXT });
     expect(http.relayId).not.toBe(relayId);
   });
 
@@ -639,7 +593,6 @@ describe('BridgeConnector: secret hygiene', () => {
     const http = await connectAgent(h, 'relay-http', { connectionId: 'http' });
     h.relay.vendorSend(http.relayId, { body: 'hello' });
     await h.core.drain(h.connector, 'http');
-    await h.connector.repairPairing(h.core.handle('http'), opts());
     const bad = [
       JSON.stringify({ connectionId: 7, pairingCode: 'AMBER-RIVER-1234', token: `cbh_${'z'.repeat(40)}` }),
       `{"connectionId":"c_x","pairingCode":"AMBER-RIVER-1234","token":"cbh_${'z'.repeat(40)}","mcpUrl":"u","httpBase":"b"} garbage`,
@@ -648,8 +601,6 @@ describe('BridgeConnector: secret hygiene', () => {
     for (const body of bad) {
       h.relay.injectOnce({ method: 'POST', path: /^\/connections$/ }, { kind: 'raw', status: 201, body });
       await attempt(h.connector.connect(connectRequest('relay-http'), opts()));
-      h.relay.injectOnce({ path: /repair$/ }, { kind: 'raw', status: 200, body });
-      await attempt(h.connector.repairPairing(h.core.handle('mcp'), opts()));
     }
     h.relay.injectOnce({ path: /outbound/ }, { kind: 'raw', status: 400, body: JSON.stringify({ error: `cbh_${'k'.repeat(30)}` }) });
     await attempt(h.connector.reconcile(h.core.handle('mcp'), [item('m1', { body: `AMBER-RIVER-1234 cbh_${'z'.repeat(40)}` })], new Date(0).toISOString(), opts()));
@@ -658,7 +609,7 @@ describe('BridgeConnector: secret hygiene', () => {
     h.relay.revokedDevice = true;
     await attempt(h.connector.pull(h.core.handle('mcp'), null, opts()));
     await attempt(h.connector.verify(h.core.handle('mcp'), opts()));
-    expect(errors.length).toBeGreaterThanOrEqual(8);
+    expect(errors.length).toBeGreaterThanOrEqual(6);
     for (const e of errors) expect(dump(e)).not.toMatch(SECRET_RE);
     for (const l of h.core.logger.entries) expect(dump(l)).not.toMatch(SECRET_RE);
     for (const c of h.core.captures) expect(`${c.seam} ${dump(c.err)} ${dump(c.tags)}`).not.toMatch(SECRET_RE);

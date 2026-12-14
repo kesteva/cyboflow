@@ -1,8 +1,8 @@
 /**
  * ConnectionBinder — the per-connection cut-over to agent threads, from this machine's side.
  *
- * For every agent of the signed-in account that the directory knows and whose current connection is this
- * machine's own and not bound yet:
+ * For every agent of the signed-in account that the directory knows and whose current connection is live and not
+ * bound yet, whichever computer created it (a connect whose bind did not finish, on this computer or another):
  *  1. Every ambiguous pre-thread send of the agent (one whose outcome was unknown when the build switched to
  *     threads) is settled first. One older than the mailbox's 7-day retention is shown failed with Resend without
  *     asking the relay (the reconcile re-posts what it checks, which past the dedupe window could deliver twice).
@@ -17,7 +17,7 @@
  * A 426 connection_bound from the reconcile means the connection was bound elsewhere: it is recorded importing,
  * its unknown sends are settled as unresolved, and the bind call (which resumes or answers 'done') still runs.
  *
- * Runs at start, on sign-in, when threads become enabled (after each applied feed run) and after a registration;
+ * Runs at start, on sign-in, and after each applied feed run (an agent that came in unbound, threads enabled);
  * one run at a time, a call during a run causes one more run. A failing agent backs off (threadsBackoffMs) so the
  * feed's cadence does not turn into a request loop. Every call is pinned to the identity the run started under.
  */

@@ -20,10 +20,8 @@ import {
 import type {
   PersistentAgentsChangedEvent,
   PersistentAgentThreadEvent,
-  SwapState,
 } from '../../../../../shared/types/persistentAgents';
-import { parseRemote, type ConnectionRow, type NewConnectionRow } from '../rows';
-import { cut } from './sanitize';
+import { parseRemote, type NewConnectionRow } from '../rows';
 
 export const GLOBAL_QUEUE = '__global__';
 export const CREDENTIALS_QUEUE = '__credentials__';
@@ -135,19 +133,17 @@ export class StoreCore {
 // ---------------------------------------------------------------------------
 
 export function insertConnectionRow(
-  core: StoreCore, id: string, agentId: string, conn: NewConnectionRow, now: string,
-  opts: { isCurrent: 0 | 1; swapState: SwapState | null; swapFrom: string | null },
+  core: StoreCore, id: string, agentId: string, conn: NewConnectionRow, now: string, opts: { isCurrent: 0 | 1 },
 ): void {
   core.stmt(
     `INSERT INTO persistent_agent_connections
        (id, agent_id, kind, connector_id, connector_version, transport, state, credential_id, capabilities_json,
-        is_current, generation, connect_state, swap_state, swap_from_connection_id, swap_started_at,
-        created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, 1, 'creating_remote', ?, ?, ?, ?, ?)`,
+        is_current, generation, connect_state, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, 1, 'creating_remote', ?, ?)`,
   ).run(
     id, agentId, conn.kind, conn.connectorId, conn.connectorVersion, conn.transport, conn.credentialId,
     JSON.stringify({ descriptor: conn.descriptor, descriptorVersion: conn.connectorVersion, observed: {} }),
-    opts.isCurrent, opts.swapState, opts.swapFrom, opts.swapState ? now : null, now, now,
+    opts.isCurrent, now, now,
   );
 }
 
@@ -156,24 +152,4 @@ export function mergeRemoteJson(current: string | null, patch: Record<string, un
   const remote = parseRemote(current);
   for (const [k, v] of Object.entries(patch)) remote[k] = v === undefined ? null : v;
   return JSON.stringify(remote);
-}
-
-/**
- * failSwap's writes for a row already known to be in a swap. Runs INSIDE a caller's transaction.
- * Returns true when the CAS matched.
- */
-export function failSwapInTxn(core: StoreCore, n: ConnectionRow, reason: string, revokeNew: boolean, now: string): boolean {
-  if (n.swap_state === null) return false;
-  const r = core.stmt(
-    `UPDATE persistent_agent_connections
-        SET swap_state = NULL, swap_error = ?, is_current = 0,
-            state = CASE WHEN ? = 1 THEN 'revoked' ELSE state END,
-            remote_revoke_state = CASE WHEN ? = 1 AND remote_id IS NOT NULL AND remote_revoke_state IS NULL
-                                       THEN 'pending' ELSE remote_revoke_state END,
-            remote_revoke_next_at = CASE WHEN ? = 1 AND remote_id IS NOT NULL AND remote_revoke_state IS NULL
-                                         THEN ? ELSE remote_revoke_next_at END,
-            updated_at = ?
-      WHERE id = ? AND swap_state = ?`,
-  ).run(cut(reason, MAX_ERROR_CHARS), revokeNew ? 1 : 0, revokeNew ? 1 : 0, revokeNew ? 1 : 0, now, now, n.id, n.swap_state);
-  return r.changes === 1;
 }

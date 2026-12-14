@@ -19,7 +19,6 @@ let unlockMutate: ReturnType<typeof vi.fn>;
 let listConnectorsQuery: ReturnType<typeof vi.fn>;
 let connectMutate: ReturnType<typeof vi.fn>;
 let switchMutate: ReturnType<typeof vi.fn>;
-let cancelSwitchMutate: ReturnType<typeof vi.fn>;
 let repairMutate: ReturnType<typeof vi.fn>;
 let verifyMutate: ReturnType<typeof vi.fn>;
 let getPairingQuery: ReturnType<typeof vi.fn>;
@@ -47,7 +46,6 @@ vi.mock('../../../trpc/client', () => ({
         listConnectors: { get query() { return listConnectorsQuery; } },
         connect: { get mutate() { return connectMutate; } },
         switchConnection: { get mutate() { return switchMutate; } },
-        cancelSwitch: { get mutate() { return cancelSwitchMutate; } },
         repairPairing: { get mutate() { return repairMutate; } },
         verify: { get mutate() { return verifyMutate; } },
         getPairing: { get query() { return getPairingQuery; } },
@@ -104,7 +102,6 @@ beforeEach(async () => {
   listConnectorsQuery = vi.fn().mockImplementation(async () => connectors);
   connectMutate = vi.fn().mockResolvedValue({ ok: true, agentId: 'a1', connectionId: 'conn-1', pairing: pairing() });
   switchMutate = vi.fn();
-  cancelSwitchMutate = vi.fn().mockResolvedValue({ ok: true });
   repairMutate = vi.fn();
   verifyMutate = vi.fn().mockResolvedValue({ ok: true, connectionId: 'conn-1', state: 'pending', facts: [], probeQueued: true });
   getPairingQuery = vi.fn().mockResolvedValue(null);
@@ -308,6 +305,16 @@ describe('ConnectAgentDialog: bridge setup form', () => {
       }),
     );
     expect(await screen.findByTestId('bridge-pairing-card')).toBeInTheDocument();
+  });
+
+  it('a connect whose setup did not finish (no pairing payload) opens the pairing step offering a new code', async () => {
+    connectMutate.mockResolvedValue({ ok: true, agentId: 'a1', connectionId: 'conn-1', pairing: null });
+    serverAgents = [makeAgent({ connection: makeConnection({ state: 'pending' }) })];
+    open();
+    await pickVendor('openai-dots');
+    fireEvent.click(await screen.findByTestId('connect-submit'));
+    expect(await screen.findByTestId('pairing-new-code')).toHaveTextContent('Get a pairing code');
+    expect(screen.queryByRole('alert')).toBeNull();
   });
 
   it('handle_taken shows under the handle and keeps the form', async () => {
@@ -560,25 +567,6 @@ describe('ConnectAgentDialog: pairing', () => {
       await screen.findByTestId('pairing-mcp-url');
       expect(screen.queryByTestId('pairing-repair')).toBeNull();
     });
-
-    it('is absent while a switch is pending', async () => {
-      // The switch target is paired too, so only the pending-switch check can hide the button.
-      seed(
-        makeAgent({
-          connection: pairedConn(),
-          pendingSwitch: {
-            connectionId: 'c2',
-            swapState: 'awaiting_verify',
-            startedAt: '2026-10-07T10:00:00.000Z',
-            waiting: null,
-            connection: pairedConn({ id: 'c2', state: 'pending' }),
-          },
-        }),
-      );
-      open({ resumeAgentId: 'a1' });
-      await screen.findByTestId('bridge-pairing-card');
-      expect(screen.queryByTestId('pairing-repair')).toBeNull();
-    });
   });
 
   it('resume mode asks getPairing first and, with nothing cached, offers Get a pairing code', async () => {
@@ -674,16 +662,8 @@ describe('ConnectAgentDialog: reconnect', () => {
     expect(screen.queryByTestId('connect-name')).toBeNull();
     expect(screen.queryByTestId('connect-handle')).toBeNull();
     expect(screen.getByText('Reconnect My dot')).toBeInTheDocument();
-    // the new connection becomes the agent's pending switch once the list refetches
-    serverAgents = [
-      makeAgent({
-        connection: makeConnection({ state: 'revoked' }),
-        pendingSwitch: {
-          connectionId: 'conn-2', swapState: 'awaiting_verify', startedAt: '2026-10-07T10:00:00.000Z', waiting: null,
-          connection: makeConnection({ id: 'conn-2', state: 'pending' }),
-        },
-      }),
-    ];
+    // The reconnect is finished when it answers: the new connection is the agent's once the list refetches.
+    serverAgents = [makeAgent({ connection: makeConnection({ id: 'conn-2', state: 'pending' }) })];
     fireEvent.click(submit);
     await waitFor(() =>
       expect(switchMutate).toHaveBeenCalledWith({
@@ -695,67 +675,16 @@ describe('ConnectAgentDialog: reconnect', () => {
     expect(connectMutate).not.toHaveBeenCalled();
   });
 
-  it('Cancel reconnect cancels the pending switch and closes', async () => {
+  it('a reconnect without a pairing payload opens the pairing step offering a new code', async () => {
     serverAgents = [revoked()];
     usePersistentAgentsStore.setState({ agents: serverAgents });
-    switchMutate.mockResolvedValue({
-      ok: true, agentId: 'a1', connectionId: 'conn-2',
-      pairing: pairing({ connectionId: 'conn-2' }),
-    });
-    serverAgents = [
-      makeAgent({
-        connection: makeConnection({ state: 'revoked' }),
-        pendingSwitch: {
-          connectionId: 'conn-2', swapState: 'awaiting_verify', startedAt: '2026-10-07T10:00:00.000Z', waiting: null,
-          connection: makeConnection({ id: 'conn-2', state: 'pending' }),
-        },
-      }),
-    ];
-    const { onClose } = open({ reconnectAgentId: 'a1' });
-    // keep the revoked agent visible until the switch is submitted (the dialog read it at open)
-    fireEvent.click(await screen.findByTestId('connect-reconnect-submit'));
-    const cancel = await screen.findByTestId('pairing-cancel-switch');
-    await waitFor(() => expect(cancel).not.toBeDisabled());
-    fireEvent.click(cancel);
-    await waitFor(() => expect(cancelSwitchMutate).toHaveBeenCalledWith({ agentId: 'a1' }));
-    await waitFor(() => expect(onClose).toHaveBeenCalled());
-  });
-
-  it('swap_in_progress opens the existing switch pairing instead', async () => {
-    const pendingAgent = makeAgent({
-      connection: makeConnection({ state: 'revoked' }),
-      pendingSwitch: {
-        connectionId: 'conn-2', swapState: 'awaiting_verify', startedAt: '2026-10-07T10:00:00.000Z', waiting: null,
-        connection: makeConnection({ id: 'conn-2', state: 'pending' }),
-      },
-    });
-    serverAgents = [revoked()];
-    usePersistentAgentsStore.setState({ agents: serverAgents });
-    switchMutate.mockImplementation(async () => {
-      serverAgents = [pendingAgent];
-      usePersistentAgentsStore.setState({ agents: [pendingAgent] });
-      return { ok: false, error: 'swap_in_progress', message: 'A switch is already in progress.' };
-    });
+    switchMutate.mockResolvedValue({ ok: true, agentId: 'a1', connectionId: 'conn-2', pairing: null });
     open({ reconnectAgentId: 'a1' });
+    serverAgents = [makeAgent({ connection: makeConnection({ id: 'conn-2', state: 'pending' }) })];
     fireEvent.click(await screen.findByTestId('connect-reconnect-submit'));
-    await waitFor(() => expect(getPairingQuery).toHaveBeenCalledWith({ connectionId: 'conn-2' }));
     expect(await screen.findByTestId('pairing-new-code')).toHaveTextContent('Get a pairing code');
-  });
-
-  it('resume on a pending switch opens at the switch connection in reconnect mode', async () => {
-    const agent = makeAgent({
-      connection: makeConnection({ state: 'revoked' }),
-      pendingSwitch: {
-        connectionId: 'conn-2', swapState: 'awaiting_verify', startedAt: '2026-10-07T10:00:00.000Z', waiting: null,
-        connection: makeConnection({ id: 'conn-2', state: 'pending' }),
-      },
-    });
-    serverAgents = [agent];
-    usePersistentAgentsStore.setState({ agents: [agent] });
-    open({ resumeAgentId: 'a1' });
-    await waitFor(() => expect(getPairingQuery).toHaveBeenCalledWith({ connectionId: 'conn-2' }));
-    expect(await screen.findByTestId('pairing-cancel-switch')).toBeInTheDocument();
     expect(screen.getByText('Reconnect My dot')).toBeInTheDocument();
+    expect(screen.queryByTestId('pairing-cancel-switch')).toBeNull();
   });
 });
 

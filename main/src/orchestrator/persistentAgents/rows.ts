@@ -21,7 +21,6 @@ import {
   REMOTE_REVOKE_STATES,
   REMOTE_STATUSES,
   SEND_STATES,
-  SWAP_STATES,
   USAGE_COVERAGES,
   VENDOR_CREDENTIAL_STATES,
   VENDOR_CREDENTIAL_VENDORS,
@@ -41,7 +40,6 @@ import {
   type RemoteRevokeState,
   type RemoteStatus,
   type SendState,
-  type SwapState,
   type UsageCoverage,
   type VendorCredentialState,
   type VendorCredentialVendor,
@@ -564,9 +562,6 @@ export function toThreadBand(v: unknown): ThreadBand {
 export function toTransport(v: unknown): PersistentAgentTransport | null {
   return isOneOf(PERSISTENT_AGENT_TRANSPORTS, v) ? v : null;
 }
-export function toSwapState(v: unknown): SwapState | null {
-  return isOneOf(SWAP_STATES, v) ? v : null;
-}
 export function toRemoteRevokeState(v: unknown): RemoteRevokeState | null {
   return isOneOf(REMOTE_REVOKE_STATES, v) ? v : null;
 }
@@ -588,25 +583,6 @@ export function parseRemote(json: string | null): Record<string, unknown> {
   } catch {
     return {};
   }
-}
-
-/**
- * The remote_json key of a swap target that holds the agent's directory generation when the swap began: a
- * replace through the directory is a compare-and-set on it, so a change another computer made while the new
- * connection was pairing makes the replace lose instead of overwriting that change.
- */
-export const SWAP_BASE_GENERATION_KEY = 'swapBaseGeneration';
-
-/**
- * The remote_json key holding when this machine last sent a connection-verification probe over protocol 1 to a
- * connection not bound to agent threads yet (applyVerifyOutcome): at most one probe per connection per window.
- */
-export const PROBE_SENT_AT_KEY = 'probeSentAt';
-
-/** The directory generation a swap target was started under (null when none was recorded). */
-export function swapBaseGenerationOf(row: Pick<ConnectionRow, 'remote_json'>): number | null {
-  const v = parseRemote(row.remote_json)[SWAP_BASE_GENERATION_KEY];
-  return typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 ? v : null;
 }
 
 /** remote_status_json {status, at} → RemoteStatus | null. */

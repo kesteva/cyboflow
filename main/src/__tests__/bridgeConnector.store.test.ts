@@ -2,7 +2,8 @@
  * The Bridge connector against the REAL persistent-agents core: a temp-file database built by the full
  * migration chain (DatabaseService.initialize(), the agent-thread cut-over included), the real
  * PersistentAgentStore and connection service composed by composePersistentAgents, and wireBridgeConnector. The
- * relay is the in-process FakeRelay (a behavioural model of the public desktop API) and the cloud account is a
+ * relay is the in-process FakeRelay (a behavioural model of the public desktop API), the account directory the
+ * in-memory thread store double (it learns every connection FakeRelay creates), and the cloud account is a
  * scriptable handle.
  *
  * Lives beside agentsWiring.test.ts (not under the Bridge __tests__ directory) so the Bridge directory
@@ -27,6 +28,7 @@ import type { ConnectorWiringContext } from '../services/persistentAgents/connec
 import { wireBridgeConnector } from '../services/persistentAgents/connectors/bridge';
 import { FakeCloud } from '../services/persistentAgents/connectors/bridge/__tests__/fakeCloud';
 import { FakeRelay } from '../services/persistentAgents/connectors/bridge/__tests__/fakeRelay';
+import { FakeThreadsRelay } from '../services/persistentAgents/connectors/bridge/__tests__/fakeThreadsRelay';
 import type { FetchLike } from '../services/cloud/fetchLike';
 import type { LoggerLike } from '../orchestrator/types';
 
@@ -63,6 +65,7 @@ interface Booted {
 let dir: string;
 let dbService: DatabaseService | null;
 let relay: FakeRelay;
+let directory: FakeThreadsRelay;
 let comps: PersistentAgentsComposition[];
 /** Pull page sizes (items per non-empty /inbound response), in order. */
 let pages: number[];
@@ -112,6 +115,11 @@ function instrumentedFetch(): FetchLike {
       acks.push({ epoch: body.epoch, upTo: body.upTo, committedIn: local ? inboundCount(local.id) : -1 });
     }
     const res = await relay.fetch(input, init);
+    if (path.endsWith('/connections') && init?.method === 'POST' && res.ok) {
+      const created = await res.clone().json() as { connectionId?: string };
+      const body = typeof init.body === 'string' ? JSON.parse(init.body) as { transport?: 'relay-mcp' | 'relay-http' } : {};
+      if (typeof created.connectionId === 'string') directory.knowConnection(created.connectionId, body.transport ?? 'relay-mcp');
+    }
     if (path.endsWith('/inbound') && res.ok) {
       const json = await res.clone().json() as { items?: unknown[] };
       const n = Array.isArray(json.items) ? json.items.length : 0;
@@ -136,7 +144,8 @@ function boot(): Booted {
     decrypt: (cipher) => cipher.toString().split('').reverse().join(''),
     wireConnectors: (c) => {
       ctx = c;
-      return wireBridgeConnector(c, { createWebSocket: null, env: {}, random: () => 1 });
+      const wiring = wireBridgeConnector(c, { createWebSocket: null, env: {}, random: () => 1 });
+      return { ...wiring, start: () => wiring.start(), stop: () => wiring.stop(), threads: directory.device({ deviceId: 'dev_store' }) };
     },
   };
   const comp = composePersistentAgents(deps);
@@ -168,6 +177,7 @@ beforeEach(async () => {
   dir = mkdtempSync(join(tmpdir(), 'cyboflow-bridge-store-'));
   openDb();
   relay = new FakeRelay();
+  directory = new FakeThreadsRelay({ origin: 'https://cloud.test', accountId: 'acct_1' });
   comps = [];
   pages = [];
   acks = [];
@@ -220,6 +230,7 @@ describe('Bridge connector on the real persistent-agent store', () => {
   });
 
   it('before the bind the mailbox is read read-only: 250 replies mirrored into the home thread in pages, nothing acknowledged', async () => {
+    directory.inject({ route: 'bindAgent', times: 1_000 }, { kind: 'error', code: 'operation_in_progress' });
     const b = boot();
     const res = await connect(b);
     for (let i = 1; i <= 250; i++) relay.vendorSend(res.relayId, { body: `reply ${i}` });
@@ -229,7 +240,8 @@ describe('Bridge connector on the real persistent-agent store', () => {
     expect(acks).toEqual([]);
     expect(relay.inboundRows(res.relayId)).toHaveLength(250);
     const page = b.comp.service.getThread({ agentId: res.agentId, limit: 200 });
-    expect(page.messages.at(-1)).toMatchObject({ band: 0, direction: 'in', body: 'reply 250' });
+    // (The directory's own records of the agent follow the pre-cut-over rows.)
+    expect(page.messages.filter((m) => m.band === 0).at(-1)).toMatchObject({ band: 0, direction: 'in', body: 'reply 250' });
     // A re-read stores nothing twice.
     b.ctx.kick(res.connectionId);
     await vi.advanceTimersByTimeAsync(10_000);
@@ -237,6 +249,7 @@ describe('Bridge connector on the real persistent-agent store', () => {
   });
 
   it('426 connection_bound on a protocol-1 call: the connection is recorded bound elsewhere, never "update required"', async () => {
+    directory.inject({ route: 'bindAgent', times: 1_000 }, { kind: 'error', code: 'operation_in_progress' });
     const b = boot();
     const res = await connect(b);
     relay.bound.add(res.relayId);

@@ -56,12 +56,10 @@ describe('buildConnectionView', () => {
     expect(v.availability).toEqual(OK);
   });
 
-  it('a connection mirrored from the account is marked, and shows the URLs the account reported', () => {
+  it('a connection mirrored from the account shows the URLs the account reported, like any other', () => {
     const remote = { mcpUrl: 'https://relay.test/mcp/r9', httpBase: 'https://relay.test/h/r9', directoryMirror: true };
     const v = buildConnectionView(connRow({ remote_json: JSON.stringify(remote) }), ctx(lookupWith()));
-    expect(v.mirrored).toBe(true);
     expect(v.endpoints).toEqual({ mcpUrl: 'https://relay.test/mcp/r9', httpBase: 'https://relay.test/h/r9' });
-    expect(buildConnectionView(connRow(), ctx(lookupWith())).mirrored).toBe(false);
   });
 
   it('endpoints and pairedClient are null when remote_json lacks them', () => {
@@ -112,22 +110,19 @@ describe('buildConnectionView', () => {
 });
 
 describe('buildAgentView', () => {
-  it('fills retiredConnections and pendingSwitch', () => {
-    const swap = connRow({ id: 'c2', is_current: 0, swap_state: 'awaiting_verify', swap_started_at: NOW });
+  it('fills retiredConnections', () => {
     const retired = connRow({ id: 'c0', is_current: 0, state: 'revoked', remote_revoke_state: 'gave_up', remote_revoke_attempts: 20, remote_revoke_error: 'x' });
     const v = buildAgentView({
-      agent, connections: { current: connRow(), swap, retired: [retired], lastSwitchError: null },
+      agent, connections: { current: connRow(), retired: [retired] },
       unreadCount: 2, lastMessageAt: null, credentials: new Map(),
     }, lookupWith());
-    expect(v.pendingSwitch?.connectionId).toBe('c2');
-    expect(v.pendingSwitch?.swapState).toBe('awaiting_verify');
     expect(v.retiredConnections).toEqual([{ connectionId: 'c0', connectorDisplayName: 'cyboflow Bridge', remoteRevoke: { state: 'gave_up', attempts: 20, lastError: 'x' } }]);
     expect(v.unreadCount).toBe(2);
   });
 
   it('registration and adopted: a handle conflict (either kind) and an agent adopted from another computer', () => {
     const view = (over: Partial<AgentRow>): AgentView => buildAgentView({
-      agent: { ...agent, ...over }, connections: { current: connRow(), swap: null, retired: [], lastSwitchError: null },
+      agent: { ...agent, ...over }, connections: { current: connRow(), retired: [] },
       unreadCount: 0, lastMessageAt: null, credentials: new Map(),
     }, lookupWith());
     expect(view({})).toMatchObject({ registration: 'ok', accountHandle: null, adopted: false });
@@ -151,7 +146,7 @@ describe('buildAgentView', () => {
   it('sortAgentViews orders by COALESCE(lastMessageAt, createdAt) DESC', () => {
     const mk = (id: string, createdAt: string, lastMessageAt: string | null): AgentView => ({
       id, handle: id, displayName: id, vendor: 'other', githubLogin: null, archivedAt: null, createdAt, unreadCount: 0,
-      lastMessageAt, connection: null, pendingSwitch: null, lastSwitchError: null, retiredConnections: [],
+      lastMessageAt, connection: null, retiredConnections: [],
       registration: 'ok', accountHandle: null, adopted: false,
     });
     const out = sortAgentViews([

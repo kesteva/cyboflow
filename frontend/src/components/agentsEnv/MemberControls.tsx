@@ -36,7 +36,7 @@ export function MemberControls({
 
   const c = agent.connection;
   const health = agentHealthFor(agent, now);
-  const canStop = c !== null && !c.mirrored && c.capabilities.descriptor.control.includes('interrupt');
+  const canStop = c !== null && c.capabilities.descriptor.control.includes('interrupt');
   const stopLabel = c !== null && c.capabilities.observed.control !== undefined ? 'Stop' : 'Stop (not confirmed)';
 
   const stop = async (): Promise<void> => {
