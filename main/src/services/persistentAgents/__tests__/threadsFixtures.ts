@@ -1,8 +1,8 @@
 /**
  * Test database for the agent-thread tables: an in-memory SQLite with migrations 151 (the persistent-agents
  * core), 154 (agent threads), 155 (frozen post position), 156 (the directory's handle), 157 (the cut-over copy, which drops the
- * pre-thread message table), 158 (the epoch a delete was last accepted under) and 159 (home threads of agents created
- * here count as opened) applied, foreign keys on.
+ * pre-thread message table), 158 (the epoch a delete was last accepted under), 159 (home threads of agents created
+ * here count as opened), 160 (a name owed to the directory) and 161 (one fresh feed snapshot) applied, foreign keys on.
  */
 import Database from 'better-sqlite3';
 import { readFileSync } from 'node:fs';
@@ -20,6 +20,7 @@ export const THREADS_MIGRATIONS = [
   '158_persistent_agent_delete_replay.sql',
   '159_persistent_agent_home_threads_opened.sql',
   '160_persistent_agent_directory_name_owed.sql',
+  '161_persistent_agent_feed_resnapshot.sql',
 ] as const;
 
 /** The cut-over copy (a pre-cut-over database is seeded before it runs). */
