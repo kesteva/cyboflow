@@ -40,7 +40,7 @@ function lifecycleOf(m: Machine, clock: SharedClock, relay: FakeThreadsRelay): A
 function directoryOf(m: Machine): DirectorySync {
   return new DirectorySync({
     store: m.store, transport: m.transport, isRunning: () => true, isThreadsKilled: () => false, logger: m.logger,
-    captureSeamError: () => undefined,
+    captureSeamError: () => undefined, connections: { revokeUnclaimed: async () => undefined },
   });
 }
 

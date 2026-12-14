@@ -9,11 +9,11 @@ import { HANDLE_CONFLICT_COPY } from '../../../../orchestrator/persistentAgents/
 import { FakeThreadsRelay } from '../../connectors/bridge/__tests__/fakeThreadsRelay';
 import { HandleTakenError, InvalidAgentInputError } from '../../errors';
 import { ConnectorError } from '../../connectorErrors';
-import { DirectorySync, REGISTRATION_REFUSED_COPY, registrationOpId, type DirectorySyncDeps } from '../directorySync';
+import { DirectorySync, registrationOpId, type DirectorySyncDeps } from '../directorySync';
 import type { PatchAgentRequest } from '../../../../../../shared/types/relayProtocol';
 import type { ThreadsTransport } from '../../threadsContract';
 import {
-  SharedClock, makeMachine, op, routesSince, seedLocalAgent, uuidIds, type Machine,
+  SharedClock, lifecycleConnections, makeMachine, op, routesSince, seedLocalAgent, uuidIds, type Machine,
 } from './threadsHarness';
 
 const machines: Machine[] = [];
@@ -27,9 +27,11 @@ function setup(opts: { relay?: FakeThreadsRelay } = {}) {
   const m = makeMachine(relay, clock, { newId: uuidIds() });
   machines.push(m);
   const registered: string[] = [];
+  const { connections, revoked } = lifecycleConnections(m, relay);
   const deps: DirectorySyncDeps = {
     store: m.store,
     transport: m.transport,
+    connections,
     isRunning: () => m.env.running,
     isThreadsKilled: () => m.env.killed,
     logger: m.logger,
@@ -37,7 +39,7 @@ function setup(opts: { relay?: FakeThreadsRelay } = {}) {
     onRegistered: (id) => registered.push(id),
     newClientOpId: () => op('ren'),
   };
-  return { relay, clock, m, sync: new DirectorySync(deps), registered };
+  return { relay, clock, m, sync: new DirectorySync(deps), registered, revoked };
 }
 
 const agentRow = (m: Machine, id: string) => m.store.getAgentRow(id)!;
@@ -100,16 +102,33 @@ describe('DirectorySync.registerPending', () => {
     await m.store.enqueueThreadPost(m.identity, a.agentId, { body: 'hello', links: [], mentions: [] });
   });
 
-  it('a refused registration keeps its reason and the run goes on to the next agent', async () => {
-    const { relay, m, sync } = setup();
+  it('a refused registration revokes its connection and removes the agent; the run goes on to the next agent', async () => {
+    const { relay, m, sync, revoked } = setup();
     const a = await seedLocalAgent(m, relay, { displayName: 'First' });
     const b = await seedLocalAgent(m, relay, { displayName: 'Second' });
     relay.inject({ route: 'registerAgent', times: 1 }, { kind: 'error', code: 'connection_unavailable', details: { connectionId: a.relayConnectionId } });
     const r = await sync.registerPending();
     expect(r).toEqual({ outcome: 'done', registered: [b.agentId], conflicts: [], refused: [a.agentId] });
-    expect(agentRow(m, a.agentId).directory_state).toBe('local');
-    expect(agentRow(m, a.agentId).directory_error).toBe(REGISTRATION_REFUSED_COPY);
+    expect(revoked).toEqual([a.relayConnectionId]);
+    expect(m.store.getAgentRow(a.agentId)).toBeNull();
     expect(agentRow(m, b.agentId).directory_state).toBe('registered');
+    // Nothing is left to register again on the next run.
+    const from = relay.requests.length;
+    expect(await sync.registerPending()).toEqual({ outcome: 'done', registered: [], conflicts: [], refused: [] });
+    expect(routesSince(relay, m.device.deviceId, from)).toEqual([]);
+  });
+
+  it('a refused registration whose revoke fails still removes the agent', async () => {
+    const { relay, m } = setup();
+    const a = await seedLocalAgent(m, relay);
+    relay.inject({ route: 'registerAgent', times: 1 }, { kind: 'error', code: 'connection_unavailable', details: { connectionId: a.relayConnectionId } });
+    const sync = new DirectorySync({
+      store: m.store, transport: m.transport, isRunning: () => true, isThreadsKilled: () => false, logger: m.logger,
+      captureSeamError: () => undefined,
+      connections: { revokeUnclaimed: async () => { throw new Error('offline'); } },
+    });
+    expect(await sync.registerPending()).toEqual({ outcome: 'done', registered: [], conflicts: [], refused: [a.agentId] });
+    expect(m.store.getAgentRow(a.agentId)).toBeNull();
   });
 
   it('a transient failure ends the run; the next run registers', async () => {

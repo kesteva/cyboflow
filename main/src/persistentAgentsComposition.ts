@@ -208,7 +208,11 @@ export function composePersistentAgents(deps: PersistentAgentsCompositionDeps): 
       onThreadsEnabled: () => signInChanged(),
     });
     feedRef = feed;
-    const directory = new DirectorySync({ ...common, onRegistered: () => feed.kick() });
+    const directory = new DirectorySync({
+      ...common,
+      connections: { revokeUnclaimed: (connectionId) => conn().revokeUnclaimed(connectionId) },
+      onRegistered: () => feed.kick(),
+    });
     const binder = new ConnectionBinder({
       ...common, now,
       onBound: () => {

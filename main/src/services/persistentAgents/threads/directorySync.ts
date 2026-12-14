@@ -16,8 +16,10 @@
  *   again on sign-in; one run at a time, a call during a run causes exactly one more run. Agents of another account are never registered. The request is
  *   named by a clientOpId derived from the agent and its connection, so a repeat after a lost response gets the
  *   original answer.
- * - A refusal (the connection cannot be used) is kept on the agent's row and the run moves on to the next agent;
- *   a transient failure ends the run (the next trigger retries).
+ * - A refusal (the connection cannot be used) ends that connect as F1 does: the new relay connection is revoked (the
+ *   v1 revoke of an unclaimed connection, best effort) and the agent's local rows are removed, so nothing is left
+ *   that only this computer can see; the run moves on to the next agent. A transient failure ends the run (the next
+ *   trigger retries with the same clientOpId).
  * - renameAgent() renames an agent's name, handle, or both. It checks them and that no other agent on this
  *   machine uses the handle, sends what changed to the directory in one request (PATCH /agents/:id; a handle
  *   taken there is refused as HandleTakenError and nothing is renamed), then writes both on this machine.
@@ -42,6 +44,7 @@ import {
 } from '../../../orchestrator/persistentAgents/persistentAgentStore';
 import { AgentNotFoundError, HandleTakenError } from '../errors';
 import { ConnectorError } from '../connectorErrors';
+import type { ConnectionService } from '../connectionService';
 import {
   THREADS_ERROR_CODES as CODE,
   isThreadsTransportError,
@@ -58,19 +61,17 @@ import {
   type ThreadsWorkPauseReason,
 } from './threadsWork';
 
-/** Kept on an agent whose registration the directory refused (its connection cannot be used). */
-export const REGISTRATION_REFUSED_COPY =
-  'This agent could not be added to your cyboflow account. Reconnect it to use it from your other computers.';
-
 export type DirectorySyncStore = Pick<
   PersistentAgentStore,
-  'listAgentsToRegister' | 'markAgentRegistered' | 'recordAgentDirectoryError' | 'renameAgent'
+  'listAgentsToRegister' | 'markAgentRegistered' | 'abortConnectionCreate' | 'renameAgent'
   | 'getAgentRow' | 'isHandleTakenLocally' | 'listAgentsOwingDirectoryName' | 'clearDirectoryNameOwed'
 >;
 
 export interface DirectorySyncDeps {
   store: DirectorySyncStore;
   transport: ThreadsTransport;
+  /** The v1 revoke of a connection the directory refused to take. */
+  connections: Pick<ConnectionService, 'revokeUnclaimed'>;
   isRunning(): boolean;
   isThreadsKilled(): boolean;
   logger: LoggerLike;
@@ -88,7 +89,7 @@ export type DirectoryRunResult =
     registered: string[];
     /** Registered under a provisional handle: the user has to rename them. */
     conflicts: string[];
-    /** Refused by the directory (the reason is kept on the row). */
+    /** Refused by the directory (their connection revoked and their local rows removed). */
     refused: string[];
   }
   | { outcome: 'paused'; reason: ThreadsWorkPauseReason }
@@ -204,8 +205,8 @@ export class DirectorySync {
         if (err.kind !== 'conflict' || !err.hasCode(CODE.connection_unavailable)) {
           this.deps.captureSeamError('threads-directory', err, { errorKind: err.code });
         }
-        await this.deps.store.recordAgentDirectoryError(agent.agentId, REGISTRATION_REFUSED_COPY);
         this.deps.logger.warn('[persistent-agents] agent registration refused', { agentId: agent.agentId, code: err.code });
+        await this.discardRefused(agent);
         return { kind: 'refused' };
       case 'paused':
         return { kind: 'stop', result: { outcome: 'paused', reason: err.code === 'identity_changed' ? 'identity_changed' : 'unavailable' } };
@@ -219,6 +220,21 @@ export class DirectorySync {
         this.deps.logger.info('[persistent-agents] agent registration will be retried', { code: err.code, error: errorName(err) });
         return { kind: 'stop', result: { outcome: 'failed', code: err.code, retryAfterMs: err.retryAfterMs } };
     }
+  }
+
+  /**
+   * A registration the directory refused for good (its answer to this clientOpId does not change): the relay
+   * connection nothing will claim is revoked, best effort, and the agent's local rows go, as a refused connect does.
+   */
+  private async discardRefused(agent: AgentToRegister): Promise<void> {
+    try {
+      await this.deps.connections.revokeUnclaimed(agent.connectionId);
+    } catch (err) {
+      this.deps.logger.warn('[persistent-agents] the connection of a refused registration could not be revoked', {
+        agentId: agent.agentId, error: errorName(err),
+      });
+    }
+    await this.deps.store.abortConnectionCreate(agent.connectionId, 'Not added to the account');
   }
 
   /**

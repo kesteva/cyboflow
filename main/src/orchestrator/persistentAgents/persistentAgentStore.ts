@@ -429,11 +429,6 @@ export class PersistentAgentStore {
     return directoryWrites.markAgentRegistered(this.core, identity, agentId, view);
   }
 
-  /** The directory refused this agent's registration (kept while it stays unregistered). */
-  recordAgentDirectoryError(agentId: string, message: string): Promise<void> {
-    return directoryWrites.recordAgentDirectoryError(this.core, agentId, message);
-  }
-
   /**
    * Rename on this machine (the handle, the name, or both, in one transaction); with `relay`, the directory entry
    * the rename was accepted with is recorded too.

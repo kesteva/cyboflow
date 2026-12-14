@@ -31,7 +31,7 @@ import {
   type ConnectionRow,
   type ThreadsIdentity,
 } from '../rows';
-import { MAX_ERROR_CHARS, a, mergeRemoteJson, type StoreCore } from './storeCore';
+import { a, mergeRemoteJson, type StoreCore } from './storeCore';
 import { ensureHomeThreadInTxn } from './threadWrites';
 import { cut } from './sanitize';
 import { getAgentRow } from './reads';
@@ -44,6 +44,8 @@ export interface AgentToRegister {
   handle: string;
   displayName: string;
   vendor: string;
+  /** Its current connection (the local row). */
+  connectionId: string;
   /** The relay connection id of its current connection. */
   relayConnectionId: string;
 }
@@ -55,7 +57,7 @@ export interface AgentToRegister {
  */
 export function listAgentsToRegister(core: StoreCore, identity: ThreadsIdentity): AgentToRegister[] {
   const rows = core.stmt(
-    `SELECT a.id, a.handle, a.display_name, a.vendor, a.account_id, a.origin, c.remote_id, c.remote_json
+    `SELECT a.id, a.handle, a.display_name, a.vendor, a.account_id, a.origin, c.id AS connection_id, c.remote_id, c.remote_json
        FROM persistent_agents a
        JOIN persistent_agent_connections c ON c.agent_id = a.id AND c.is_current = 1
       WHERE a.directory_state = 'local' AND a.archived_at IS NULL
@@ -63,7 +65,7 @@ export function listAgentsToRegister(core: StoreCore, identity: ThreadsIdentity)
       ORDER BY a.created_at ASC, a.id ASC`,
   ).all() as Array<{
     id: string; handle: string; display_name: string; vendor: string; account_id: string | null; origin: string | null;
-    remote_id: string; remote_json: string | null;
+    connection_id: string; remote_id: string; remote_json: string | null;
   }>;
   const out: AgentToRegister[] = [];
   for (const r of rows) {
@@ -73,7 +75,10 @@ export function listAgentsToRegister(core: StoreCore, identity: ThreadsIdentity)
       const remote = parseRemote(r.remote_json);
       if (remote.accountId !== identity.accountId || remote.origin !== identity.origin) continue;
     }
-    out.push({ agentId: r.id, handle: r.handle, displayName: r.display_name, vendor: r.vendor, relayConnectionId: r.remote_id });
+    out.push({
+      agentId: r.id, handle: r.handle, displayName: r.display_name, vendor: r.vendor, connectionId: r.connection_id,
+      relayConnectionId: r.remote_id,
+    });
   }
   return out;
 }
@@ -179,16 +184,6 @@ export function markAgentRegistered(
         WHERE id = ? AND account_id IS NULL AND origin IS NULL`,
     ).run(identity.accountId, identity.origin, now, agentId);
     return { result: true, emits: [a('agents', agentId)] };
-  });
-}
-
-/** The directory refused to register this agent: keep why, for the agent's card. Only while still unregistered. */
-export function recordAgentDirectoryError(core: StoreCore, agentId: string, message: string): Promise<void> {
-  return core.write(agentId, () => {
-    const r = core.stmt(
-      `UPDATE persistent_agents SET directory_error = ?, updated_at = ? WHERE id = ? AND directory_state = 'local'`,
-    ).run(cut(message, MAX_ERROR_CHARS), core.iso(), agentId);
-    return { result: undefined, emits: r.changes === 1 ? [a('agents', agentId)] : [] };
   });
 }
 

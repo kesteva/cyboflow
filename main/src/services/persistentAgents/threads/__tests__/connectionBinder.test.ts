@@ -31,7 +31,7 @@ async function setup() {
     store: m.store, transport: m.transport, isRunning: () => m.env.running, isThreadsKilled: () => m.env.killed,
     logger: m.logger, captureSeamError: (seam: string, err: unknown) => { m.seamErrors.push({ seam, err }); },
   };
-  await new DirectorySync(common).registerPending();
+  await new DirectorySync({ ...common, connections: { revokeUnclaimed: async () => undefined } }).registerPending();
   const bound: string[] = [];
   const binder = new ConnectionBinder({ ...common, now: clock.now, onBound: (id) => bound.push(id) });
   return { relay, clock, m, a, binder, bound };

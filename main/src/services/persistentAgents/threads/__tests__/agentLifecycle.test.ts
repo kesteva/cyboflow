@@ -76,7 +76,7 @@ async function setup() {
   const { relay, m, other } = base;
   const directory = new DirectorySync({
     store: m.store, transport: m.transport, isRunning: () => true, isThreadsKilled: () => false, logger: m.logger,
-    captureSeamError: () => undefined,
+    captureSeamError: () => undefined, connections: { revokeUnclaimed: async () => undefined },
   });
   const agent = await seedLocalAgent(m, relay, { displayName: 'Muse' });
   await directory.registerPending();
@@ -369,7 +369,7 @@ describe('AgentLifecycle: repair, probe', () => {
     const ownerAgent = await seedLocalAgent(owner, relay, { displayName: 'Muse' });
     await new DirectorySync({
       store: owner.store, transport: owner.transport, isRunning: () => true, isThreadsKilled: () => false, logger: owner.logger,
-      captureSeamError: () => undefined,
+      captureSeamError: () => undefined, connections: { revokeUnclaimed: async () => undefined },
     }).registerPending();
     const { m, lifecycle } = await machine({ relay });
     m.feed.start();
