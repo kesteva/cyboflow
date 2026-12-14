@@ -400,10 +400,11 @@ function insertMirrorConnectionInTxn(
 
 /**
  * Adopt an agent another computer created: an agent row (directory_state 'adopted', the account stamp, the
- * directory's generation and handle), a read-only mirror of its connection, and its home thread (thread id =
- * agent id, so a replay never makes a second one). It needs no pairing and holds no secret. When its handle is
- * taken by another agent on this machine it gets a placeholder handle and shows as needing a rename. Runs INSIDE
- * the caller's transaction; returns false (nothing written) for a malformed entry.
+ * directory's generation and handle), its connection row as the directory reports it, and its home thread (thread
+ * id = agent id, so a replay never makes a second one). Every connection action works on it from here as on an
+ * agent this computer created. When its handle is taken by another agent on this machine it gets a placeholder
+ * handle and shows as needing a rename. Runs INSIDE the caller's transaction; returns false (nothing written) for
+ * a malformed entry.
  */
 export function adoptAgentInTxn(core: StoreCore, identity: ThreadsIdentity, agent: DirectoryAgentView, now: string): boolean {
   if (!isAgentId(agent.agentId) || !isAgentHandle(agent.handle) || typeof agent.vendor !== 'string') return false;

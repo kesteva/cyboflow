@@ -112,8 +112,7 @@ them off again stops everything the same way.
   finishes when the call answers (the new connection is current at once, nothing waits for a reply). Pair the new
   connection in the vendor and do not press anything else. -> once the vendor has paired, cyboflow cloud sends the
   test message by itself (the desktop sends none; "Send a test message" stays as the fallback in Pairing details);
-  the pairing note in the thread says cyboflow sends a test message and does not ask you to send one; when the
-  agent picks it up the connection shows verified on A and B, and the thread shows the test message above the
+  the thread shows "Pairing confirmed"; when the agent picks it up the connection shows verified on A and B, and the thread shows the test message above the
   agent's reply, each once.
 - [ ] Replace the same agent on A and on B at the same moment. -> exactly one wins; the loser shows a conflict
   and the connection it created is revoked.

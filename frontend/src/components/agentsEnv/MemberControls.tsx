@@ -10,10 +10,9 @@ import { failureCopyAndUnlock } from './agentsVocabulary';
 import type { AgentViewT } from './types';
 
 /**
- * Stop, Pairing details, Reconnect, the connection line and the capability chips of one agent. Pairing details and
- * Reconnect work from any computer, an adopted agent included (they are account operations: a new code for the
- * same connection, or a new connection made here). Stop is offered only for a connection this computer made: one
- * it only mirrors from the account holds no secret, and no vendor control goes through the account. The thread
+ * Stop, Pairing details, Reconnect, the connection line and the capability chips of one agent. All of them work
+ * from any computer, an adopted agent included (they are account operations: a new code for the same connection,
+ * or a new connection made here). Stop shows whenever the connector declares the interrupt verb. The thread
  * header shows them inline for a one-agent thread (`lead` fills the start of the first row, `trailing` the end of
  * its buttons) and inside the member popover for a thread with several.
  */
