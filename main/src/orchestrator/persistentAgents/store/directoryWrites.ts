@@ -472,6 +472,10 @@ export function adoptAgentInTxn(core: StoreCore, identity: ThreadsIdentity, agen
  *   addressing or branch effect), except while this machine still owes the directory a newer name
  *   (directory_name_owed): that name is kept and sent; once the directory reports it, nothing is owed.
  * - Archived in the directory: archived here. An adopted agent also follows an unarchive.
+ * - While a replace runs on the agent (operation 'replace'), the reported connection is not switched yet: the
+ *   directory has already raised the generation, but still names the old connection (or none, after a disconnect).
+ *   The current row is left alone (it may be the replace's new connection, installed here from the replace's
+ *   answer); the report once the replace finished decides.
  * - No connection (disconnected elsewhere): the current row is revoked, its remote revoke done.
  * - The same connection reported pending under a higher generation (re-paired elsewhere): a verified or stale
  *   current row goes back to pending.
@@ -505,6 +509,7 @@ export function applyDirectoryChangesInTxn(
   } else if (adopted && agent.archived === false) {
     core.stmt('UPDATE persistent_agents SET archived_at = NULL, updated_at = ? WHERE id = ?').run(now, before.id);
   }
+  if (agent.operation === 'replace') return;
   const cur = core.stmt('SELECT * FROM persistent_agent_connections WHERE agent_id = ? AND is_current = 1').get(before.id) as
     ConnectionRow | undefined;
   const c = agent.connection;

@@ -164,6 +164,11 @@ export class PersistentAgentStore {
     return connectionWrites.discardSwapTarget(this.core, connectionId);
   }
 
+  /** A retired connection an older build was still revoking (boot cleanup): 'done' when revoked, else 'gave_up'. */
+  settleLeftoverRevoke(connectionId: string, revoked: boolean): Promise<boolean> {
+    return connectionWrites.settleLeftoverRevoke(this.core, connectionId, revoked);
+  }
+
   /** Requires the current connection to be revoked (or absent). */
   archiveAgent(agentId: string): Promise<void> {
     return agentWrites.archiveAgent(this.core, agentId);
@@ -230,6 +235,11 @@ export class PersistentAgentStore {
   /** Swap targets an older build left (boot cleanup). */
   listResumableSwaps(): ConnectionRow[] {
     return reads.listResumableSwaps(this.core);
+  }
+
+  /** Retired connections an older build was still revoking (boot cleanup). */
+  listLeftoverRevokes(): ConnectionRow[] {
+    return reads.listLeftoverRevokes(this.core);
   }
 
   listCreatingRemote(): ConnectionRow[] {

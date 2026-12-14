@@ -1,6 +1,6 @@
 /**
  * Connection rows: create/complete/abort, state, staleness, descriptor refresh, remote patches, and the boot
- * cleanup of a swap target an older build left.
+ * cleanup of what an older build left (a swap target, a retired connection it was still revoking).
  *
  * Part of the persistent-agents store (storeCore.ts has the write discipline): each function takes the
  * StoreCore; a write runs as one queued transaction and emits after it commits.
@@ -178,6 +178,24 @@ export async function patchRemote(
     core.stmt('UPDATE persistent_agent_connections SET remote_json = ?, updated_at = ? WHERE id = ?')
       .run(merged, core.iso(), connectionId);
     return { result: undefined, emits: [a('connection', conn.agent_id)] };
+  });
+}
+
+/**
+ * A retired connection an older build was still revoking (boot cleanup; nothing retries a revoke now): 'done' once
+ * the boot's one revoke succeeded, else 'gave_up' (the agent card says so and points to the Devices page). Only on a
+ * non-current row still 'pending'.
+ */
+export async function settleLeftoverRevoke(core: StoreCore, connectionId: string, revoked: boolean): Promise<boolean> {
+  return core.write(queueKeyForConnection(core, connectionId), () => {
+    const row = getConnectionRow(core, connectionId);
+    if (!row || row.is_current === 1 || row.remote_revoke_state !== 'pending') return { result: false, emits: [] };
+    core.stmt(
+      `UPDATE persistent_agent_connections
+          SET remote_revoke_state = ?, remote_revoke_next_at = NULL, updated_at = ?
+        WHERE id = ?`,
+    ).run(revoked ? 'done' : 'gave_up', core.iso(), connectionId);
+    return { result: true, emits: [a('connection', row.agent_id)] };
   });
 }
 

@@ -131,7 +131,7 @@ describe('the pairing cache', () => {
     const fake = createFakeConnector({ now: () => h.clock.now() });
     h = makeHarness({ connectors: [fake] });
     const r = await connectBridge('Muse', 'relay-http');
-    h.connections.rememberPairing(r.relayConnectionId, r.pairing);
+    h.connections.rememberPairing(r.relayConnectionId, null, r.pairing);
     const cached = h.connections.getPairing(r.connectionId);
     expect(cached).toMatchObject({ connectionId: r.connectionId, oneTimeToken: null, instructionBrief: null, mcpUrl: r.pairing?.mcpUrl });
     // Another local row for the same relay connection (a mirror the feed inserted in its place) finds it too.
@@ -142,6 +142,20 @@ describe('the pairing cache', () => {
     setConn(other.connectionId, { remote_id: null });
     setConn(r.connectionId, { remote_id: r.relayConnectionId });
     h.clock.advance(10 * 60_000);
+    expect(h.connections.getPairing(r.connectionId)).toBeNull();
+  });
+
+  it('is forgotten once the agent\'s generation moves past the one it was issued under (a new code voids it)', async () => {
+    const fake = createFakeConnector({ now: () => h.clock.now() });
+    h = makeHarness({ connectors: [fake] });
+    const r = await connectBridge('Muse');
+    h.raw.prepare('UPDATE persistent_agents SET relay_generation = 3 WHERE id = ?').run(r.agentId);
+    h.connections.rememberPairing(r.relayConnectionId, 3, r.pairing);
+    expect(h.connections.getPairing(r.connectionId)?.pairingCode).toBe(r.pairing?.pairingCode);
+    // Another computer issued a new code: the feed raised the generation held here.
+    h.raw.prepare('UPDATE persistent_agents SET relay_generation = 4 WHERE id = ?').run(r.agentId);
+    expect(h.connections.getPairing(r.connectionId)).toBeNull();
+    h.raw.prepare('UPDATE persistent_agents SET relay_generation = 3 WHERE id = ?').run(r.agentId);
     expect(h.connections.getPairing(r.connectionId)).toBeNull();
   });
 });
@@ -186,6 +200,43 @@ describe('boot', () => {
     });
     await h.connections.recoverOnBoot();
     expect(agentCount()).toBe(0);
+  });
+
+  it('a swap target past the point where the older build may have sent the replace is removed but not revoked', async () => {
+    const fake = createFakeConnector();
+    h = makeHarness({ connectors: [fake] });
+    const { agentId, connectionId } = await connectBridge();
+    const leftover = await connectBridge('Leftover');
+    setConn(leftover.connectionId, {
+      agent_id: agentId, is_current: 0, swap_state: 'activating', swap_from_connection_id: connectionId,
+    });
+    h.raw.prepare('DELETE FROM persistent_agents WHERE id = ?').run(leftover.agentId);
+    await h.connections.recoverOnBoot();
+    expect(fake.calls.filter((c) => c.method === 'disconnect')).toEqual([]);
+    expect(conn(leftover.connectionId)).toBeUndefined();
+    expect(conn(connectionId)).toMatchObject({ is_current: 1 });
+  });
+
+  it('a retired connection an older build was still revoking gets one revoke: done, or given up', async () => {
+    const fake = createFakeConnector();
+    h = makeHarness({ connectors: [fake] });
+    const { agentId } = await connectBridge();
+    const ok = await connectBridge('Ok');
+    const fails = await connectBridge('Fails');
+    for (const x of [ok, fails]) {
+      setConn(x.connectionId, { agent_id: agentId, is_current: 0, state: 'revoked', remote_revoke_state: 'pending', remote_revoke_attempts: 3 });
+      h.raw.prepare('DELETE FROM persistent_agents WHERE id = ?').run(x.agentId);
+    }
+    const snapshot = h.connections.captureBootState();
+    expect(new Set(snapshot.revokes)).toEqual(new Set([ok.connectionId, fails.connectionId]));
+    const order = snapshot.revokes;
+    for (const id of order) {
+      if (id === fails.connectionId) fake.script.pushDisconnect(new ConnectorError('retryable', 'down'));
+      else fake.script.pushDisconnect(undefined);
+    }
+    await h.connections.recoverOnBoot(snapshot);
+    expect(conn(ok.connectionId)).toMatchObject({ remote_revoke_state: 'done' });
+    expect(conn(fails.connectionId)).toMatchObject({ remote_revoke_state: 'gave_up' });
   });
 
   it('a swap target an older build left is revoked (best effort) and removed; the current connection is untouched', async () => {

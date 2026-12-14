@@ -402,7 +402,7 @@ export function lifecycleConnections(m: Machine, relay: FakeThreadsRelay) {
         revoked.push(remoteId);
       }
     },
-    rememberPairing(relayConnectionId, payload) {
+    rememberPairing(relayConnectionId, _generation, payload) {
       remembered.set(relayConnectionId, payload);
     },
   };

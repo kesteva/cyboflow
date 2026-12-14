@@ -132,6 +132,13 @@ export function listResumableSwaps(core: StoreCore): ConnectionRow[] {
   return core.stmt('SELECT * FROM persistent_agent_connections WHERE swap_state IS NOT NULL').all() as ConnectionRow[];
 }
 
+/** Retired connections an older build was still revoking (boot cleanup). */
+export function listLeftoverRevokes(core: StoreCore): ConnectionRow[] {
+  return core.stmt(
+    `SELECT * FROM persistent_agent_connections WHERE is_current = 0 AND remote_revoke_state = 'pending'`,
+  ).all() as ConnectionRow[];
+}
+
 export function listCreatingRemote(core: StoreCore): ConnectionRow[] {
   return core.stmt(`SELECT * FROM persistent_agent_connections WHERE connect_state = 'creating_remote'`).all() as ConnectionRow[];
 }

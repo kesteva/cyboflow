@@ -6,10 +6,13 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import type { ConnectInput } from '../../../../../../shared/types/persistentAgents';
 import { FakeThreadsRelay, type FakeThreadsDevice } from '../../connectors/bridge/__tests__/fakeThreadsRelay';
+import { decodeFeedCursor, encodeFeedCursor, type DirectoryAgentView } from '../../../../../../shared/types/relayProtocol';
 import { ConnectorError } from '../../connectorErrors';
 import { THREADS_ACTION_COPY } from '../threadsErrors';
 import type { ThreadsTransport } from '../../threadsContract';
-import { AgentLifecycle, LIFECYCLE_STEP_RETRIES } from '../agentLifecycle';
+import {
+  AgentLifecycle, LIFECYCLE_ACTION_DEADLINE_MS, LIFECYCLE_STEP_BACKOFF_CAP_MS, LIFECYCLE_STEP_BACKOFF_MS, LIFECYCLE_STEP_RETRIES,
+} from '../agentLifecycle';
 import { DirectorySync } from '../directorySync';
 import {
   LIFECYCLE_PAIRING_CODE as CODE, SharedClock, afterAnswer, lifecycleConnections, makeMachine, op, seedLocalAgent, uuidIds,
@@ -38,9 +41,10 @@ function spying(t: ThreadsTransport): { transport: ThreadsTransport; calls: Arra
   return { transport, calls };
 }
 
-async function machine(opts: { relay?: FakeThreadsRelay } = {}) {
+async function machine(opts: { relay?: FakeThreadsRelay; sleep?: (ms: number, clock: SharedClock) => Promise<void> } = {}) {
   const relay = opts.relay ?? new FakeThreadsRelay();
   const clock = new SharedClock(relay);
+  const slept: number[] = [];
   const m = makeMachine(relay, clock, { newId: uuidIds() });
   machines.push(m);
   const spy = spying(m.transport);
@@ -57,10 +61,13 @@ async function machine(opts: { relay?: FakeThreadsRelay } = {}) {
     captureSeamError: (seam, err) => { m.seamErrors.push({ seam, err }); },
     newClientOpId: () => op('lc'),
     onChanged: (id) => changed.push(id),
-    sleep: async () => undefined,
+    sleep: async (ms) => {
+      slept.push(ms);
+      await opts.sleep?.(ms, clock);
+    },
   });
   const other = relay.device({ deviceId: 'dev_other' });
-  return { relay, clock, m, lifecycle, spy, other, changed, ...fake };
+  return { relay, clock, m, lifecycle, spy, other, changed, slept, ...fake };
 }
 
 /** One machine with one registered agent whose current connection is bound. */
@@ -141,6 +148,35 @@ describe('AgentLifecycle: connect', () => {
     expect(revoked).toEqual([]);
   });
 
+  it('a registration that never reached the directory (network errors, no answer) revokes the new connection', async () => {
+    const { relay, m, lifecycle, spy, revoked } = await machine();
+    relay.inject({ route: 'registerAgent', times: LIFECYCLE_STEP_RETRIES + 1 }, { kind: 'network' });
+    await expect(lifecycle.connect(input())).rejects.toMatchObject({ name: 'ConnectorError', kind: 'retryable' });
+    expect(spy.calls.filter((c) => c.route === 'registerAgent')).toHaveLength(LIFECYCLE_STEP_RETRIES + 1);
+    expect(agentCount(m)).toBe(0);
+    expect(revoked).toHaveLength(1);
+    expect(relay.connectionInfo(revoked[0])?.active).toBe(false);
+  });
+
+  it('repeats wait a backoff, the server\'s retry-after when it named one, capped', async () => {
+    const { relay, lifecycle, slept } = await machine();
+    relay.inject({ route: 'registerAgent' }, { kind: 'network' });
+    relay.inject({ route: 'registerAgent' }, { kind: 'error', code: 'unavailable', details: { retryAfter: 60 }, retryAfterMs: 60_000 });
+    const r = await lifecycle.connect(input());
+    expect(r.pairing?.pairingCode).toBe(CODE);
+    expect(slept).toEqual([LIFECYCLE_STEP_BACKOFF_MS, LIFECYCLE_STEP_BACKOFF_CAP_MS]);
+  });
+
+  it('past the deadline no new attempt starts: a bind still running answers as not finished', async () => {
+    const { relay, m, lifecycle, spy } = await machine({ sleep: async (ms, clock) => { clock.advance(ms); } });
+    relay.inject({ route: 'bindAgent', times: 10 }, { kind: 'error', code: 'unavailable', details: { retryAfter: 1 }, retryAfterMs: 1000 });
+    afterAnswer(m, 'registerAgent', async () => { relay.advance(LIFECYCLE_ACTION_DEADLINE_MS - 1500); });
+    const r = await lifecycle.connect(input());
+    expect(r.pairing).toBeNull();
+    // One bind, one repeat after 1 s; the next would start past the deadline.
+    expect(spy.calls.filter((c) => c.route === 'bindAgent')).toHaveLength(2);
+  });
+
   it('a lost registration answer is repeated under the same clientOpId and the connect goes on', async () => {
     const { relay, lifecycle } = await machine();
     relay.inject({ route: 'registerAgent' }, { kind: 'lost_response' });
@@ -209,14 +245,56 @@ describe('AgentLifecycle: reconnect', () => {
     expect(m.store.getAgentRow(agent.agentId)?.relay_generation).toBe(2);
   });
 
-  it('a replace that could not be confirmed revokes nothing (it may be running onto the new connection)', async () => {
+  it('a replace that never reached the directory revokes the new connection', async () => {
     const { relay, m, lifecycle, agent, revoked } = await setup();
     await revokeCurrent(m, relay, agent);
     relay.inject({ route: 'replaceAgent', times: LIFECYCLE_STEP_RETRIES + 1 }, { kind: 'network' });
     await expect(lifecycle.reconnect({ agentId: agent.agentId, connection: { kind: 'bridge', connectorId: 'bridge', transport: 'relay-mcp' } }))
       .rejects.toMatchObject({ kind: 'retryable' });
+    expect(revoked).toHaveLength(1);
+    expect(rows(m, agent.agentId).map((x) => x.id)).toEqual([agent.connectionId]);
+  });
+
+  it('a replace that could not be confirmed revokes nothing (it may be running onto the new connection)', async () => {
+    const { relay, m, lifecycle, agent, revoked } = await setup();
+    await revokeCurrent(m, relay, agent);
+    relay.inject({ route: 'replaceAgent', times: LIFECYCLE_STEP_RETRIES + 1 }, { kind: 'lost_response' });
+    await expect(lifecycle.reconnect({ agentId: agent.agentId, connection: { kind: 'bridge', connectorId: 'bridge', transport: 'relay-mcp' } }))
+      .rejects.toMatchObject({ kind: 'retryable' });
     expect(revoked).toEqual([]);
     expect(rows(m, agent.agentId).map((x) => x.id)).toEqual([agent.connectionId]);
+  });
+
+  it('a report written while the replace still runs (generation raised, connection not switched) leaves the new connection current', async () => {
+    const { relay, m, lifecycle, agent, other } = await setup();
+    await revokeCurrent(m, relay, agent);
+    m.feed.start();
+    await m.feed.runNow();
+    m.feed.stop();
+    const r = await lifecycle.reconnect({ agentId: agent.agentId, connection: { kind: 'bridge', connectorId: 'bridge', transport: 'relay-mcp' } });
+    const view = (await relayAgent(other, agent.agentId))!;
+    const held = m.store.getThreadsFeedState(m.identity)!.cursor!;
+    const at = decodeFeedCursor(held)!;
+    for (const connection of [null, { ...view.connection!, connectionId: agent.relayConnectionId, state: 'revoked' as const }]) {
+      const running: DirectoryAgentView = { ...view, generation: 2, connection, operation: 'replace' };
+      const cur = m.store.getThreadsFeedState(m.identity)!.cursor!;
+      await m.store.applyThreadsFeedPage(m.identity, {
+        cursor: encodeFeedCursor({ epoch: at.epoch, changeSeq: decodeFeedCursor(cur)!.changeSeq + 1 }), more: false,
+        rows: [{ type: 'agent', changeSeq: decodeFeedCursor(cur)!.changeSeq + 1, agent: running }],
+      }, { cursor: cur });
+      expect(m.store.getCurrentConnection(agent.agentId)).toMatchObject({ id: r.connectionId, state: 'pending' });
+    }
+  });
+
+  it('an agent stamped with another account is not registered under this one', async () => {
+    const { relay, m, lifecycle, spy } = await machine();
+    const agent = await seedLocalAgent(m, relay, { displayName: 'Old' });
+    await m.store.setConnectionState(agent.connectionId, { state: 'revoked' });
+    m.raw.prepare('UPDATE persistent_agents SET account_id = ?, origin = ? WHERE id = ?').run('acct_other', m.identity.origin, agent.agentId);
+    await expect(lifecycle.reconnect({ agentId: agent.agentId, connection: { kind: 'bridge', connectorId: 'bridge', transport: 'relay-mcp' } }))
+      .rejects.toMatchObject({ name: 'ConnectorError', code: 'other_account' });
+    expect(spy.calls).toEqual([]);
+    expect(m.store.getAgentRow(agent.agentId)?.relay_generation ?? null).toBeNull();
   });
 
   it('the feed brought the new connection first: its row is the one that becomes current', async () => {
@@ -269,6 +347,20 @@ describe('AgentLifecycle: repair, probe', () => {
     expect(row.state).toBe('pending');
     expect(JSON.parse(row.remote_json ?? '{}')).toMatchObject({ pairedClient: null, pairCalledAt: null });
     expect(relay.records(agent.agentId).filter((x) => x.system?.code === 'connection_repaired')).toHaveLength(2);
+  });
+
+  it('repair and probe repeat a 503 under the same clientOpId; the repeat of a finished repair answers once more', async () => {
+    const { relay, lifecycle, spy, agent } = await setup();
+    relay.inject({ route: 'repairAgent' }, { kind: 'error', code: 'unavailable', details: { retryAfter: 1 }, retryAfterMs: 1000 });
+    relay.inject({ route: 'probeAgent' }, { kind: 'lost_response' });
+    const r = await lifecycle.repair(agent.agentId);
+    expect(r.generation).toBe(2);
+    await lifecycle.probe(agent.agentId);
+    for (const route of ['repairAgent', 'probeAgent']) {
+      const ops = spy.calls.filter((c) => c.route === route).map((c) => (c.args[1] as { clientOpId: string }).clientOpId);
+      expect(ops).toHaveLength(2);
+      expect(new Set(ops).size).toBe(1);
+    }
   });
 
   it('works for an agent adopted from another computer (no "this computer made it" check)', async () => {
@@ -330,12 +422,25 @@ describe('AgentLifecycle: disconnect', () => {
     expect((await relayAgent(other, agent.agentId))?.connection).toBeNull();
   });
 
-  it('a failure fails the action: nothing is revoked here and nothing is left to retry', async () => {
-    const { relay, m, lifecycle, agent } = await setup();
-    relay.inject({ route: 'disconnectAgent' }, { kind: 'error', code: 'unavailable', details: { retryAfter: 1 }, retryAfterMs: 1000 });
+  it('a failure that outlasts the repeats fails the action: nothing is revoked here and nothing is left to retry', async () => {
+    const { relay, m, lifecycle, spy, agent } = await setup();
+    relay.inject({ route: 'disconnectAgent', times: LIFECYCLE_STEP_RETRIES + 1 }, {
+      kind: 'error', code: 'unavailable', details: { retryAfter: 1 }, retryAfterMs: 1000,
+    });
     await expect(lifecycle.disconnect(agent.agentId)).rejects.toMatchObject({ kind: 'retryable' });
+    const ops = spy.calls.filter((c) => c.route === 'disconnectAgent').map((c) => (c.args[1] as { clientOpId: string }).clientOpId);
+    expect(ops).toHaveLength(LIFECYCLE_STEP_RETRIES + 1);
+    expect(new Set(ops).size).toBe(1);
     const row = m.store.getConnectionRow(agent.connectionId)!;
     expect([row.state, row.remote_revoke_state]).toEqual(['pending', null]);
+  });
+
+  it('a lost answer is repeated under the same clientOpId and the disconnect completes', async () => {
+    const { relay, m, lifecycle, agent, other } = await setup();
+    relay.inject({ route: 'disconnectAgent' }, { kind: 'lost_response' });
+    await lifecycle.disconnect(agent.agentId);
+    expect(m.store.getConnectionRow(agent.connectionId)?.state).toBe('revoked');
+    expect((await relayAgent(other, agent.agentId))?.connection).toBeNull();
   });
 
   it('after another computer re-paired the same connection it is retried at the new generation', async () => {

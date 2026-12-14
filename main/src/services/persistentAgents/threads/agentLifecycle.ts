@@ -6,19 +6,23 @@
  * the account, whichever one created the agent.
  *
  * Each action first checks the threads work gate (signed in, threads available): closed, the action fails and
- * nothing is sent. A step that may repeat (register, bind, replace) is retried a bounded number of times with the
- * SAME clientOpId, so a repeat is idempotent in the directory. Every operation on an existing agent names the
- * generation this computer holds (persistent_agents.relay_generation); the directory refuses a stale one
- * (generation_conflict) and the answer's generation is recorded.
+ * nothing is sent. Every directory call (register, bind, replace, repair, probe, disconnect) is retried a bounded
+ * number of times, after a short backoff (the server's retry-after when it gave one), with the SAME clientOpId, so a
+ * repeat is idempotent in the directory; an action stops starting new attempts once LIFECYCLE_ACTION_DEADLINE_MS has
+ * passed. A step that failed without any attempt the directory may have taken is a definite refusal. Every
+ * operation on an existing agent names the generation this computer holds (persistent_agents.relay_generation); the
+ * directory refuses a stale one (generation_conflict) and the answer's generation is recorded.
  *
  * - Connect: create the connection (the connector's v1 create), register the agent over it, bind it; the pairing
- *   payload is returned only once the bind is done (null when it did not finish: the agent stays in the directory
- *   unbound, the binder finishes it, and the pairing card offers a new code). A registration the directory refused
- *   revokes the new connection and removes the local rows; one that could not be confirmed removes the local rows
- *   only (if the directory did take it, the feed brings the agent back).
+ *   payload is returned only once the bind is done (null when it did not finish, by the deadline or otherwise: the
+ *   agent stays in the directory unbound, the binder finishes it, and the pairing card offers a new code). A
+ *   registration the directory refused (or never received) revokes the new connection and removes the local rows;
+ *   one that could not be confirmed removes the local rows only (if the directory did take it, the feed brings the
+ *   agent back).
  * - Reconnect: only for an agent whose current connection is revoked or absent ("New pairing code" re-pairs a live
  *   one). Create a connection, then replace at once; a definite refusal revokes the new connection. An agent the
- *   directory does not know is registered over the new connection and bound instead.
+ *   directory does not know is registered over the new connection and bound instead (refused for an agent stamped
+ *   with another account).
  * - Repair: the same connection re-pairs under a new generation; the code comes back once.
  * - Probe: the manual test message; its pickup verifies the connection (the feed reports it).
  * - Disconnect: the directory's disconnect, awaited; the local row is revoked only once the directory accepted (or
@@ -85,6 +89,15 @@ export interface AgentLifecycleDeps {
 
 /** How many more times a repeatable step is tried after its first attempt. */
 export const LIFECYCLE_STEP_RETRIES = 2;
+/** The wait before the first repeat of a step (doubled for the next), unless the server named its own retry-after. */
+export const LIFECYCLE_STEP_BACKOFF_MS = 500;
+/** No wait between two attempts is longer than this, whatever retry-after the server named. */
+export const LIFECYCLE_STEP_BACKOFF_CAP_MS = 3_000;
+/**
+ * A user action starts no new attempt (a repeat, a bind poll) after this long; a request already sent still finishes
+ * (its own timeout bounds it). Connect then answers as a bind that did not finish.
+ */
+export const LIFECYCLE_ACTION_DEADLINE_MS = 45_000;
 /** How many times a bind still running is asked again before the action stops waiting for it. */
 export const BIND_POLLS = 3;
 export const BIND_POLL_MS = 500;
@@ -116,23 +129,10 @@ function repeats(err: unknown): boolean {
   return !isThreadsTransportError(err) || REPEAT_KINDS.has(err.kind);
 }
 
-/**
- * The first attempt plus up to LIFECYCLE_STEP_RETRIES more after one the directory may have taken. A refusal after
- * such an attempt says nothing about that attempt: the step gives up.
- */
-async function repeatable<T>(attempt: () => Promise<T>): Promise<StepEnd<T>> {
-  let ambiguous = false;
-  let last: unknown = null;
-  for (let i = 0; i <= LIFECYCLE_STEP_RETRIES; i++) {
-    try {
-      return { done: await attempt(), afterAmbiguous: ambiguous };
-    } catch (err) {
-      last = err;
-      if (!repeats(err)) return ambiguous ? { gaveUp: err } : { refused: err };
-      if (!isThreadsTransportError(err) || err.maybeReachedServer) ambiguous = true;
-    }
-  }
-  return { gaveUp: last };
+/** The wait before repeat number `n` (1-based) after `err`. */
+function backoffMs(err: unknown, n: number): number {
+  const named = isThreadsTransportError(err) ? err.retryAfterMs : null;
+  return Math.min(named ?? LIFECYCLE_STEP_BACKOFF_MS * 2 ** (n - 1), LIFECYCLE_STEP_BACKOFF_CAP_MS);
 }
 
 function isRegistered(agent: AgentRow): agent is AgentRow & { relay_generation: number } {
@@ -148,6 +148,41 @@ export class AgentLifecycle {
 
   private nowIso(): string {
     return this.deps.now().toISOString();
+  }
+
+  private nowMs(): number {
+    return this.deps.now().getTime();
+  }
+
+  /** The moment an action that starts now stops starting new attempts. */
+  private deadline(): number {
+    return this.nowMs() + LIFECYCLE_ACTION_DEADLINE_MS;
+  }
+
+  /**
+   * The first attempt plus up to LIFECYCLE_STEP_RETRIES more, each after a backoff and only while `deadlineMs` is
+   * ahead. Ends with the answer; or 'refused' when no attempt can have been taken by the directory (a refusal, or
+   * failures before anything reached it); or 'gaveUp' when one may have been (a refusal after such an attempt says
+   * nothing about that attempt).
+   */
+  private async repeatable<T>(attempt: () => Promise<T>, deadlineMs: number): Promise<StepEnd<T>> {
+    let ambiguous = false;
+    let last: unknown = null;
+    for (let i = 0; i <= LIFECYCLE_STEP_RETRIES; i++) {
+      if (i > 0) {
+        const wait = backoffMs(last, i);
+        if (this.nowMs() + wait >= deadlineMs) break;
+        await this.sleep(wait);
+      }
+      try {
+        return { done: await attempt(), afterAmbiguous: ambiguous };
+      } catch (err) {
+        last = err;
+        if (!repeats(err)) return ambiguous ? { gaveUp: err } : { refused: err };
+        if (!isThreadsTransportError(err) || err.maybeReachedServer) ambiguous = true;
+      }
+    }
+    return ambiguous ? { gaveUp: last } : { refused: last };
   }
 
   private newOpId(prefix: string): string {
@@ -204,17 +239,18 @@ export class AgentLifecycle {
   /** Connect a new agent: create, register, bind, all awaited (see the class doc). */
   async connect(input: ConnectInput): Promise<ConnectResultData> {
     const identity = this.requireIdentity();
+    const deadline = this.deadline();
     const created = await this.deps.connections.createAgentConnection(input, storeIdentity(identity));
     // The account directory holds Bridge connections only: a native connection stays this computer's.
     if (input.connection.kind !== 'bridge') return { agentId: created.agentId, connectionId: created.connectionId, pairing: created.pairing };
-    const reg = await repeatable(() => this.deps.transport.registerAgent({
+    const reg = await this.repeatable(() => this.deps.transport.registerAgent({
       agentId: created.agentId,
       clientOpId: registrationOpId(created.agentId, created.relayConnectionId),
       handle: created.handle,
       name: created.displayName,
       vendor: created.vendor,
       connectionId: created.relayConnectionId,
-    }, pinnedTo(identity)));
+    }, pinnedTo(identity)), deadline);
     if (!('done' in reg)) {
       const refused = 'refused' in reg;
       // Refused: the directory never took the connection, so it goes. Not confirmed: the directory may hold the agent
@@ -229,23 +265,30 @@ export class AgentLifecycle {
     const view = reg.done.agent;
     await this.deps.store.markAgentRegistered(storeIdentity(identity), created.agentId, view);
     this.changed(created.agentId);
-    const bound = await this.bind(identity, created.agentId, created.connectionId, created.relayConnectionId, view.generation);
+    const bound = await this.bind(identity, created.agentId, created.connectionId, created.relayConnectionId, view.generation, deadline);
     this.deps.logger.info('[persistent-agents] agent connected', { agentId: created.agentId, bound });
-    return this.answer(created.agentId, created.connectionId, created.relayConnectionId, bound ? created.pairing : null);
+    return this.answer(created.agentId, created.connectionId, created.relayConnectionId, view.generation, bound ? created.pairing : null);
   }
 
   /**
    * Bind the agent's current connection (relay id `relayConnectionId`), asking again while the directory says the
-   * bind is still running. Returns true once it is done; false when it did not finish (the binder finishes it).
+   * bind is still running. Returns true once it is done; false when it did not finish by `deadlineMs` (the binder
+   * finishes it).
    */
   private async bind(
     identity: ThreadsTransportIdentity, agentId: string, connectionId: string, relayConnectionId: string, generation: number,
+    deadlineMs: number,
   ): Promise<boolean> {
     for (let poll = 0; poll < BIND_POLLS; poll++) {
-      if (poll > 0) await this.sleep(BIND_POLL_MS);
-      const end = await repeatable(() => this.deps.transport.bindAgent(agentId, {
+      if (poll > 0) {
+        if (this.nowMs() + BIND_POLL_MS >= deadlineMs) break;
+        await this.sleep(BIND_POLL_MS);
+      } else if (this.nowMs() >= deadlineMs) {
+        break;
+      }
+      const end = await this.repeatable(() => this.deps.transport.bindAgent(agentId, {
         clientOpId: bindOpId(agentId, relayConnectionId), expectGeneration: generation,
-      }, pinnedTo(identity)));
+      }, pinnedTo(identity)), deadlineMs);
       if (!('done' in end)) {
         const err = 'refused' in end ? end.refused : end.gaveUp;
         await this.noteConflictGeneration(agentId, err);
@@ -266,10 +309,15 @@ export class AgentLifecycle {
     return false;
   }
 
-  /** The result of a connect or reconnect: the payload remembered (keyed by the relay connection) and returned. */
-  private answer(agentId: string, connectionId: string, relayConnectionId: string, pairing: PairingPayload | null): ConnectResultData {
+  /**
+   * The result of a connect or reconnect: the payload remembered (keyed by the relay connection, for the generation
+   * it was issued under) and returned.
+   */
+  private answer(
+    agentId: string, connectionId: string, relayConnectionId: string, generation: number, pairing: PairingPayload | null,
+  ): ConnectResultData {
     const payload = pairing === null ? null : { ...pairing, connectionId };
-    this.deps.connections.rememberPairing(relayConnectionId, payload);
+    this.deps.connections.rememberPairing(relayConnectionId, generation, payload);
     return { agentId, connectionId, pairing: payload };
   }
 
@@ -295,28 +343,34 @@ export class AgentLifecycle {
       const { connectionId } = await this.install(agent.id, d, null, null);
       return { agentId: agent.id, connectionId, pairing: d.outcome.pairing };
     }
+    const deadline = this.deadline();
     if (isRegistered(agent)) {
       if (!ownedBy(agent, identity)) throw new ConnectorError('paused', THREADS_ACTION_COPY.signedOut, { code: 'other_account' });
-      return this.replace(identity, agent, input);
+      return this.replace(identity, agent, input, deadline);
     }
-    return this.registerOver(identity, agent, input);
+    // An agent stamped with another account is never registered under this one.
+    if ((agent.account_id !== null || agent.origin !== null) && !ownedBy(agent, identity)) {
+      throw new ConnectorError('paused', THREADS_ACTION_COPY.signedOut, { code: 'other_account' });
+    }
+    return this.registerOver(identity, agent, input, deadline);
   }
 
   /** A registered agent: a new connection, then the directory's replace at once. */
   private async replace(
     identity: ThreadsTransportIdentity, agent: AgentRow & { relay_generation: number }, input: SwitchConnectionInput,
+    deadline: number,
   ): Promise<ConnectResultData> {
     const d = await this.deps.connections.createDetachedConnection(agent, input.connection);
     const clientOpId = this.newOpId('rpl');
-    const rep = await repeatable(() => this.deps.transport.replaceAgent(agent.id, {
+    const rep = await this.repeatable(() => this.deps.transport.replaceAgent(agent.id, {
       clientOpId, expectGeneration: agent.relay_generation, newConnectionId: d.relayConnectionId,
-    }, pinnedTo(identity)));
+    }, pinnedTo(identity)), deadline);
     if (!('done' in rep)) {
       const refused = 'refused' in rep;
       const err = refused ? rep.refused : rep.gaveUp;
       await this.noteConflictGeneration(agent.id, err);
-      // Revoked only after a definite refusal: after an attempt the directory may have taken, the replace onto this
-      // connection may be running, and the feed shows what happened.
+      // Revoked only after a definite refusal (or when no attempt reached the directory): after an attempt the
+      // directory may have taken, the replace onto this connection may be running, and the feed shows what happened.
       if (refused) await this.deps.connections.discardDetached(d);
       this.deps.logger.info('[persistent-agents] reconnect refused', {
         agentId: agent.id, refused, error: isThreadsTransportError(err) ? err.code : errorName(err),
@@ -327,20 +381,22 @@ export class AgentLifecycle {
     const { connectionId } = await this.install(agent.id, d, res.generation, res.state === 'done' ? 'bound' : 'importing');
     this.changed(agent.id);
     this.deps.logger.info('[persistent-agents] agent reconnected', { agentId: agent.id, generation: res.generation });
-    return this.answer(agent.id, connectionId, d.relayConnectionId, d.outcome.pairing);
+    return this.answer(agent.id, connectionId, d.relayConnectionId, res.generation, d.outcome.pairing);
   }
 
   /** An agent the directory does not know: registered over the new connection, then bound. */
-  private async registerOver(identity: ThreadsTransportIdentity, agent: AgentRow, input: SwitchConnectionInput): Promise<ConnectResultData> {
+  private async registerOver(
+    identity: ThreadsTransportIdentity, agent: AgentRow, input: SwitchConnectionInput, deadline: number,
+  ): Promise<ConnectResultData> {
     const d = await this.deps.connections.createDetachedConnection(agent, input.connection);
-    const reg = await repeatable(() => this.deps.transport.registerAgent({
+    const reg = await this.repeatable(() => this.deps.transport.registerAgent({
       agentId: agent.id,
       clientOpId: registrationOpId(agent.id, d.relayConnectionId),
       handle: agent.handle,
       name: agent.display_name,
       vendor: agent.vendor,
       connectionId: d.relayConnectionId,
-    }, pinnedTo(identity)));
+    }, pinnedTo(identity)), deadline);
     if (!('done' in reg)) {
       const refused = 'refused' in reg;
       if (refused) await this.deps.connections.discardDetached(d);
@@ -350,9 +406,9 @@ export class AgentLifecycle {
     const { connectionId } = await this.install(agent.id, d, view.generation, null);
     await this.deps.store.markAgentRegistered(storeIdentity(identity), agent.id, view);
     this.changed(agent.id);
-    const bound = await this.bind(identity, agent.id, connectionId, d.relayConnectionId, view.generation);
+    const bound = await this.bind(identity, agent.id, connectionId, d.relayConnectionId, view.generation, deadline);
     this.deps.logger.info('[persistent-agents] agent reconnected and registered', { agentId: agent.id, bound });
-    return this.answer(agent.id, connectionId, d.relayConnectionId, bound ? d.outcome.pairing : null);
+    return this.answer(agent.id, connectionId, d.relayConnectionId, view.generation, bound ? d.outcome.pairing : null);
   }
 
   private install(
@@ -373,15 +429,18 @@ export class AgentLifecycle {
     const cur = this.deps.store.getCurrentConnection(agentId);
     if (!cur) throw new AgentNotSendableError('no_connection');
     if (cur.state === 'revoked') throw new AgentNotSendableError('revoked');
-    let res;
-    try {
-      res = await this.deps.transport.repairAgent(agentId, {
-        clientOpId: this.newOpId('rep'), expectGeneration: agent.relay_generation,
-      }, pinnedTo(identity));
-    } catch (err) {
+    // One clientOpId for this user action: a repeat after a lost answer or a 503 (the repair still running) is the
+    // same repair, and one already finished answers with fresh credentials.
+    const clientOpId = this.newOpId('rep');
+    const end = await this.repeatable(() => this.deps.transport.repairAgent(agentId, {
+      clientOpId, expectGeneration: agent.relay_generation,
+    }, pinnedTo(identity)), this.deadline());
+    if (!('done' in end)) {
+      const err = 'refused' in end ? end.refused : end.gaveUp;
       await this.noteConflictGeneration(agentId, err);
       throw threadsActionError(err);
     }
+    const res = end.done;
     await this.deps.store.recordThreadsRepair(cur.id, res.generation, this.nowIso());
     this.deps.logger.info('[persistent-agents] connection re-paired through the directory', { agentId, generation: res.generation });
     return { connectionId: cur.id, generation: res.generation, pairingCode: res.pairingCode, token: res.token ?? null };
@@ -390,12 +449,12 @@ export class AgentLifecycle {
   /** Queue the manual test message to the agent's current connection; its pickup verifies the connection. */
   async probe(agentId: string): Promise<{ probeId: string; queuedAt: number }> {
     const { identity } = this.requireAgent(agentId);
-    try {
-      const res = await this.deps.transport.probeAgent(agentId, { clientOpId: this.newOpId('prb') }, pinnedTo(identity));
-      return { probeId: res.probeId, queuedAt: res.queuedAt };
-    } catch (err) {
-      throw threadsActionError(err);
-    }
+    const clientOpId = this.newOpId('prb');
+    const end = await this.repeatable(
+      () => this.deps.transport.probeAgent(agentId, { clientOpId }, pinnedTo(identity)), this.deadline(),
+    );
+    if (!('done' in end)) throw threadsActionError('refused' in end ? end.refused : end.gaveUp);
+    return { probeId: end.done.probeId, queuedAt: end.done.queuedAt };
   }
 
   // -------------------------------------------------------------------------
@@ -414,38 +473,39 @@ export class AgentLifecycle {
       return this.disconnected(agentId, cur, null);
     }
     const { identity } = this.requireAgent(agentId);
+    const deadline = this.deadline();
     let generation = agent.relay_generation;
     for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        const res = await this.deps.transport.disconnectAgent(agentId, {
-          clientOpId: disconnectOpId(cur.id, generation), expectGeneration: generation,
-        }, pinnedTo(identity));
-        return await this.disconnected(agentId, cur, res.generation);
-      } catch (err) {
-        const conflict = isThreadsTransportError(err) ? err.detailsOf(CODE.generation_conflict) : null;
-        if (conflict) {
-          await this.noteConflictGeneration(agentId, err);
-          const g = conflict.generation;
-          // Re-paired elsewhere: the user meant to disconnect this connection; once more at the new generation.
-          if (conflict.connectionId === cur.remote_id && attempt === 0 && typeof g === 'number') {
-            generation = g;
-            continue;
-          }
-          // Already disconnected elsewhere: done.
-          if (conflict.connectionId === null || conflict.connectionId === undefined) {
-            return await this.disconnected(agentId, cur, typeof g === 'number' ? g : null);
-          }
-          // Replaced elsewhere first: the agent is still connected, through a connection the user has not seen.
-          if (conflict.connectionId !== cur.remote_id) {
-            this.deps.logger.info('[persistent-agents] disconnect superseded: another computer replaced the connection first', { agentId });
-            throw new ConnectorError('conflict', THREADS_ACTION_COPY.generationConflict, { code: CODE.generation_conflict });
-          }
+      const opId = disconnectOpId(cur.id, generation);
+      const expectGeneration = generation;
+      const end = await this.repeatable(() => this.deps.transport.disconnectAgent(agentId, {
+        clientOpId: opId, expectGeneration,
+      }, pinnedTo(identity)), deadline);
+      if ('done' in end) return await this.disconnected(agentId, cur, end.done.generation);
+      const err = 'refused' in end ? end.refused : end.gaveUp;
+      const conflict = isThreadsTransportError(err) ? err.detailsOf(CODE.generation_conflict) : null;
+      if (conflict) {
+        await this.noteConflictGeneration(agentId, err);
+        const g = conflict.generation;
+        // Re-paired elsewhere: the user meant to disconnect this connection; once more at the new generation.
+        if (conflict.connectionId === cur.remote_id && attempt === 0 && typeof g === 'number') {
+          generation = g;
+          continue;
         }
-        if (isThreadsTransportError(err) && (err.kind === 'not_found' || err.kind === 'gone')) {
-          return await this.disconnected(agentId, cur, null);
+        // Already disconnected elsewhere: done.
+        if (conflict.connectionId === null || conflict.connectionId === undefined) {
+          return await this.disconnected(agentId, cur, typeof g === 'number' ? g : null);
         }
-        throw threadsActionError(err);
+        // Replaced elsewhere first: the agent is still connected, through a connection the user has not seen.
+        if (conflict.connectionId !== cur.remote_id) {
+          this.deps.logger.info('[persistent-agents] disconnect superseded: another computer replaced the connection first', { agentId });
+          throw new ConnectorError('conflict', THREADS_ACTION_COPY.generationConflict, { code: CODE.generation_conflict });
+        }
       }
+      if (isThreadsTransportError(err) && (err.kind === 'not_found' || err.kind === 'gone')) {
+        return await this.disconnected(agentId, cur, null);
+      }
+      throw threadsActionError(err);
     }
     throw new ConnectorError('conflict', THREADS_ACTION_COPY.generationConflict, { code: CODE.generation_conflict });
   }

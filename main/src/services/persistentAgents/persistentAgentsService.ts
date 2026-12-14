@@ -658,7 +658,7 @@ export class PersistentAgentsService implements PersistentAgentsFacade {
       pairingCode: res.pairingCode, token: res.token, issuedAtMs: this.deps.now().getTime(),
     });
     if (payload === null || fresh.remote_id === null) throw new PairingNotSupportedError(row.connector_id);
-    this.deps.connections.rememberPairing(fresh.remote_id, payload);
+    this.deps.connections.rememberPairing(fresh.remote_id, res.generation, payload);
     return payload;
   }
 

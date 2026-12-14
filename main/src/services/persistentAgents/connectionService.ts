@@ -8,7 +8,9 @@
  * account directory's, run inline by AgentLifecycle: this service keeps no intermediate state of its own.
  *
  * Pairing payloads are cached in memory only, keyed by the RELAY connection id (the same connection whichever
- * local row mirrors it), always without the one-time token / brief.
+ * local row mirrors it) and remembered with the agent generation they were issued under, always without the
+ * one-time token / brief. Once the agent's generation moves past it (a new code issued from any computer voids this
+ * one), the payload is forgotten.
  */
 import type { LoggerLike } from '../../orchestrator/types';
 import type { PersistentAgentStore } from '../../orchestrator/persistentAgents/persistentAgentStore';
@@ -88,14 +90,23 @@ export interface DetachedConnection {
 }
 
 /** Unfinished work a previous process left behind (see captureBootState). */
-export interface BootSnapshot { creating: string[]; swaps: string[] }
+export interface BootSnapshot { creating: string[]; swaps: string[]; revokes: string[] }
+
+/**
+ * The swap states an older build set before it could have sent the directory's replace (it sent it only from
+ * 'activating'; a target past these may already be, or be about to become, the agent's connection there).
+ */
+const SWAP_STATES_BEFORE_REPLACE: ReadonlySet<string> = new Set(['connecting', 'awaiting_verify']);
 
 // eslint-disable-next-line no-control-regex
 const CONTROL_RE = /[\u0000-\u001f\u007f]/;
 
 export class ConnectionService {
-  /** Relay connection id → the payload shown for it (token and brief dropped) until it expires. */
-  private readonly pairings = new Map<string, { payload: PairingPayload; expiresAtMs: number }>();
+  /**
+   * Relay connection id → the payload shown for it (token and brief dropped) and the agent generation it was issued
+   * under, until it expires or the generation moves on.
+   */
+  private readonly pairings = new Map<string, { payload: PairingPayload; generation: number | null; expiresAtMs: number }>();
 
   constructor(private readonly deps: ConnectionServiceDeps) {}
 
@@ -337,25 +348,35 @@ export class ConnectionService {
   // Pairing cache
   // -------------------------------------------------------------------------
 
-  /** Remember a payload just issued for relay connection `relayConnectionId` (token and brief dropped). */
-  rememberPairing(relayConnectionId: string, payload: PairingPayload | null): void {
+  /**
+   * Remember a payload just issued for relay connection `relayConnectionId` under agent generation `generation`
+   * (token and brief dropped).
+   */
+  rememberPairing(relayConnectionId: string, generation: number | null, payload: PairingPayload | null): void {
     if (!payload) return;
     const parsed = payload.pairingExpiresAt ? Date.parse(payload.pairingExpiresAt) : NaN;
     const expiresAtMs = Number.isNaN(parsed) ? this.nowMs() + PERSISTENT_AGENT_PAIRING_TTL_MS : parsed;
-    this.pairings.set(relayConnectionId, { payload: { ...payload, oneTimeToken: null, instructionBrief: null }, expiresAtMs });
+    this.pairings.set(relayConnectionId, {
+      payload: { ...payload, oneTimeToken: null, instructionBrief: null }, generation, expiresAtMs,
+    });
   }
 
   private forgetPairing(relayConnectionId: string | null | undefined): void {
     if (relayConnectionId) this.pairings.delete(relayConnectionId);
   }
 
-  /** The remembered payload of a local connection's relay connection (token and brief always null) while unexpired. */
+  /**
+   * The remembered payload of a local connection's relay connection (token and brief always null) while unexpired and
+   * while the agent is still at the generation it was issued under.
+   */
   getPairing(connectionId: string): PairingPayload | null {
-    const relayId = this.deps.store.getConnectionRow(connectionId)?.remote_id ?? null;
-    if (relayId === null) return null;
+    const row = this.deps.store.getConnectionRow(connectionId);
+    const relayId = row?.remote_id ?? null;
+    if (!row || relayId === null) return null;
     const e = this.pairings.get(relayId);
     if (!e) return null;
-    if (this.nowMs() >= e.expiresAtMs) {
+    const held = this.deps.store.getAgentRow(row.agent_id)?.relay_generation ?? null;
+    if (this.nowMs() >= e.expiresAtMs || (e.generation !== null && held !== null && held > e.generation)) {
       this.pairings.delete(relayId);
       return null;
     }
@@ -398,13 +419,16 @@ export class ConnectionService {
     return {
       creating: store.listCreatingRemote().map((r) => r.id),
       swaps: store.listResumableSwaps().map((r) => r.id),
+      revokes: store.listLeftoverRevokes().map((r) => r.id),
     };
   }
 
   /**
    * Removes what an interrupted connect left (its local rows), and every swap target an older build left (a
-   * reconnect is now one inline replace): revoked best effort (a connection the directory took refuses a v1 revoke)
-   * and removed. Acts only on rows of the snapshot that are still in that state.
+   * reconnect is now one inline replace): removed, and revoked first (best effort) only when that build cannot have
+   * sent the directory's replace onto it yet (a later one may be the agent's connection there; the feed then brings it
+   * back). A retired connection an older build was still revoking (nothing retries now) gets one best-effort revoke:
+   * done, or given up, which the agent card shows. Acts only on rows of the snapshot that are still in that state.
    */
   async recoverOnBoot(snapshot: BootSnapshot = this.captureBootState()): Promise<void> {
     const { store } = this.deps;
@@ -415,25 +439,39 @@ export class ConnectionService {
     for (const id of snapshot.swaps) {
       const row = store.getConnectionRow(id);
       if (!row || row.swap_state === null) continue;
-      if (row.remote_id !== null) await this.revokeLeftover(id);
+      if (row.remote_id !== null && SWAP_STATES_BEFORE_REPLACE.has(row.swap_state)) await this.revokeLeftover(id);
       await store.discardSwapTarget(id).catch((err: unknown) => {
         this.deps.logger.warn('[persistent-agents] could not remove a leftover reconnect', {
           connectionId: id, error: err instanceof Error ? err.name : 'unknown',
         });
       });
     }
+    for (const id of snapshot.revokes) {
+      const row = store.getConnectionRow(id);
+      if (!row || row.is_current === 1 || row.remote_revoke_state !== 'pending') continue;
+      const revoked = row.remote_id !== null && await this.revokeLeftover(id);
+      await store.settleLeftoverRevoke(id, revoked).catch((err: unknown) => {
+        this.deps.logger.warn('[persistent-agents] could not settle a leftover revoke', {
+          connectionId: id, error: err instanceof Error ? err.name : 'unknown',
+        });
+      });
+    }
   }
 
-  private async revokeLeftover(connectionId: string): Promise<void> {
+  /** A best-effort revoke at boot; true when the connection is revoked (or was already gone). */
+  private async revokeLeftover(connectionId: string): Promise<boolean> {
     const h = this.deps.buildHandle(connectionId);
     const connector = h ? this.deps.registry.get(h.connectorId) : undefined;
-    if (!h || !connector) return;
+    if (!h || !connector) return false;
     try {
       await connector.disconnect(h, { signal: AbortSignal.timeout(BOOT_REVOKE_TIMEOUT_MS) });
+      return true;
     } catch (err) {
-      this.deps.logger.info('[persistent-agents] a leftover reconnect could not be revoked', {
+      if (err instanceof ConnectorError && err.kind === 'not_found') return true;
+      this.deps.logger.info('[persistent-agents] a leftover connection could not be revoked', {
         connectionId, error: err instanceof ConnectorError ? err.kind : 'unexpected',
       });
+      return false;
     }
   }
 }

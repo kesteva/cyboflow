@@ -276,7 +276,7 @@ export function composePersistentAgents(deps: PersistentAgentsCompositionDeps): 
         createDetachedConnection: (agent, input) => conn().createDetachedConnection(agent, input),
         discardDetached: (d) => conn().discardDetached(d),
         revokeUnclaimed: (connectionId) => conn().revokeUnclaimed(connectionId),
-        rememberPairing: (relayConnectionId, payload) => conn().rememberPairing(relayConnectionId, payload),
+        rememberPairing: (relayConnectionId, generation, payload) => conn().rememberPairing(relayConnectionId, generation, payload),
       },
       onChanged: () => {
         feed.kick();
