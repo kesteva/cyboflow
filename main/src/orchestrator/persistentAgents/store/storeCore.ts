@@ -28,7 +28,6 @@ export const CREDENTIALS_QUEUE = '__credentials__';
 /** Every agent-thread write (snapshot, feed, thread sync, history, posts, the delete ledger) runs in this order. */
 export const THREADS_QUEUE = '__threads__';
 export const MAX_ERROR_CHARS = 500;
-export const UNDELIVERABLE_COPY = 'Delivery could not be confirmed';
 
 export type Emit =
   | { t: 'a'; ev: PersistentAgentsChangedEvent }
@@ -45,11 +44,6 @@ export interface StoreCoreOptions {
 /** An agents-level change event. */
 export function a(kind: PersistentAgentsChangedEvent['kind'], agentId: string | null): Emit {
   return { t: 'a', ev: { kind, agentId } };
-}
-
-/** A thread event. */
-export function th(agentId: string, kind: PersistentAgentThreadEvent['kind'], messageIds: string[]): Emit {
-  return { t: 'thread', ev: { agentId, kind, messageIds } };
 }
 
 /**

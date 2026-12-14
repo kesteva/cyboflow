@@ -79,14 +79,11 @@ import type { AgentListData, CredentialReferenceRow } from './store/reads';
 import type { DisconnectAgentResult } from './store/lifecycleWrites';
 
 export {
-  contentHashOf,
   isValidLink,
-  normalizeIso,
   sanitizeInboundBody,
   sanitizeLinks,
   slugifyHandle,
 } from './store/sanitize';
-export { UNDELIVERABLE_COPY } from './store/storeCore';
 export type { AgentConnectionsData, AgentListData, CredentialReferenceRow } from './store/reads';
 export type { DisconnectAgentResult } from './store/lifecycleWrites';
 export type { FeedPageApplyResult, SnapshotApplyResult } from './store/feedWrites';

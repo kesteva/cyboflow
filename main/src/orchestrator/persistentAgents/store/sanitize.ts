@@ -1,16 +1,14 @@
 /**
- * Pure helpers of the persistent-agents store: untrusted-text sanitising, link validation, content hashes,
- * time normalisation and handle slugs. No SQL, no state. Re-exported from persistentAgentStore.ts so the
+ * Pure helpers of the persistent-agents store: untrusted-text sanitising, link validation, handle slugs and
+ * length cuts. No SQL, no state. Re-exported from persistentAgentStore.ts so the
  * service layer and the tests keep their import paths.
  */
-import { createHash } from 'node:crypto';
 import {
   PERSISTENT_AGENT_LINK_RE,
   PERSISTENT_AGENT_MAX_LINK_LENGTH,
   PERSISTENT_AGENT_MAX_LINKS,
   PERSISTENT_AGENT_MAX_MESSAGE_BYTES,
 } from '../../../../../shared/types/persistentAgents';
-import { parseTimestamp } from '../../../../../shared/utils/timestamp';
 
 const TRUNCATED_MARKER = '\n[truncated]';
 
@@ -58,21 +56,6 @@ export function sanitizeLinks(raw: unknown): string[] {
   return raw.filter(isValidLink).slice(0, PERSISTENT_AGENT_MAX_LINKS);
 }
 
-export function contentHashOf(kind: string, body: string, links: readonly string[]): string {
-  return createHash('sha256').update(`${kind}\n${body}\n${links.join('\n')}`).digest('hex');
-}
-
-/** Normalise a connector-supplied time to ISO; invalid / missing → fallback. */
-export function normalizeIso(v: unknown, fallback: string): string {
-  if (typeof v === 'number' && Number.isFinite(v)) {
-    const d = new Date(v);
-    return Number.isNaN(d.getTime()) ? fallback : d.toISOString();
-  }
-  if (typeof v !== 'string' || v === '') return fallback;
-  const d = parseTimestamp(v);
-  return Number.isNaN(d.getTime()) ? fallback : d.toISOString();
-}
-
 /** displayName → handle base: lowercase, NFKD, non [a-z0-9] → '-', collapsed/trimmed, ≤ 32, '' → 'agent'. */
 export function slugifyHandle(displayName: string): string {
   const slug = displayName
@@ -91,10 +74,3 @@ export function cut(s: string | null | undefined, max: number): string | null {
   return s.length > max ? s.slice(0, max) : s;
 }
 
-export function finiteOrNull(v: unknown): number | null {
-  return typeof v === 'number' && Number.isFinite(v) ? v : null;
-}
-
-export function intOrNull(v: unknown): number | null {
-  return typeof v === 'number' && Number.isInteger(v) ? v : null;
-}

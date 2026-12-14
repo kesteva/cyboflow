@@ -734,11 +734,11 @@ describe('subscriptions', () => {
       }
     })();
     setImmediate(() => {
-      emitPersistentAgentThreadEvent({ agentId: 'a2', kind: 'messages', messageIds: ['x'] });
-      emitPersistentAgentThreadEvent({ agentId: 'a1', kind: 'receipts', messageIds: ['m1'] });
+      emitPersistentAgentThreadEvent({ agentId: 'a2', threadId: 'a2', kind: 'messages', messageIds: ['x'] });
+      emitPersistentAgentThreadEvent({ agentId: 'a1', threadId: 'a1', kind: 'deliveries', messageIds: ['m1'] });
     });
     await done;
-    expect(received).toEqual([{ agentId: 'a1', kind: 'receipts', messageIds: ['m1'] }]);
+    expect(received).toEqual([{ agentId: 'a1', threadId: 'a1', kind: 'deliveries', messageIds: ['m1'] }]);
     expect(persistentAgentEvents.listenerCount(persistentAgentThreadChannel('a1'))).toBe(0);
   });
 });

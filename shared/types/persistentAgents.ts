@@ -440,7 +440,10 @@ export interface AgentView {
   registration: 'ok' | 'handle_conflict' | 'local_placeholder';
   /** The agent's handle in the account; null before it is registered. */
   accountHandle: string | null;
-  /** Adopted from another computer of the account: no pairing here, its connection is a read-only mirror. */
+  /**
+   * Created by another computer of the account. Nothing more: every connection action (a new pairing code, the
+   * test message, Disconnect, Reconnect) works from here as for an agent this computer created.
+   */
   adopted: boolean;
 }
 
@@ -842,9 +845,9 @@ export interface PersistentAgentsChangedEvent {
 export interface PersistentAgentThreadEvent {
   /** The agent (for a home thread: the agent whose thread it is). */
   agentId: string;
-  /** The thread; absent on events of the pre-thread message table (there the thread is the agent's). */
-  threadId?: string;
-  kind: 'messages' | 'receipts' | 'read' | 'activity' | 'usage' | 'connection' | 'deliveries' | 'members' | 'thread';
+  /** The thread. */
+  threadId: string;
+  kind: 'messages' | 'read' | 'deliveries' | 'members' | 'thread';
   messageIds: string[];
 }
 

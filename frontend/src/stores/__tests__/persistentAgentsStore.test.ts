@@ -455,7 +455,7 @@ describe('persistentAgentsStore: threads', () => {
     getThreadQuery.mockResolvedValue(
       page([mk(1, { direction: 'out', sendState: 'on_bridge', pickedUpAt: '2026-10-07T10:05:00.000Z' })]),
     );
-    threadHandlers?.onData({ agentId: 'a1', threadId: 'a1', kind: 'receipts', messageIds: ['m1'] });
+    threadHandlers?.onData({ agentId: 'a1', threadId: 'a1', kind: 'deliveries', messageIds: ['m1'] });
     await advance(200);
     const msgs = store.getState().threads.a1.messages;
     expect(msgs).toHaveLength(1);
