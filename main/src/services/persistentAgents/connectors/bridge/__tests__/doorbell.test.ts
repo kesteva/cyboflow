@@ -4,39 +4,63 @@ import { account } from '../../../../../orchestrator/persistentAgents/__tests__/
 import type { ConnectorWiringContext } from '../../../connectorContract';
 import { ThreadsTransportError, type ThreadsTransport } from '../../../threadsContract';
 import { DOORBELL_DISABLE_MS, DOORBELL_THREADS_OFF_RECHECK_MS } from '../constants';
-import { doorbellUrl, probeThreadsSocket, threadsDoorbellUrl } from '../doorbell';
+import { probeThreadsSocket, threadsDoorbellUrl } from '../doorbell';
 import type { DoorbellSocketFactory } from '../doorbellSocket';
 import { FakeCloud, fakeDevice } from './fakeCloud';
-import { connectAgent, setupBridge, type BridgeHarness, type HarnessOptions } from './fakeCore';
+import { setupBridge, type BridgeHarness, type HarnessOptions } from './fakeCore';
 import { FakeRelay } from './fakeRelay';
 import { FakeWebSocket } from './fakeWebSocket';
 
 let h: BridgeHarness;
+let rings: Array<RelayThreadsDoorbellFrame | null>;
+let wanted: boolean;
+/** What the thread API's GET /state answers ('missing': a relay without the thread API; 'revoked': a 401). */
+let v2State: { threadsEnabled: boolean } | 'missing' | 'revoked';
+let v2Paths: string[];
 
+/** A Bridge whose thread wiring wants the account-wide socket (`wanted`), with the thread API's GET /state routed. */
 function harness(o: HarnessOptions = {}): BridgeHarness {
   FakeWebSocket.reset();
   const relay = o.relay ?? new FakeRelay();
-  const factory: DoorbellSocketFactory = (url, headers) => {
-    const s = new FakeWebSocket(url, headers);
-    relay.attachSocket(s);
-    return s;
-  };
-  h = setupBridge({ createWebSocket: factory, ...o, relay });
+  v2State = { threadsEnabled: true };
+  v2Paths = [];
+  const factory: DoorbellSocketFactory = (url, headers) => new FakeWebSocket(url, headers);
+  const routed = ((input: string | URL | Request, init?: RequestInit) => {
+    const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
+    if (url.pathname.startsWith(`${THREADS_API_BASE}/`)) {
+      v2Paths.push(url.pathname);
+      const json = { 'content-type': 'application/json' };
+      if (v2State === 'missing') return Promise.resolve(new Response(JSON.stringify({ error: 'not_found' }), { status: 404, headers: json }));
+      if (v2State === 'revoked') return Promise.resolve(new Response(JSON.stringify({ error: 'device_revoked' }), { status: 401, headers: json }));
+      return Promise.resolve(new Response(JSON.stringify(account({ threadsEnabled: v2State.threadsEnabled })), { status: 200, headers: json }));
+    }
+    return relay.fetch(input, init);
+  }) as typeof fetch;
+  h = setupBridge({ createWebSocket: factory, fetch: routed, ...o, relay });
+  rings = [];
+  wanted = true;
+  const ctx: ConnectorWiringContext = h.core;
+  ctx.threadsDoorbell = { wanted: () => wanted, onRing: (f) => { rings.push(f); } };
   return h;
 }
 
-/** Connect an agent, let the start delay elapse, and open the socket. */
-async function openWithConnections(n = 1): Promise<{ relayIds: string[]; ids: string[] }> {
-  const relayIds: string[] = [];
-  const ids: string[] = [];
-  for (let i = 0; i < n; i += 1) {
-    const r = await connectAgent(h, 'relay-mcp', { connectionId: `conn_${i}` });
-    relayIds.push(r.relayId);
-    ids.push(r.row.connectionId);
-  }
+/** Let the start delay elapse and open the socket. */
+async function open(): Promise<FakeWebSocket> {
   await vi.advanceTimersByTimeAsync(15_000);
-  FakeWebSocket.last().serverOpen();
-  return { relayIds, ids };
+  const s = FakeWebSocket.last();
+  s.serverOpen();
+  return s;
+}
+
+/** Three upgrades that fail while GET /state answers: no socket for DOORBELL_DISABLE_MS. */
+async function failThreeTimes(): Promise<void> {
+  await vi.advanceTimersByTimeAsync(15_000);
+  FakeWebSocket.last().failUpgrade();
+  await vi.advanceTimersByTimeAsync(2_000);
+  FakeWebSocket.last().failUpgrade();
+  await vi.advanceTimersByTimeAsync(4_000);
+  FakeWebSocket.last().failUpgrade();
+  await vi.advanceTimersByTimeAsync(0);
 }
 
 beforeEach(() => {
@@ -48,69 +72,63 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-describe('Doorbell', () => {
-  it('does not open without an active Bridge connection; opens when one appears', async () => {
+describe('Doorbell: the account-wide thread socket', () => {
+  it('opens only while the thread wiring wants it, with or without Bridge connections; closes when it no longer does', async () => {
     harness();
+    wanted = false;
     await vi.advanceTimersByTimeAsync(20_000);
     expect(FakeWebSocket.instances).toHaveLength(0);
     expect(h.bridge.doorbell.state()).toBe('off');
-    await connectAgent(h);
+    wanted = true;
+    h.bridge.doorbell.reconcile();
     await vi.advanceTimersByTimeAsync(0);
     expect(FakeWebSocket.instances).toHaveLength(1);
     expect(h.bridge.doorbell.state()).toBe('connecting');
-    FakeWebSocket.last().serverOpen();
+    const s = FakeWebSocket.last();
+    s.serverOpen();
     expect(h.bridge.doorbell.state()).toBe('open');
     expect(h.bridge.runtime.status()).toEqual({ state: 'ready', doorbell: 'open' });
+    wanted = false;
+    h.bridge.doorbell.reconcile();
+    expect(s.closedWith?.code).toBe(1000);
+    expect(h.bridge.doorbell.state()).toBe('off');
   });
 
-  it('url and headers', async () => {
+  it('url and headers: the thread path with protocol 2; the open is a sweep for the feed', async () => {
     harness();
-    await openWithConnections();
+    await vi.advanceTimersByTimeAsync(15_000);
     const s = FakeWebSocket.last();
-    expect(s.url).toBe('wss://cloud.test/bridge/v1/doorbell');
+    expect(s.url).toBe('wss://cloud.test/bridge/v2/doorbell');
     expect(s.headers).toEqual({
-      Authorization: `Bearer ${h.cloud.token}`, 'Cyboflow-Relay-Protocol': '1', 'Cyboflow-App-Version': '9.9.9-test',
+      Authorization: `Bearer ${h.cloud.token}`, 'Cyboflow-Relay-Protocol': '2', 'Cyboflow-App-Version': '9.9.9-test',
     });
-    expect(doorbellUrl('http://localhost:8787')).toBe('ws://localhost:8787/bridge/v1/doorbell');
-    expect(doorbellUrl('http://example.com')).toBeNull();
+    expect(threadsDoorbellUrl('http://localhost:8787')).toBe('ws://localhost:8787/bridge/v2/doorbell');
+    expect(threadsDoorbellUrl('http://example.com')).toBeNull();
+    expect(h.bridge.doorbell.threadsOpen()).toBe(false);
+    s.serverOpen();
+    expect(h.bridge.doorbell.threadsOpen()).toBe(true);
+    expect(rings).toEqual([null]);
   });
 
-  it('frame kicks the mapped local connection; unknown ids and malformed frames ignored', async () => {
+  it('a thread frame reaches the feed once; malformed ones and connection frames are ignored', async () => {
     harness();
-    const { relayIds, ids } = await openWithConnections();
-    await vi.advanceTimersByTimeAsync(1000);
-    h.core.kicks.length = 0;
-    h.relay.vendorSend(relayIds[0], { body: 'ring' });
-    expect(h.core.kicks).toEqual([ids[0]]);
-    const s = FakeWebSocket.last();
-    s.serverMessage(JSON.stringify({ connectionId: 'c_unknown', head: 1 }));
-    s.serverMessage('{not json');
-    s.serverMessage(JSON.stringify({ connectionId: relayIds[0], head: -1 }));
-    s.serverMessage(JSON.stringify({ connectionId: 5, head: 1 }));
+    const s = await open();
+    rings.length = 0;
+    s.serverMessage(JSON.stringify({ v: 2, epoch: 3, seq: 41 }));
+    expect(rings).toEqual([{ v: 2, epoch: 3, seq: 41 }]);
+    for (const bad of [
+      { v: 2, epoch: '3', seq: 1 }, { v: 2, epoch: 3 }, { v: 2, epoch: 0, seq: 1 }, { v: 2, epoch: 1, seq: -1 },
+      { v: 3, epoch: 1, seq: 1 }, { v: 2, epoch: 1.5, seq: 1 }, { connectionId: 'c_1', head: 4 },
+    ]) s.serverMessage(JSON.stringify(bad));
+    s.serverMessage('{nope');
     s.onmessage?.({ data: new Uint8Array([1]) });
     s.serverMessage('pong');
-    expect(h.core.kicks).toEqual([ids[0]]);
-  });
-
-  it('open sweeps every connection with 250 ms stagger', async () => {
-    harness();
-    const ids: string[] = [];
-    for (let i = 0; i < 3; i += 1) ids.push((await connectAgent(h, 'relay-mcp', { connectionId: `c${i}` })).row.connectionId);
-    await vi.advanceTimersByTimeAsync(15_000);
-    h.core.kicks.length = 0;
-    FakeWebSocket.last().serverOpen();
-    await vi.advanceTimersByTimeAsync(0);
-    expect(h.core.kicks).toEqual([ids[0]]);
-    await vi.advanceTimersByTimeAsync(250);
-    expect(h.core.kicks).toEqual([ids[0], ids[1]]);
-    await vi.advanceTimersByTimeAsync(250);
-    expect(h.core.kicks).toEqual(ids);
+    expect(rings).toHaveLength(1);
   });
 
   it('ping every 30 s; no message for 65 s closes with 4000 and reconnects', async () => {
     harness();
-    await openWithConnections();
-    const s = FakeWebSocket.last();
+    const s = await open();
     await vi.advanceTimersByTimeAsync(30_000);
     expect(s.sent).toEqual(['ping']);
     await vi.advanceTimersByTimeAsync(30_000);
@@ -127,7 +145,7 @@ describe('Doorbell', () => {
 
   it('abnormal close reconnects with jittered backoff capped at 60 s (random 0 and 1 bounds)', async () => {
     harness({ random: () => 1 });
-    await openWithConnections();
+    await open();
     const expected = [2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000];
     for (const delay of expected) {
       const n = FakeWebSocket.instances.length;
@@ -142,7 +160,7 @@ describe('Doorbell', () => {
     h.bridge.dispose();
 
     harness({ random: () => 0 });
-    await openWithConnections();
+    await open();
     FakeWebSocket.last().serverClose(1006);
     await vi.advanceTimersByTimeAsync(999);
     expect(FakeWebSocket.instances).toHaveLength(1);
@@ -152,7 +170,7 @@ describe('Doorbell', () => {
 
   it('backoff counter resets after 30 s of stable open', async () => {
     harness({ random: () => 1 });
-    await openWithConnections();
+    await open();
     FakeWebSocket.last().serverClose(1006);
     await vi.advanceTimersByTimeAsync(2_000);
     FakeWebSocket.last().serverOpen();
@@ -166,7 +184,7 @@ describe('Doorbell', () => {
 
   it('4401 marks the device revoked and does not reconnect until signedIn', async () => {
     harness();
-    await openWithConnections();
+    await open();
     FakeWebSocket.last().serverClose(4401);
     expect(h.cloud.markRevokedCalls).toEqual(['device_revoked']);
     expect(h.bridge.doorbell.state()).toBe('off');
@@ -179,28 +197,25 @@ describe('Doorbell', () => {
 
   it('4401 for a socket opened by a previous device does not revoke the new one', async () => {
     harness();
-    await openWithConnections();
+    await open();
     h.cloud.device = fakeDevice({ deviceId: 'dev_new' });
     FakeWebSocket.last().serverClose(4401);
     expect(h.cloud.markRevokedCalls).toEqual([]);
   });
 
-  it('4410 marks account deleted and reports every Bridge connection gone', async () => {
+  it('4410 marks the account deleted and does not reconnect', async () => {
     harness();
-    const { ids } = await openWithConnections(2);
+    await open();
     FakeWebSocket.last().serverClose(4410);
     expect(h.cloud.markRevokedCalls).toEqual(['account_deleted']);
-    await vi.advanceTimersByTimeAsync(0);
-    expect(h.core.gone).toEqual(ids.map((connectionId) => ({ connectionId, reason: 'account_deleted' })));
     await vi.advanceTimersByTimeAsync(10 * 60_000);
     expect(FakeWebSocket.instances).toHaveLength(1);
   });
 
-  it('failed upgrade + probe 401 → markRevoked, stops', async () => {
+  it('a failed upgrade whose probe answers 401: the device is marked revoked and nothing reconnects', async () => {
     harness();
-    await connectAgent(h);
     await vi.advanceTimersByTimeAsync(15_000);
-    h.relay.revokedDevice = true;
+    v2State = 'revoked';
     FakeWebSocket.last().failUpgrade();
     await vi.advanceTimersByTimeAsync(0);
     expect(h.cloud.markRevokedCalls).toEqual(['device_revoked']);
@@ -209,52 +224,23 @@ describe('Doorbell', () => {
     expect(FakeWebSocket.instances).toHaveLength(1);
   });
 
-  it('failed upgrade + probe 426 → needs_update, stops', async () => {
-    harness();
-    await connectAgent(h);
-    await vi.advanceTimersByTimeAsync(15_000);
-    h.relay.protocolRange = { min: 2, max: 2 };
-    FakeWebSocket.last().failUpgrade();
-    await vi.advanceTimersByTimeAsync(0);
-    expect(h.bridge.runtime.status().state).toBe('needs_update');
-    expect(h.bridge.doorbell.state()).toBe('off');
-  });
-
-  it('failed upgrade with a healthy probe x3 → unavailable for 30 min; pulls unaffected', async () => {
+  it('a failed upgrade with a healthy probe x3 → unavailable for 30 min, then tried again', async () => {
     harness({ random: () => 1 });
-    const { row, relayId } = await connectAgent(h);
-    await vi.advanceTimersByTimeAsync(15_000);
-    FakeWebSocket.last().failUpgrade();
-    await vi.advanceTimersByTimeAsync(2_000);
-    expect(FakeWebSocket.instances).toHaveLength(2);
-    FakeWebSocket.last().failUpgrade();
-    await vi.advanceTimersByTimeAsync(4_000);
+    await failThreeTimes();
     expect(FakeWebSocket.instances).toHaveLength(3);
-    FakeWebSocket.last().failUpgrade();
-    await vi.advanceTimersByTimeAsync(0);
+    expect(v2Paths).toHaveLength(3);
     expect(h.bridge.doorbell.state()).toBe('unavailable');
-    expect(h.core.logger.entries.some((e) => e.level === 'warn' && e.message.includes('pull-only'))).toBe(true);
-    h.relay.vendorSend(relayId, { body: 'still flows' });
-    await h.core.drain(h.connector, row.connectionId);
-    expect(h.core.messagesFor(row.connectionId).map((m) => m.body)).toContain('still flows');
-    await vi.advanceTimersByTimeAsync(29 * 60_000);
+    expect(h.core.logger.entries.some((e) => e.level === 'warn' && e.message.includes('thread doorbell upgrade fails'))).toBe(true);
+    await vi.advanceTimersByTimeAsync(DOORBELL_DISABLE_MS - 60_000);
     expect(FakeWebSocket.instances).toHaveLength(3);
     await vi.advanceTimersByTimeAsync(60_000);
     expect(FakeWebSocket.instances).toHaveLength(4);
   });
 
-  it('stop() during the pull-only window, then start(), connects again after the start delay', async () => {
+  it('stop() during the window, then start(), connects again after the start delay', async () => {
     harness({ random: () => 1 });
-    await connectAgent(h);
-    await vi.advanceTimersByTimeAsync(15_000);
-    FakeWebSocket.last().failUpgrade();
-    await vi.advanceTimersByTimeAsync(2_000);
-    FakeWebSocket.last().failUpgrade();
-    await vi.advanceTimersByTimeAsync(4_000);
-    FakeWebSocket.last().failUpgrade();
-    await vi.advanceTimersByTimeAsync(0);
+    await failThreeTimes();
     expect(h.bridge.doorbell.state()).toBe('unavailable');
-    expect(FakeWebSocket.instances).toHaveLength(3);
     h.bridge.stop();
     h.bridge.start();
     await vi.advanceTimersByTimeAsync(15_000);
@@ -263,10 +249,43 @@ describe('Doorbell', () => {
     expect(h.bridge.doorbell.state()).toBe('open');
   });
 
-  it('stop() closes with 1000 and leaves no timers', async () => {
+  it('threads off on the server: no socket for the recheck window, then the socket is tried again', async () => {
     harness();
-    await openWithConnections();
-    const s = FakeWebSocket.last();
+    await vi.advanceTimersByTimeAsync(15_000);
+    v2State = { threadsEnabled: false };
+    FakeWebSocket.last().failUpgrade();
+    await vi.advanceTimersByTimeAsync(1_000);
+    // Probed over the thread API, and not counted as an unexplained failure.
+    expect(v2Paths).toEqual([`${THREADS_API_BASE}/state`]);
+    expect(h.bridge.doorbell.state()).toBe('unavailable');
+    expect(h.core.logger.entries.some((e) => e.level === 'warn')).toBe(false);
+    v2State = { threadsEnabled: true };
+    await vi.advanceTimersByTimeAsync(DOORBELL_THREADS_OFF_RECHECK_MS - 2_000);
+    expect(FakeWebSocket.instances).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(FakeWebSocket.instances).toHaveLength(2);
+    FakeWebSocket.last().serverOpen();
+    expect(h.bridge.doorbell.threadsOpen()).toBe(true);
+  });
+
+  it('a relay without the thread API: unavailable until the window ends, and stop leaves no timers', async () => {
+    harness();
+    await vi.advanceTimersByTimeAsync(15_000);
+    v2State = 'missing';
+    FakeWebSocket.last().failUpgrade();
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(v2Paths).toEqual([`${THREADS_API_BASE}/state`]);
+    expect(h.bridge.doorbell.state()).toBe('unavailable');
+    h.bridge.doorbell.reconcile();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(FakeWebSocket.instances).toHaveLength(1);
+    h.bridge.stop();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('dispose() closes with 1000, leaves no timers and is terminal', async () => {
+    harness();
+    const s = await open();
     h.bridge.dispose();
     expect(s.closedWith?.code).toBe(1000);
     expect(s.onmessage).toBeNull();
@@ -278,152 +297,12 @@ describe('Doorbell', () => {
     expect(FakeWebSocket.instances).toHaveLength(1);
   });
 
-  it('status leaving ready closes the socket; returning reconnects', async () => {
+  it('closes when the device signs out and reconnects when it is back; pause and stop leave no timers', async () => {
     harness();
-    await openWithConnections();
-    const s = FakeWebSocket.last();
+    const s = await open();
     h.cloud.setState('locked');
     expect(s.closedWith?.code).toBe(1000);
     expect(h.bridge.doorbell.state()).toBe('off');
-    h.cloud.setState('ok');
-    await vi.advanceTimersByTimeAsync(0);
-    expect(FakeWebSocket.instances).toHaveLength(2);
-  });
-
-  it('null factory → state unavailable, never throws', async () => {
-    FakeWebSocket.reset();
-    h = setupBridge({ createWebSocket: null });
-    await connectAgent(h);
-    await vi.advanceTimersByTimeAsync(20_000);
-    expect(h.bridge.doorbell.state()).toBe('unavailable');
-    expect(h.bridge.doorbell.healthy()).toBe(false);
-  });
-
-  it('kill switch → never opens', async () => {
-    const relay = new FakeRelay();
-    const cloud = new FakeCloud({ fetch: relay.fetch });
-    const env: NodeJS.ProcessEnv = {};
-    harness({ relay, cloud, env });
-    await connectAgent(h);
-    env.CYBOFLOW_DISABLE_BRIDGE = '1';
-    const tokenCalls = cloud.tokenCalls;
-    const requests = relay.requests.length;
-    h.cloud.setState('ok');
-    await vi.advanceTimersByTimeAsync(10 * 60_000);
-    expect(FakeWebSocket.instances).toHaveLength(0);
-    expect(cloud.tokenCalls).toBe(tokenCalls);
-    expect(relay.requests.length).toBe(requests);
-  });
-});
-
-describe('Doorbell: the account-wide thread socket', () => {
-  let rings: Array<RelayThreadsDoorbellFrame | null>;
-  let wanted: boolean;
-  /** What the thread API's GET /state answers ('missing': a relay without the thread API). */
-  let v2State: { threadsEnabled: boolean } | 'missing';
-  let v2Paths: string[];
-
-  function threadsHarness(o: HarnessOptions = {}): BridgeHarness {
-    const relay = o.relay ?? new FakeRelay();
-    v2State = { threadsEnabled: true };
-    v2Paths = [];
-    const routed = ((input: string | URL | Request, init?: RequestInit) => {
-      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
-      if (url.pathname.startsWith(`${THREADS_API_BASE}/`)) {
-        v2Paths.push(url.pathname);
-        const json = { 'content-type': 'application/json' };
-        if (v2State === 'missing') return Promise.resolve(new Response(JSON.stringify({ error: 'not_found' }), { status: 404, headers: json }));
-        return Promise.resolve(new Response(JSON.stringify(account({ threadsEnabled: v2State.threadsEnabled })), { status: 200, headers: json }));
-      }
-      return relay.fetch(input, init);
-    }) as typeof fetch;
-    harness({ fetch: routed, ...o, relay });
-    rings = [];
-    wanted = true;
-    const ctx: ConnectorWiringContext = h.core;
-    ctx.threadsDoorbell = { wanted: () => wanted, onRing: (f) => { rings.push(f); } };
-    return h;
-  }
-
-  it('opens with zero Bridge connections when signed in, on the thread path with protocol 2', async () => {
-    threadsHarness();
-    await vi.advanceTimersByTimeAsync(15_000);
-    expect(FakeWebSocket.instances).toHaveLength(1);
-    const s = FakeWebSocket.last();
-    expect(s.url).toBe('wss://cloud.test/bridge/v2/doorbell');
-    expect(s.headers).toEqual({
-      Authorization: `Bearer ${h.cloud.token}`, 'Cyboflow-Relay-Protocol': '2', 'Cyboflow-App-Version': '9.9.9-test',
-    });
-    expect(threadsDoorbellUrl('http://localhost:8787')).toBe('ws://localhost:8787/bridge/v2/doorbell');
-    expect(threadsDoorbellUrl('http://example.com')).toBeNull();
-    expect(h.bridge.doorbell.threadsOpen()).toBe(false);
-    s.serverOpen();
-    expect(h.bridge.doorbell.threadsOpen()).toBe(true);
-    // The open is a sweep for the feed.
-    expect(rings).toEqual([null]);
-  });
-
-  it('a thread frame reaches the feed once; malformed ones are ignored; a connection frame still kicks', async () => {
-    threadsHarness();
-    const { relayId, row } = await connectAgent(h);
-    await vi.advanceTimersByTimeAsync(15_000);
-    const s = FakeWebSocket.last();
-    s.serverOpen();
-    rings.length = 0;
-    h.core.kicks.length = 0;
-    s.serverMessage(JSON.stringify({ v: 2, epoch: 3, seq: 41 }));
-    expect(rings).toEqual([{ v: 2, epoch: 3, seq: 41 }]);
-    for (const bad of [
-      { v: 2, epoch: '3', seq: 1 }, { v: 2, epoch: 3 }, { v: 2, epoch: 0, seq: 1 }, { v: 2, epoch: 1, seq: -1 },
-      { v: 3, epoch: 1, seq: 1 }, { v: 2, epoch: 1.5, seq: 1 },
-    ]) s.serverMessage(JSON.stringify(bad));
-    s.serverMessage('{nope');
-    expect(rings).toHaveLength(1);
-    s.serverMessage(JSON.stringify({ connectionId: relayId, head: 4 }));
-    expect(h.core.kicks).toEqual([row.connectionId]);
-  });
-
-  it('the connection socket also hands a thread frame to the feed', async () => {
-    threadsHarness();
-    wanted = false;
-    await connectAgent(h);
-    await vi.advanceTimersByTimeAsync(15_000);
-    const s = FakeWebSocket.last();
-    expect(s.url).toBe('wss://cloud.test/bridge/v1/doorbell');
-    s.serverOpen();
-    expect(rings).toEqual([]);
-    expect(h.bridge.doorbell.threadsOpen()).toBe(false);
-    s.serverMessage(JSON.stringify({ v: 2, epoch: 1, seq: 2 }));
-    expect(rings).toEqual([{ v: 2, epoch: 1, seq: 2 }]);
-  });
-
-  it('switching wanted() swaps the socket; with no connection it closes', async () => {
-    threadsHarness();
-    await connectAgent(h);
-    await vi.advanceTimersByTimeAsync(15_000);
-    const v2 = FakeWebSocket.last();
-    v2.serverOpen();
-    wanted = false;
-    h.bridge.doorbell.reconcile();
-    expect(v2.closedWith?.code).toBe(1000);
-    await vi.advanceTimersByTimeAsync(0);
-    expect(FakeWebSocket.instances).toHaveLength(2);
-    expect(FakeWebSocket.last().url).toBe('wss://cloud.test/bridge/v1/doorbell');
-    FakeWebSocket.last().serverOpen();
-    wanted = true;
-    h.bridge.doorbell.reconcile();
-    await vi.advanceTimersByTimeAsync(0);
-    expect(FakeWebSocket.instances).toHaveLength(3);
-    expect(FakeWebSocket.last().url).toBe('wss://cloud.test/bridge/v2/doorbell');
-  });
-
-  it('closes when the device signs out; pause and stop leave no timers', async () => {
-    threadsHarness();
-    await vi.advanceTimersByTimeAsync(15_000);
-    const s = FakeWebSocket.last();
-    s.serverOpen();
-    h.cloud.setState('locked');
-    expect(s.closedWith?.code).toBe(1000);
     h.cloud.setState('ok');
     await vi.advanceTimersByTimeAsync(0);
     expect(FakeWebSocket.instances).toHaveLength(2);
@@ -433,12 +312,10 @@ describe('Doorbell: the account-wide thread socket', () => {
     h.bridge.start();
     await vi.advanceTimersByTimeAsync(15_000);
     expect(FakeWebSocket.instances).toHaveLength(3);
-    h.bridge.dispose();
-    expect(vi.getTimerCount()).toBe(0);
   });
 
   it('a throwing feed hook never breaks the socket', async () => {
-    threadsHarness();
+    harness();
     const ctx: ConnectorWiringContext = h.core;
     ctx.threadsDoorbell = { wanted: () => true, onRing: () => { throw new Error('boom'); } };
     await vi.advanceTimersByTimeAsync(15_000);
@@ -448,86 +325,27 @@ describe('Doorbell: the account-wide thread socket', () => {
     expect(h.bridge.doorbell.state()).toBe('open');
   });
 
-  it('threads off on the server: the refused thread socket gives way to the connection socket, and is tried again later', async () => {
-    threadsHarness();
-    await connectAgent(h);
-    await vi.advanceTimersByTimeAsync(15_000);
-    expect(FakeWebSocket.last().url).toBe('wss://cloud.test/bridge/v2/doorbell');
-    v2State = { threadsEnabled: false };
-    FakeWebSocket.last().failUpgrade();
-    await vi.advanceTimersByTimeAsync(1_000);
-    // Probed over the thread API, and not counted as an unexplained failure: the connection socket opens now.
-    expect(v2Paths).toEqual([`${THREADS_API_BASE}/state`]);
-    expect(FakeWebSocket.instances).toHaveLength(2);
-    const v1 = FakeWebSocket.last();
-    expect(v1.url).toBe('wss://cloud.test/bridge/v1/doorbell');
-    v1.serverOpen();
-    expect(h.bridge.doorbell.state()).toBe('open');
-    expect(h.bridge.doorbell.threadsOpen()).toBe(false);
-    expect(h.core.logger.entries.some((e) => e.level === 'warn' && e.message.includes('pull-only'))).toBe(false);
-
-    // After the recheck window the thread socket takes over again.
-    v2State = { threadsEnabled: true };
-    const step = 30_000;
-    for (let t = step; t < DOORBELL_THREADS_OFF_RECHECK_MS; t += step) {
-      await vi.advanceTimersByTimeAsync(step);
-      v1.serverMessage('pong');
-    }
-    expect(v1.closedWith).toBeNull();
-    await vi.advanceTimersByTimeAsync(step);
-    expect(v1.closedWith?.code).toBe(1000);
-    expect(FakeWebSocket.instances).toHaveLength(3);
-    expect(FakeWebSocket.last().url).toBe('wss://cloud.test/bridge/v2/doorbell');
-    FakeWebSocket.last().serverOpen();
-    expect(h.bridge.doorbell.threadsOpen()).toBe(true);
-  });
-
-  it('unexplained thread socket failures close the thread socket only: the connection socket keeps its own window', async () => {
-    threadsHarness({ random: () => 1 });
-    await connectAgent(h);
-    await vi.advanceTimersByTimeAsync(15_000);
-    FakeWebSocket.last().failUpgrade();
-    await vi.advanceTimersByTimeAsync(2_000);
-    expect(FakeWebSocket.instances).toHaveLength(2);
-    FakeWebSocket.last().failUpgrade();
-    await vi.advanceTimersByTimeAsync(4_000);
-    expect(FakeWebSocket.instances).toHaveLength(3);
-    FakeWebSocket.last().failUpgrade();
-    await vi.advanceTimersByTimeAsync(1_000);
-    expect(v2Paths).toHaveLength(3);
-    expect(h.core.logger.entries.some((e) => e.level === 'warn' && e.message.includes('thread doorbell upgrade fails'))).toBe(true);
-    // The connection socket is not in any window: it opens at once.
-    expect(FakeWebSocket.instances).toHaveLength(4);
-    const v1 = FakeWebSocket.last();
-    expect(v1.url).toBe('wss://cloud.test/bridge/v1/doorbell');
-    // One failure of the connection socket is just a backoff, not a window shared with the thread socket.
-    v1.failUpgrade();
-    await vi.advanceTimersByTimeAsync(2_000);
-    expect(FakeWebSocket.instances).toHaveLength(5);
-    expect(FakeWebSocket.last().url).toBe('wss://cloud.test/bridge/v1/doorbell');
-    FakeWebSocket.last().serverOpen();
-    expect(h.bridge.doorbell.state()).toBe('open');
-
-    await vi.advanceTimersByTimeAsync(DOORBELL_DISABLE_MS);
-    expect(FakeWebSocket.last().url).toBe('wss://cloud.test/bridge/v2/doorbell');
-  });
-
-  it('a relay without the thread API and no connection to stand in: unavailable until the window ends', async () => {
-    threadsHarness();
-    await vi.advanceTimersByTimeAsync(15_000);
-    v2State = 'missing';
-    FakeWebSocket.last().failUpgrade();
-    await vi.advanceTimersByTimeAsync(1_000);
-    expect(v2Paths).toEqual([`${THREADS_API_BASE}/state`]);
+  it('null factory → state unavailable, never throws', async () => {
+    FakeWebSocket.reset();
+    h = setupBridge({ createWebSocket: null });
+    const ctx: ConnectorWiringContext = h.core;
+    ctx.threadsDoorbell = { wanted: () => true, onRing: () => undefined };
+    await vi.advanceTimersByTimeAsync(20_000);
     expect(h.bridge.doorbell.state()).toBe('unavailable');
-    expect(FakeWebSocket.instances).toHaveLength(1);
-    // A connection appearing meanwhile gets the connection socket.
-    await connectAgent(h);
-    await vi.advanceTimersByTimeAsync(0);
-    expect(FakeWebSocket.instances).toHaveLength(2);
-    expect(FakeWebSocket.last().url).toBe('wss://cloud.test/bridge/v1/doorbell');
-    h.bridge.stop();
-    expect(vi.getTimerCount()).toBe(0);
+    expect(h.bridge.doorbell.healthy()).toBe(false);
+  });
+
+  it('kill switch → never opens', async () => {
+    const relay = new FakeRelay();
+    const cloud = new FakeCloud({ fetch: relay.fetch });
+    const env: NodeJS.ProcessEnv = { CYBOFLOW_DISABLE_BRIDGE: '1' };
+    harness({ relay, cloud, env });
+    const tokenCalls = cloud.tokenCalls;
+    h.cloud.setState('ok');
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(FakeWebSocket.instances).toHaveLength(0);
+    expect(cloud.tokenCalls).toBe(tokenCalls);
+    expect(relay.requests).toHaveLength(0);
   });
 
   it('probeThreadsSocket classifies GET /state', async () => {

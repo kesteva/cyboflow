@@ -3,9 +3,8 @@ import type { CloudAccountHandle } from '../cloud/cloudAccountHandle';
 import type { ThreadsTransport } from './threadsContract';
 import type { RelayThreadsDoorbellFrame } from '../../../../shared/types/relayProtocol';
 import type {
-  ActivityType, ConnectionInput, ConnectionState, ConnectorAvailability, ConnectorDefinition, ConnectorKind,
-  ControlVerb, MessageKind, NativeRemoteSelection, PairingPayload, PersistentAgentTransport, PersistentAgentVendor,
-  RemoteStatus, UsageCoverage, VerifiedFlag, VerifyFact,
+  ConnectionInput, ConnectionState, ConnectorAvailability, ConnectorDefinition, ConnectorKind, ControlVerb,
+  NativeRemoteSelection, PairingPayload, PersistentAgentTransport, PersistentAgentVendor, VerifyFact,
 } from '../../../../shared/types/persistentAgents';
 
 /** Shared deps handed to every connector factory. */
@@ -19,11 +18,9 @@ export interface ConnectorDeps {
 
 export interface ConnectorCallOptions {
   /**
-   * Always passed: AbortSignal.timeout(30_000) send/pull/reconcile; 15_000 verify/control/repair/connect/disconnect;
-   * 10_000 disconnect during a swap. It bounds the WHOLE call. A connector MUST pass it to every network
-   * request AND every internal wait (rate budget, retry sleep); when it aborts, the call rejects within ~0 ms
-   * with ConnectorError('retryable', …, { code: 'timeout', maybeDelivered: <true iff a send/reconcile request
-   * may already have reached the server> }).
+   * Always passed: AbortSignal.timeout(15_000) control/connect/disconnect. It bounds the
+   * WHOLE call. A connector MUST pass it to every network request AND every internal wait (rate budget, retry
+   * sleep); when it aborts, the call rejects within ~0 ms with ConnectorError('retryable', …, { code: 'timeout' }).
    */
   signal: AbortSignal;
 }
@@ -46,8 +43,6 @@ export interface ConnectionHandle {
   remote: Record<string, unknown>;
   /** Client caches key on (id, version). */
   credential: { id: string; version: number } | null;
-  inboundCursor: string | null;
-  relayEpoch: number | null;
 }
 
 export type ConnectRequestInput =
@@ -55,7 +50,10 @@ export type ConnectRequestInput =
   | { kind: 'native'; connectorId: string; remote: NativeRemoteSelection };  // credential stripped
 
 export interface ConnectRequest {
-  /** The local row, already inserted (connect_state='creating_remote'). */
+  /**
+   * The local row's id: already inserted (connect_state='creating_remote') for a new agent; for a reconnect, the id
+   * its row gets once the account directory took the connection.
+   */
   connectionId: string;
   agent: { id: string; handle: string; displayName: string; vendor: PersistentAgentVendor };
   /** Never carries a secret. For the Bridge, `label` is filled by the core (default displayName.slice(0,100)). */
@@ -68,112 +66,9 @@ export interface ConnectOutcome {
   /** MUST be non-secret; persisted in remote_json (merged with {remoteId, transport}). */
   remote: Record<string, unknown>;
   transport: PersistentAgentTransport | null;
-  inboundCursor: string | null;
-  relayEpoch: number | null;
   /** With oneTimeToken/instructionBrief; the core returns it once and caches a copy with both nulled. */
   pairing: PairingPayload | null;
   facts: VerifyFact[];
-}
-
-export interface VerifyOutcome {
-  facts: VerifyFact[];
-  /** Shallow-merged into remote_json (null stores null). Non-secret. */
-  remotePatch?: Record<string, unknown>;
-  observed?: VerifiedFlag[];
-  /**
-   * When set, the connection is not bound to agent threads yet and no probe went to it in the last 10 min, the
-   * core sends this text over protocol 1 (through reconcile, under a probe envelope id; it is not a thread post).
-   */
-  probe?: { body: string };
-}
-
-/** A pre-thread outbound message as the protocol-1 reconcile re-posts it (idempotent on id: the envelope id). */
-export interface OutboundMessage {
-  id: string;
-  kind: Extract<MessageKind, 'text' | 'brief'>;
-  body: string;
-  links: string[];
-}
-
-export interface SendReceipt {
-  state: 'sent' | 'on_bridge';
-  acceptedAt: string;
-  remoteEventId?: string;
-  remoteOutSeq?: number;
-  duplicate?: boolean;
-}
-
-export interface InboundMessage {
-  /** Required dedupe key (unique per connection + direction). */
-  remoteEventId: string;
-  /** 'local' = connector-synthesised note (e.g. the gap note) → stored with direction 'local'. */
-  author: 'agent' | 'relay' | 'local';
-  kind: MessageKind;
-  body: string;
-  links: string[];
-  remoteCreatedAt: string | null;
-  relaySeq?: number;
-  relayEpoch?: number;
-  delivery?: { prUrl: string; summary?: string; briefId?: string };
-}
-
-export interface ActivityEvent {
-  remoteEventId: string; remoteScope?: string; type: ActivityType;
-  summary?: string; payload?: unknown; occurredAt: string;
-}
-
-export interface UsageSnapshot {
-  remoteScope: string;
-  inputTokens?: number; outputTokens?: number; cacheReadTokens?: number; cacheCreationTokens?: number;
-  costUsd?: number; activeSeconds?: number; coverage: UsageCoverage; computedAt: string;
-}
-
-export interface InboundReceipt {
-  /** Bridge: receipt refId (= our envelope id = local message id). Ignored when absent. */
-  localMessageId?: string;
-  remoteEventId: string;
-  event: 'picked_up' | 'acked' | 'declined';
-  at: string;
-}
-
-/**
- * Connectors never write rows; they return batches. Since the cut-over to agent threads a batch is only read
- * (the read-only pull of a connection not bound yet): nothing is acknowledged.
- */
-export interface InboundBatch {
-  messages: InboundMessage[];
-  activity: ActivityEvent[];
-  usage: UsageSnapshot[];
-  deliveryHints: { prUrl: string; source: 'report' | 'activity'; remoteEventId: string }[];
-  receipts: InboundReceipt[];
-  remoteStatus?: RemoteStatus;
-  /** The full cursor to store (connector-owned format). */
-  nextCursor: string | null;
-  /** When set, replaces relay_epoch. */
-  cursorEpoch?: number;
-  observed: VerifiedFlag[];
-  /** true → the pump re-pulls this connection on the next tick (one page per pull). */
-  hasMore: boolean;
-  /** Shallow-merged into remote_json in the SAME transaction (null stores null; absent keys untouched). */
-  remotePatch?: Record<string, unknown>;
-  /** Max agent-evidence time in this batch (ISO). When set, last_seen_at = max(last_seen_at, this); else now on evidence. */
-  lastSeenAt?: string;
-}
-
-export interface ReconcileItem { messageId: string; contentHash: string; createdAt: string; body: string; links: string[]; kind: 'text' | 'brief' }
-export type ReconcileResult =
-  | { messageId: string; outcome: 'found'; receipt: SendReceipt }
-  | { messageId: string; outcome: 'not_found' }
-  | { messageId: string; outcome: 'unknown' };
-
-export interface RepairOutcome {
-  /** With oneTimeToken/instructionBrief for relay-http. */
-  pairing: PairingPayload;
-  /** e.g. clears pairedClient. */
-  remotePatch?: Record<string, unknown>;
-  relayEpoch?: number;
-  /** When set, replaces inbound_cursor (Bridge: bridge:v1:<newEpoch>:0). */
-  inboundCursor?: string;
 }
 
 export interface AgentConnector {
@@ -184,26 +79,14 @@ export interface AgentConnector {
    *  or conn:<connectionId>, 120/min. The core configures its bucket with exactly these numbers. */
   budget?(h: ConnectionHandle): { key: string; ratePerMinute: number; capacity?: number };
   /** Sync, pure, no network: the ordered verify checklist for this connection from its row (remote_json,
-   *  state). When present, ConnectionView.verifyFacts and VerifyOutcome.facts both come from it. */
+   *  state). When present, ConnectionView.verifyFacts and VerifyView.facts both come from it. */
   describeFacts?(h: ConnectionHandle): VerifyFact[];
   connect(req: ConnectRequest, o: ConnectorCallOptions): Promise<ConnectOutcome>;
   /** Best-effort remote cleanup when the core could not persist a successful connect. Never throws. */
   rollbackConnect?(req: ConnectRequest, outcome: ConnectOutcome, o: ConnectorCallOptions): Promise<void>;
-  verify(h: ConnectionHandle, o: ConnectorCallOptions): Promise<VerifyOutcome>;
-  /**
-   * At most ONE page, read-only (nothing is acknowledged). Used for a connection not bound to agent threads yet;
-   * a bound connection answers with ConnectorError('conflict', code connection_bound).
-   */
-  pull(h: ConnectionHandle, cursor: string | null, o: ConnectorCallOptions): Promise<InboundBatch>;
-  /**
-   * The protocol-1 reconcile of pre-thread sends whose outcome is unknown, run before a connection's bind:
-   * idempotent on each item's id; 'found' means the mailbox holds it (it is then imported at the bind).
-   */
-  reconcile(h: ConnectionHandle, items: ReconcileItem[], sinceIso: string, o: ConnectorCallOptions): Promise<ReconcileResult[]>;
-  /** Remote revoke. Idempotent. Throw ConnectorError('retryable') to be retried; resolve when already gone. */
+  /** Remote revoke, awaited by the action that asked for it (nothing retries it later). Idempotent; resolves when already gone. */
   disconnect(h: ConnectionHandle, o: ConnectorCallOptions): Promise<void>;
   control?(h: ConnectionHandle, verb: ControlVerb, o: ConnectorCallOptions): Promise<void>;
-  repairPairing?(h: ConnectionHandle, o: ConnectorCallOptions): Promise<RepairOutcome>;
   /**
    * Sync, no network: the pairing payload for a re-pairing the account directory performed on this connection
    * (its new pairing code, and token when the transport uses one). Null when the connection is not this
@@ -224,26 +107,15 @@ export interface ConnectorWiringContext {
   register(reg: ConnectorRegistration, opts?: { override?: boolean }): void;
   /** null in release builds: wire nothing. */
   cloud: CloudAccountHandle | null;
-  /** Sync. connector_id = ?, connect_state IS NULL, agent not archived, state != 'revoked', (is_current=1 OR swap_state IS NOT NULL). */
-  listHandles(connectorId: string): ConnectionHandle[];
-  /** Fires after any 'agents'/'connection' event. Returns unsubscribe. */
-  onConnectionsChanged(listener: () => void): () => void;
-  findConnectionIdByRemoteId(connectorId: string, remoteId: string): string | null;
-  kick(connectionId: string): void;
-  kickAll(filter?: (t: { connectionId: string; connectorId: string }) => boolean): void;
-  /** Out-of-band non-secret remote_json merge through the store chokepoint. */
-  reportRemotePatch(connectionId: string, patch: Record<string, unknown>): Promise<void>;
-  /** Remote object gone/revoked → connection state 'revoked', error_kind = reason; pairing cache cleared. */
-  reportConnectionGone(connectionId: string, reason: string): Promise<void>;
   /** Account-level availability changed → emits {kind:'connection', agentId:null} (renderer refetch signal). */
   notifyAvailabilityChanged(connectorId: string): void;
   isRunning(): boolean;
   logger: LoggerLike;
   captureSeamError(seam: string, err: unknown, tags?: Record<string, string>): void;
   /**
-   * The account-wide thread doorbell. Absent (as today): the doorbell keeps to the connection socket. When
-   * wanted() returns true the doorbell opens the account's thread socket instead and hands each thread frame,
-   * and null on every (re)open, to onRing (the thread feed's cue). Read on every reconcile.
+   * The account-wide thread doorbell. While wanted() returns true the doorbell keeps the account's thread socket open
+   * and hands each thread frame, and null on every (re)open, to onRing (the thread feed's cue). Absent or not
+   * wanted: no socket. Read on every reconcile.
    */
   threadsDoorbell?: {
     wanted(): boolean;

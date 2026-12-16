@@ -35,7 +35,6 @@ let moveMutate: ReturnType<typeof vi.fn>;
 let sendMutate: ReturnType<typeof vi.fn>;
 let markReadMutate: ReturnType<typeof vi.fn>;
 let switchMutate: ReturnType<typeof vi.fn>;
-let cancelSwitchMutate: ReturnType<typeof vi.fn>;
 let archiveMutate: ReturnType<typeof vi.fn>;
 let renameAgentMutate: ReturnType<typeof vi.fn>;
 let agentsSubscribe: ReturnType<typeof vi.fn>;
@@ -66,7 +65,6 @@ vi.mock('../../trpc/client', () => ({
         send: { get mutate() { return sendMutate; } },
         markRead: { get mutate() { return markReadMutate; } },
         switchConnection: { get mutate() { return switchMutate; } },
-        cancelSwitch: { get mutate() { return cancelSwitchMutate; } },
         archiveAgent: { get mutate() { return archiveMutate; } },
         renameAgent: { get mutate() { return renameAgentMutate; } },
         onAgentsChanged: { get subscribe() { return agentsSubscribe; } },
@@ -175,7 +173,6 @@ beforeEach(() => {
   sendMutate = vi.fn().mockResolvedValue({ ok: true, messageId: 'm9' });
   markReadMutate = vi.fn().mockResolvedValue({ unread: 0 });
   switchMutate = vi.fn().mockResolvedValue({ ok: true, agentId: 'a1', connectionId: 'c2', pairing: null });
-  cancelSwitchMutate = vi.fn().mockResolvedValue({ ok: true });
   archiveMutate = vi.fn().mockResolvedValue({ ok: true });
   renameAgentMutate = vi.fn().mockResolvedValue({ ok: true });
   agentsSubscribe = vi.fn().mockImplementation((_i: undefined, h: Handlers<AgentsChangedEvent>) => {
@@ -458,7 +455,7 @@ describe('persistentAgentsStore: threads', () => {
     getThreadQuery.mockResolvedValue(
       page([mk(1, { direction: 'out', sendState: 'on_bridge', pickedUpAt: '2026-10-07T10:05:00.000Z' })]),
     );
-    threadHandlers?.onData({ agentId: 'a1', threadId: 'a1', kind: 'receipts', messageIds: ['m1'] });
+    threadHandlers?.onData({ agentId: 'a1', threadId: 'a1', kind: 'deliveries', messageIds: ['m1'] });
     await advance(200);
     const msgs = store.getState().threads.a1.messages;
     expect(msgs).toHaveLength(1);
@@ -798,19 +795,17 @@ describe('reconcileLatestPage', () => {
 describe('persistentAgentsStore: mutations', () => {
   beforeEach(start);
 
-  it('switchConnection, cancelSwitch and archiveAgent call their mutations and refresh agents on ok', async () => {
+  it('switchConnection and archiveAgent call their mutations and refresh agents on ok', async () => {
     const before = listAgentsQuery.mock.calls.length;
     await store.getState().switchConnection('a1', { kind: 'bridge', connectorId: 'bridge', transport: 'relay-mcp' });
     expect(switchMutate).toHaveBeenCalledWith({
       agentId: 'a1',
       connection: { kind: 'bridge', connectorId: 'bridge', transport: 'relay-mcp' },
     });
-    await store.getState().cancelSwitch('a1');
-    expect(cancelSwitchMutate).toHaveBeenCalledWith({ agentId: 'a1' });
     await store.getState().archiveAgent('a1');
     expect(archiveMutate).toHaveBeenCalledWith({ agentId: 'a1' });
     await advance(0);
-    expect(listAgentsQuery.mock.calls.length).toBe(before + 3);
+    expect(listAgentsQuery.mock.calls.length).toBe(before + 2);
   });
 
   it('renameAgent sends the handle for the agent and refreshes agents and threads on ok, not on a refusal', async () => {

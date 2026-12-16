@@ -101,7 +101,7 @@ describe('selectThreadBanner', () => {
   });
 
   it('10: stale names the vendor app', () => {
-    const b = pick({ state: 'stale', lastSeenAt: '2026-10-05T09:30:00.000Z' });
+    const b = pick({ state: 'stale', lastSeenAt: '2026-10-05T09:30:00.000Z', verifiedAt: null });
     expect(b?.kind).toBe('stale');
     expect(b?.tone).toBe('warning');
     expect(b?.copy).toContain('Quiet since');
@@ -110,7 +110,7 @@ describe('selectThreadBanner', () => {
   });
 
   it('10b: stale on relay-http points at a new token, not a pairing code', () => {
-    const b = pick({ state: 'stale', transport: 'relay-http', lastSeenAt: '2026-10-05T09:30:00.000Z' });
+    const b = pick({ state: 'stale', transport: 'relay-http', lastSeenAt: '2026-10-05T09:30:00.000Z', verifiedAt: null });
     expect(b?.copy).toContain('ask it to check its cyboflow messages. If its token stopped working, issue a new one in Pairing details.');
     expect(b?.copy).not.toContain('pairing code');
     expect(b?.action).toBe('pairing');
@@ -134,6 +134,15 @@ describe('selectThreadBanner', () => {
     expect(pick({ state: 'pending', availability: avail('device_revoked') })?.kind).toBe('cloud_signed_out');
   });
 
+  it('10c: a quiet verified connection turns stale as time passes, with no change reported; a newer call makes it verified', () => {
+    const conn = makeConnection({ state: 'verified', lastSeenAt: '2026-10-06T13:00:00.000Z', verifiedAt: '2026-10-06T10:00:00.000Z' });
+    const at = (now: number) => selectThreadBanner({ agent: makeAgent({ connection: conn }), bridgeDisabled: false, now })?.kind ?? null;
+    expect(at(NOW)).toBeNull();
+    expect(at(Date.parse('2026-10-07T13:00:01.000Z'))).toBe('stale');
+    const fresh = makeConnection({ state: 'stale', lastSeenAt: '2026-10-07T11:59:00.000Z', verifiedAt: '2026-10-01T00:00:00.000Z' });
+    expect(selectThreadBanner({ agent: makeAgent({ connection: fresh }), bridgeDisabled: false, now: NOW })).toBeNull();
+  });
+
   it('locked beats stale', () => {
     expect(pick({ state: 'stale', availability: avail('locked') })?.kind).toBe('cloud_locked');
   });
@@ -150,7 +159,7 @@ describe('selectThreadBanner', () => {
 describe('selectMemberBanners / worstTone', () => {
   const healthy = makeAgent({ id: 'ok', displayName: 'Healthy' });
   const revoked = makeAgent({ id: 'rv', displayName: 'Revoked', connection: makeConnection({ state: 'revoked' }) });
-  const quiet = makeAgent({ id: 'st', displayName: 'Quiet', connection: makeConnection({ state: 'stale', lastSeenAt: null }) });
+  const quiet = makeAgent({ id: 'st', displayName: 'Quiet', connection: makeConnection({ state: 'stale', lastSeenAt: null, verifiedAt: '2026-10-01T00:00:00.000Z' }) });
   const pending = makeAgent({ id: 'pd', displayName: 'Pending', connection: makeConnection({ state: 'pending' }) });
 
   it('lists only the members that show a banner, each with its own, in order', () => {
@@ -174,13 +183,5 @@ describe('selectMemberBanners / worstTone', () => {
     expect(tone(pending, quiet)).toBe('warning');
     expect(tone(pending, quiet, revoked)).toBe('error');
     expect(tone(healthy)).toBe('neutral');
-  });
-
-  it('a revoke that keeps failing makes a quiet thread a warning', () => {
-    const retired = makeAgent({
-      id: 'rt',
-      retiredConnections: [{ connectionId: 'old', connectorDisplayName: 'cyboflow Bridge', remoteRevoke: { state: 'gave_up', attempts: 9, lastError: null } }],
-    });
-    expect(worstTone([{ agent: retired, banner: null }])).toBe('warning');
   });
 });

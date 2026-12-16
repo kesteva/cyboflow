@@ -19,12 +19,14 @@ the steps that are not blocked; say so when you record the run. Their automated 
 
 ## Deploy order
 
-This build no longer sends over protocol 1: a post to an agent whose connection has not moved onto agent threads
-waits for the move, and the move needs agent threads switched on in the service. Against a service where agent
-threads are off (or not deployed), users of this build can read their agents' replies but cannot send anything to
-any agent; the thread shows "Threads are paused" and each post "Waiting · threads paused". So switch agent threads
-on in an environment before a build with this change reaches the users of that environment (dev builds point at
-staging), and know that switching them off again stops every send the same way.
+This build makes only two protocol-1 calls: creating a connection and revoking one the account directory never
+took. Everything else, every connection action included, goes through the account directory and the thread API,
+and a post to an agent whose connection is not bound yet waits for the bind. Against a service where agent threads
+are off (or not deployed), this build shows its agents from what it already holds, receives and sends nothing, and
+refuses connect, reconnect, a new pairing code, the test message and disconnect; the thread shows "Threads are
+paused" and each post "Waiting · threads paused". So switch agent threads on in an environment before a build
+with this change reaches the users of that environment (dev builds point at staging), and know that switching
+them off again stops everything the same way.
 
 ## Setup
 
@@ -55,8 +57,9 @@ staging), and know that switching them off again stops every send the same way.
 
 ### M1. An agent created on A appears on B
 
-- [ ] Create agent `muse` on A. -> B lists `muse` with its home thread within one feed tick, and shows no
-  pairing card (the connection is managed from A).
+- [ ] Create agent `muse` on A. -> A shows the pairing code only once the agent is in the account and bound. B
+  lists `muse` with its home thread within one feed tick, with the same connection state and pairing checklist as
+  A; New pairing code, Send a test message and Disconnect work from B too.
 - Automated: `threads/__tests__/adoption.test.ts`, `threads/__tests__/directorySync.test.ts`,
   `__tests__/threads.twoMachines.test.ts`. Also **look** at B's agent card and rail.
 
@@ -105,11 +108,12 @@ staging), and know that switching them off again stops every send the same way.
 - [ ] On B, replace `muse`'s connection while on A you repair another agent. -> the old `muse` credential is
   refused (401) and the new one works; a message the old connection had not picked up moves to the new one; the
   agent shows exactly one active connection.
-- [ ] After Reconnect, pair the new connection in the vendor and do not press anything else. -> once the vendor
-  has paired, the app sends the test message by itself (no "Send a test message" click needed; that button stays
-  as the fallback in Pairing details); the pairing note in the thread says cyboflow sends a test message and does
-  not ask you to send one; when the agent replies the switch finishes, and the thread shows the test message
-  above the agent's reply, each once.
+- [ ] Disconnect `muse`, then Reconnect it. -> Reconnect is offered only while the connection is revoked; it
+  finishes when the call answers (the new connection is current at once, nothing waits for a reply). Pair the new
+  connection in the vendor and do not press anything else. -> once the vendor has paired, cyboflow cloud sends the
+  test message by itself (the desktop sends none; "Send a test message" stays as the fallback in Pairing details);
+  the thread shows "Pairing confirmed"; when the agent picks it up the connection shows verified on A and B, and the thread shows the test message above the
+  agent's reply, each once.
 - [ ] Replace the same agent on A and on B at the same moment. -> exactly one wins; the loser shows a conflict
   and the connection it created is revoked.
 - Automated: `threads/__tests__/agentLifecycle.test.ts`, `MemberPopover.test.tsx`.
@@ -185,19 +189,18 @@ staging), and know that switching them off again stops every send the same way.
 - Automated: `__tests__/threads.groupMachines.test.ts` (an 8-member round), `ThreadPausedStrip.test.tsx`.
   **Look** at the paused strip on both machines.
 
-### M15. The upgrade from a build without threads
+### M15. The upgrade from the previous build
 
-- [ ] Start from a copy of a data directory made by the previous build. To make that golden copy, run the
-  previous release with a fresh `CYBOFLOW_DIR`, connect a Bridge agent, exchange a few messages, leave one send
-  queued (sent while the network is off), quit, and copy the directory (removing `electron/Singleton*` from the copy). -> the
-  migration runs once and renames the old table; every agent has its home thread; the
-  3 vendor messages not yet pulled are imported in order; queued and ambiguous sends are re-posted under their
-  old ids and the vendor sees each once; a second copy whose handle clashes shows "Rename to use"; an old build
-  pointed at the service is told to update and changes no data; relaunching changes nothing.
+- [ ] Start from a copy of a data directory made by the previous build in which every agent is registered in
+  the account and its connection bound (this build has no path for an agent that is not). To make that golden copy,
+  run the previous release with a fresh `CYBOFLOW_DIR`, connect a Bridge agent, exchange a few messages, quit, and
+  copy the directory (removing `electron/Singleton*` from the copy). -> every agent keeps its home thread and its
+  earlier messages; the first feed run takes a snapshot and the connection state shown is the account's; a second
+  copy whose handle clashes shows "Rename to use"; relaunching changes nothing.
 - Automated: `__tests__/bridgeConnector.store.test.ts`, `database/__tests__/migration157.test.ts`,
-  `threads/__tests__/connectionBinder.test.ts`, `__tests__/legacyInboundMirror.test.ts`,
-  `__tests__/threads.twoMachines.test.ts` (the cut-over), `RenameToUseForm.test.tsx`. **Look** at the home
-  threads and at "Rename to use".
+  `database/__tests__/migration161.test.ts`, `threads/__tests__/connectionBinder.test.ts`,
+  `__tests__/threads.twoMachines.test.ts`, `RenameToUseForm.test.tsx`. **Look** at the home threads and at
+  "Rename to use".
 
 ### M16. Expiry
 
@@ -240,12 +243,9 @@ staging), and know that switching them off again stops every send the same way.
   the vendors receive in that thread lists `@duet-two` in its roster. Older messages still read `@duet`.
 - [ ] Rename to a handle another agent of the account uses. -> "Another agent already uses this handle." shows
   under Handle and the name is not changed either.
-- [ ] Make an agent the account never had: quit A, relaunch it with `CYBOFLOW_DISABLE_AGENT_THREADS=1` in front
-  of its launch line, and connect a new agent `scratch` (with agent threads switched off it is not added to the
-  account). Sign out of cyboflow cloud and rename `scratch` to `Scratch Two`. -> the rename works and the scope
-  line says it applies to this computer. Renaming `muse` while signed out is refused with the sign-in copy.
-- [ ] Quit A, relaunch it with its usual launch line and sign in again. -> `scratch` is added to the account
-  as `Scratch Two`, and B shows it under that name.
+- [ ] Quit A, relaunch it with `CYBOFLOW_DISABLE_AGENT_THREADS=1` in front of its launch line, and try to connect
+  a new agent. -> the connect is refused and nothing is created, here or in the account. Sign out of cyboflow cloud
+  and rename `muse`. -> the rename is refused with the sign-in copy. Relaunch A with its usual launch line.
 - Automated: `threads/__tests__/directorySync.test.ts`, `threads/__tests__/adoption.test.ts`,
   `__tests__/persistentAgentsService.test.ts`; renderer: `RenameAgentDialog.test.tsx`, `AgentCard.test.tsx`.
   **Look** at the dialog and the card after a rename.

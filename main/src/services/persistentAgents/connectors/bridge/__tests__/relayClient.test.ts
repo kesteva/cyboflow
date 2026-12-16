@@ -1,7 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { RelayClient } from '../relayClient';
-import { RelayHttpError, toConnectorError } from '../relayErrors';
-import { THREADS_ERROR_CODES } from '../../../threadsContract';
+import { RelayHttpError } from '../relayErrors';
 import { fakeDevice, FakeCloud } from './fakeCloud';
 import { setupBridge, type BridgeHarness } from './fakeCore';
 import { FakeRelay } from './fakeRelay';
@@ -29,6 +28,11 @@ function dump(v: unknown): string {
 
 let h: BridgeHarness;
 
+/** A protocol-1 request: the create, the call the desktop makes most on /bridge/v1. */
+function create(): Promise<unknown> {
+  return h.bridge.relay.createConnection({ transport: 'relay-mcp' });
+}
+
 beforeEach(() => {
   vi.useFakeTimers();
 });
@@ -39,29 +43,20 @@ afterEach(() => {
 });
 
 describe('RelayClient', () => {
-  it('sends bearer and protocol headers on every endpoint', async () => {
+  it('sends bearer and protocol headers on both protocol-1 calls (create and revoke)', async () => {
     h = setupBridge();
     const { relay, bridge } = h;
     const created = await bridge.relay.createConnection({ transport: 'relay-mcp', label: 'Scout' });
-    relay.vendorSend(created.connectionId, { body: 'hi' });
-    await bridge.relay.listConnections();
-    await bridge.relay.pullInbound(created.connectionId, { epoch: 1, after: 0 });
-    await bridge.relay.postOutbound(created.connectionId, { envelope: { id: 'm1', kind: 'text', body: 'x', links: [] } });
-    await bridge.relay.repair(created.connectionId);
     await bridge.relay.revoke(created.connectionId);
     const methods = relay.requests.map((r) => `${r.method} ${r.path.replace(/\?.*$/, '').replace(/c_[a-z2-7]+/, ':id')}`);
-    expect(methods).toEqual([
-      'POST /connections', 'GET /connections', 'GET /connections/:id/inbound',
-      'POST /connections/:id/outbound', 'POST /connections/:id/repair',
-      'POST /connections/:id/revoke',
-    ]);
+    expect(methods).toEqual(['POST /connections', 'POST /connections/:id/revoke']);
     for (const r of relay.requests) {
       expect(r.headers.authorization).toBe(`Bearer ${relay.token}`);
       expect(r.headers['cyboflow-relay-protocol']).toBe('1');
       expect(r.headers['cyboflow-app-version']).toBe('9.9.9-test');
       expect(r.status).not.toBe('fault');
     }
-    // revoke/repair send no body and no content type
+    // revoke sends no body and no content type
     const revoke = relay.requests[relay.requests.length - 1];
     expect(revoke.body).toBeUndefined();
     expect(revoke.headers['content-type']).toBeUndefined();
@@ -69,9 +64,9 @@ describe('RelayClient', () => {
 
   it('targets device origin + /bridge/v1 and encodes ids; an unsafe id is rejected without a request', async () => {
     h = setupBridge();
-    await h.bridge.relay.listConnections();
+    await create();
     expect(h.relay.requests[0].url.startsWith('https://cloud.test/bridge/v1/')).toBe(true);
-    const e = await caught(h.bridge.relay.pullInbound('c/../x', { epoch: 0, after: 0 }));
+    const e = await caught(h.bridge.relay.revoke('c/../x'));
     expect(e.kind).toBe('invalid_request');
     expect(h.relay.requests).toHaveLength(1);
   });
@@ -79,7 +74,7 @@ describe('RelayClient', () => {
   it('signed out: no request', async () => {
     h = setupBridge();
     h.cloud.token = null;
-    const e = await caught(h.bridge.relay.listConnections());
+    const e = await caught(create());
     expect(e.kind).toBe('signed_out');
     expect(h.relay.requests).toHaveLength(0);
   });
@@ -88,7 +83,7 @@ describe('RelayClient', () => {
     h = setupBridge();
     const spy = vi.spyOn(h.bridge.runtime, 'onUpdateRequired');
     h.relay.protocolRange = { min: 2, max: 3 };
-    const e = await caught(h.bridge.relay.listConnections());
+    const e = await caught(create());
     expect(e.kind).toBe('update_required');
     expect(e.protocolRange).toEqual({ min: 2, max: 3 });
     expect(spy).toHaveBeenCalledTimes(1);
@@ -101,31 +96,17 @@ describe('RelayClient', () => {
       kind: 'http', status: 426, error: 'unsupported_protocol',
       headers: { 'Cyboflow-Relay-Protocol-Min': '4', 'Cyboflow-Relay-Protocol-Max': '5' },
     });
-    const e = await caught(h.bridge.relay.listConnections());
+    const e = await caught(create());
     expect(e.protocolRange).toEqual({ min: 4, max: 5 });
-  });
-
-  it('426 connection_bound means bound elsewhere: its own kind, a conflict for the core, and no update gate', async () => {
-    h = setupBridge();
-    const spy = vi.spyOn(h.bridge.runtime, 'onUpdateRequired');
-    const created = await h.bridge.relay.createConnection({ transport: 'relay-mcp' });
-    h.relay.bound.add(created.connectionId);
-    const e = await caught(h.bridge.relay.pullInbound(created.connectionId, { epoch: 0, after: 0 }));
-    expect(e).toMatchObject({ kind: 'connection_bound', status: 426, code: THREADS_ERROR_CODES.connection_bound });
-    expect(spy).not.toHaveBeenCalled();
-    expect(h.bridge.runtime.status().state).not.toBe('needs_update');
-    expect(toConnectorError(e, 'pull')).toMatchObject({ kind: 'conflict', code: THREADS_ERROR_CODES.connection_bound });
-    // Other calls on the account keep working.
-    await h.bridge.relay.listConnections();
   });
 
   it('401 device_revoked marks the device revoked (once)', async () => {
     h = setupBridge();
     h.relay.revokedDevice = true;
-    const e = await caught(h.bridge.relay.listConnections());
+    const e = await caught(create());
     expect(e.kind).toBe('device_revoked');
     expect(h.cloud.markRevokedCalls).toEqual(['device_revoked']);
-    const again = await caught(h.bridge.relay.listConnections());
+    const again = await caught(create());
     expect(again.kind).toBe('paused');
     expect(h.relay.requests).toHaveLength(1);
     expect(h.cloud.markRevokedCalls).toEqual(['device_revoked']);
@@ -135,7 +116,7 @@ describe('RelayClient', () => {
   it('401 unauthorized → markRevoked(unauthorized)', async () => {
     h = setupBridge();
     h.relay.token = `cbd_${'b'.repeat(43)}`;
-    const e = await caught(h.bridge.relay.listConnections());
+    const e = await caught(create());
     expect(e.kind).toBe('unauthorized');
     expect(h.cloud.markRevokedCalls).toEqual(['unauthorized']);
     expect(h.bridge.runtime.status()).toEqual({ state: 'needs_sign_in', reason: 'unauthorized' });
@@ -150,7 +131,7 @@ describe('RelayClient', () => {
       return relay.fetch(input, init);
     }) as typeof fetch;
     h = setupBridge({ relay, cloud, fetch: swapping });
-    const e = await caught(h.bridge.relay.listConnections());
+    const e = await caught(create());
     expect(e.kind).toBe('device_revoked');
     expect(cloud.markRevokedCalls).toEqual([]);
   });
@@ -158,7 +139,7 @@ describe('RelayClient', () => {
   it('403 not_entitled pauses without sign-out', async () => {
     h = setupBridge();
     h.relay.entitled = false;
-    const e = await caught(h.bridge.relay.listConnections());
+    const e = await caught(create());
     expect(e.kind).toBe('not_entitled');
     expect(h.cloud.markRevokedCalls).toEqual([]);
     expect(h.bridge.runtime.status()).toEqual({ state: 'not_entitled' });
@@ -175,15 +156,15 @@ describe('RelayClient', () => {
   it('429 with Retry-After blocks globally', async () => {
     h = setupBridge();
     h.relay.injectOnce({ path: /^\/connections$/ }, { kind: 'http', status: 429, error: 'rate_limited', retryAfterSec: 7 });
-    const e = await caught(h.bridge.relay.listConnections());
+    const e = await caught(create());
     expect(e.kind).toBe('rate_limited');
     expect(e.retryAfterMs).toBe(7000);
     await vi.advanceTimersByTimeAsync(6000);
-    const blocked = await caught(h.bridge.relay.listConnections());
+    const blocked = await caught(create());
     expect(blocked.kind).toBe('rate_limited');
     expect(h.relay.requests).toHaveLength(1);
     await vi.advanceTimersByTimeAsync(1000);
-    await h.bridge.relay.listConnections();
+    await create();
     expect(h.relay.requests).toHaveLength(2);
   });
 
@@ -191,20 +172,20 @@ describe('RelayClient', () => {
     h = setupBridge();
     const inject = () => h.relay.injectOnce({ path: /^\/connections$/ }, { kind: 'http', status: 429, error: 'rate_limited' });
     inject();
-    expect((await caught(h.bridge.relay.listConnections())).retryAfterMs).toBe(30_000);
+    expect((await caught(create())).retryAfterMs).toBe(30_000);
     await vi.advanceTimersByTimeAsync(30_000);
     inject();
-    expect((await caught(h.bridge.relay.listConnections())).retryAfterMs).toBe(60_000);
+    expect((await caught(create())).retryAfterMs).toBe(60_000);
     await vi.advanceTimersByTimeAsync(60_000);
-    await h.bridge.relay.listConnections();
+    await create();
     inject();
-    expect((await caught(h.bridge.relay.listConnections())).retryAfterMs).toBe(30_000);
+    expect((await caught(create())).retryAfterMs).toBe(30_000);
   });
 
   it('503 accounts_unavailable never signs out', async () => {
     h = setupBridge();
     h.relay.accountsDown = true;
-    const e = await caught(h.bridge.relay.listConnections());
+    const e = await caught(create());
     expect(e.kind).toBe('unavailable');
     expect(e.retryAfterMs).toBe(5000);
     expect(h.cloud.markRevokedCalls).toEqual([]);
@@ -214,7 +195,7 @@ describe('RelayClient', () => {
   it('503 relay_disabled without header backs off 60 s', async () => {
     h = setupBridge();
     h.relay.disabled = true;
-    const e = await caught(h.bridge.relay.listConnections());
+    const e = await caught(create());
     expect(e.kind).toBe('unavailable');
     expect(e.code).toBe('relay_disabled');
     expect(e.retryAfterMs).toBe(60_000);
@@ -228,13 +209,13 @@ describe('RelayClient', () => {
     const e = await caught(h.bridge.relay.revoke(connectionId));
     expect(e.kind).toBe('revoke_pending');
     expect(e.retryAfterMs).toBe(5000);
-    await expect(h.bridge.relay.listConnections()).resolves.toBeDefined();
+    await expect(create()).resolves.toBeDefined();
   });
 
   it('5xx is server_error and retryable', async () => {
     h = setupBridge();
     h.relay.injectOnce({ path: /^\/connections$/ }, { kind: 'http', status: 502, error: 'internal_error' });
-    const e = await caught(h.bridge.relay.listConnections());
+    const e = await caught(create());
     expect(e.kind).toBe('server_error');
     expect(e.retryable).toBe(true);
     expect(e.retryAfterMs).toBe(5000);
@@ -243,13 +224,13 @@ describe('RelayClient', () => {
   it('network and timeout errors', async () => {
     h = setupBridge();
     h.relay.injectOnce({}, { kind: 'network' });
-    const net = await caught(h.bridge.relay.listConnections());
+    const net = await caught(create());
     expect([net.kind, net.code]).toEqual(['network', 'network']);
     h.relay.injectOnce({}, { kind: 'timeout' });
-    const to = await caught(h.bridge.relay.listConnections());
+    const to = await caught(create());
     expect([to.kind, to.code]).toEqual(['network', 'timeout']);
     h.relay.injectOnce({}, { kind: 'hang' });
-    const pending = caught(h.bridge.relay.listConnections());
+    const pending = caught(create());
     await vi.advanceTimersByTimeAsync(0);
     h.bridge.stop();
     const aborted = await pending;
@@ -260,7 +241,7 @@ describe('RelayClient', () => {
     h = setupBridge();
     h.relay.injectOnce({}, { kind: 'hang' });
     const c = new AbortController();
-    const pending = caught(h.bridge.relay.listConnections({ signal: c.signal }));
+    const pending = caught(h.bridge.relay.createConnection({ transport: 'relay-mcp' }, { signal: c.signal }));
     await vi.advanceTimersByTimeAsync(0);
     c.abort();
     const e = await pending;
@@ -270,10 +251,10 @@ describe('RelayClient', () => {
   it('non-JSON 2xx and shape violations are bad_response', async () => {
     h = setupBridge();
     h.relay.injectOnce({}, { kind: 'non_json' });
-    expect((await caught(h.bridge.relay.listConnections())).kind).toBe('bad_response');
+    expect((await caught(create())).kind).toBe('bad_response');
     const { connectionId } = await h.bridge.relay.createConnection({ transport: 'relay-mcp' });
-    h.relay.injectOnce({ path: /inbound/ }, { kind: 'raw', status: 200, body: JSON.stringify({ items: [], head: 0 }) });
-    const e = await caught(h.bridge.relay.pullInbound(connectionId, { epoch: 1, after: 0 }));
+    h.relay.injectOnce({ path: /revoke/ }, { kind: 'raw', status: 200, body: JSON.stringify({ revoked: 'yes' }) });
+    const e = await caught(h.bridge.relay.revoke(connectionId));
     expect([e.kind, e.code]).toEqual(['bad_response', 'invalid_shape']);
   });
 
@@ -286,39 +267,25 @@ describe('RelayClient', () => {
       budget: () => h.bridge.runtime.budget, abortSignal: () => h.bridge.runtime.signal, maxResponseBytes: 64,
     });
     relay.injectOnce({}, { kind: 'raw', status: 200, body: '{}', headers: { 'content-length': '999999' } });
-    const declared = await caught(client.listConnections());
+    const declared = await caught(client.createConnection({ transport: 'relay-mcp' }));
     expect([declared.kind, declared.code]).toEqual(['bad_response', 'response_too_large']);
-    relay.injectOnce({}, { kind: 'raw', status: 200, body: JSON.stringify({ connections: [], pad: 'x'.repeat(200) }) });
-    const actual = await caught(client.listConnections());
+    relay.injectOnce({}, { kind: 'raw', status: 201, body: JSON.stringify({ connectionId: 'c_x', pad: 'x'.repeat(200) }) });
+    const actual = await caught(client.createConnection({ transport: 'relay-mcp' }));
     expect([actual.kind, actual.code]).toEqual(['bad_response', 'response_too_large']);
   });
 
-  it('postOutbound reports 201 vs 200 duplicate', async () => {
+  it('budget: the 21st immediate request waits for refill', async () => {
     h = setupBridge();
     const { connectionId } = await h.bridge.relay.createConnection({ transport: 'relay-mcp' });
-    const env = { envelope: { id: 'msg-1', kind: 'text' as const, body: 'hello', links: [] } };
-    const first = await h.bridge.relay.postOutbound(connectionId, env);
-    const second = await h.bridge.relay.postOutbound(connectionId, env);
-    expect(first).toEqual({ relaySeq: 1, duplicate: false, status: 201 });
-    expect(second).toEqual({ relaySeq: 1, duplicate: true, status: 200 });
-  });
-
-  it('budget: 21st immediate request waits for refill; high priority jumps the queue', async () => {
-    h = setupBridge();
-    const { connectionId } = await h.bridge.relay.createConnection({ transport: 'relay-mcp' });
-    const burst = Array.from({ length: 19 }, () => h.bridge.relay.listConnections());
+    const burst = Array.from({ length: 19 }, () => h.bridge.relay.revoke(connectionId));
     await Promise.all(burst);
     expect(h.relay.requests).toHaveLength(20);
-    const normal = h.bridge.relay.listConnections();
-    const high = h.bridge.relay.postOutbound(connectionId, { envelope: { id: 'm-high', kind: 'text', body: 'x', links: [] } });
+    const next = h.bridge.relay.revoke(connectionId);
     await vi.advanceTimersByTimeAsync(599);
     expect(h.relay.requests).toHaveLength(20);
     await vi.advanceTimersByTimeAsync(1);
     expect(h.relay.requests).toHaveLength(21);
-    expect(h.relay.requests[20].method).toBe('POST');
-    await vi.advanceTimersByTimeAsync(600);
-    await Promise.all([normal, high]);
-    expect(h.relay.requests[21].method).toBe('GET');
+    await next;
   });
 
   it('token, relay-http tokens and pairing codes never appear in errors, logs or captures', async () => {
@@ -341,17 +308,17 @@ describe('RelayClient', () => {
     for (const body of malformed) {
       h.relay.injectOnce({ method: 'POST', path: /^\/connections$/ }, { kind: 'raw', status: 201, body });
       await attempt(h.bridge.relay.createConnection({ transport: 'relay-http' }));
-      h.relay.injectOnce({ path: /repair/ }, { kind: 'raw', status: 200, body });
-      await attempt(h.bridge.relay.repair(connectionId));
+      h.relay.injectOnce({ path: /revoke/ }, { kind: 'raw', status: 200, body });
+      await attempt(h.bridge.relay.revoke(connectionId));
     }
     h.relay.injectOnce({}, { kind: 'raw', status: 400, body: JSON.stringify({ error: leak, details: { field: leak } }) });
-    await attempt(h.bridge.relay.listConnections());
+    await attempt(create());
     h.relay.injectOnce({}, { kind: 'raw', status: 418, body: leak });
-    await attempt(h.bridge.relay.listConnections());
+    await attempt(create());
     h.relay.injectOnce({}, { kind: 'network' });
-    await attempt(h.bridge.relay.listConnections());
+    await attempt(create());
     h.relay.revokedDevice = true;
-    await attempt(h.bridge.relay.listConnections());
+    await attempt(create());
     expect(errors.length).toBeGreaterThanOrEqual(9);
     for (const e of errors) expect(dump(e)).not.toMatch(SECRET_RE);
     for (const l of h.core.logger.entries) expect(dump(l)).not.toMatch(SECRET_RE);
@@ -362,7 +329,7 @@ describe('RelayClient', () => {
   it('unsafe origin refused; a loopback http origin is allowed', async () => {
     h = setupBridge();
     h.cloud.device = fakeDevice({ origin: 'http://example.com' });
-    const e = await caught(h.bridge.relay.listConnections());
+    const e = await caught(create());
     expect([e.kind, e.code]).toEqual(['invalid_request', 'unsafe_origin']);
     expect(h.relay.requests).toHaveLength(0);
     expect(h.core.captures.some((c) => c.tags?.relayCode === 'unsafe_origin')).toBe(true);
@@ -371,7 +338,7 @@ describe('RelayClient', () => {
     const relay = new FakeRelay({ origin: 'http://localhost:8787' });
     const cloud = new FakeCloud({ fetch: relay.fetch, device: fakeDevice({ origin: 'http://localhost:8787' }) });
     h = setupBridge({ relay, cloud });
-    await h.bridge.relay.listConnections();
+    await create();
     expect(relay.requests[0].url.startsWith('http://localhost:8787/bridge/v1/connections')).toBe(true);
   });
 });

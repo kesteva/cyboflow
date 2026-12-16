@@ -6,7 +6,6 @@ let disconnectMutate: ReturnType<typeof vi.fn>;
 let archiveMutate: ReturnType<typeof vi.fn>;
 let renameMutate: ReturnType<typeof vi.fn>;
 let listAgentsQuery: ReturnType<typeof vi.fn>;
-let openDevicesMutate: ReturnType<typeof vi.fn>;
 let cloudStatusQuery: ReturnType<typeof vi.fn>;
 
 vi.mock('../../../trpc/client', () => ({
@@ -21,7 +20,6 @@ vi.mock('../../../trpc/client', () => ({
         onAgentsChanged: { subscribe: vi.fn().mockReturnValue({ unsubscribe: vi.fn() }) },
       },
       cloud: {
-        openDevicesPage: { get mutate() { return openDevicesMutate; } },
         status: { get query() { return cloudStatusQuery; } },
         onCloudChanged: { subscribe: vi.fn().mockReturnValue({ unsubscribe: vi.fn() }) },
         unlock: { mutate: vi.fn().mockResolvedValue(makeCloudStatus('secrets_unavailable')) },
@@ -40,11 +38,10 @@ import { usePersistentAgentsStore } from '../../../stores/persistentAgentsStore'
 const handlers = () => ({ onOpen: vi.fn(), onOpenPairing: vi.fn(), onReconnect: vi.fn() });
 
 beforeEach(() => {
-  disconnectMutate = vi.fn().mockResolvedValue({ ok: true, connectionId: 'conn-1', remoteRevoke: 'done', offerForgetCredentialId: null });
+  disconnectMutate = vi.fn().mockResolvedValue({ ok: true, connectionId: 'conn-1', offerForgetCredentialId: null });
   archiveMutate = vi.fn().mockResolvedValue({ ok: true });
   renameMutate = vi.fn().mockResolvedValue({ ok: true });
   listAgentsQuery = vi.fn().mockResolvedValue([]);
-  openDevicesMutate = vi.fn().mockResolvedValue({ opened: true });
   cloudStatusQuery = vi.fn().mockResolvedValue(makeCloudStatus('signed_out'));
   useNavigationStore.setState({ agentsEnvOpen: true, agentsEnvThreadId: null });
   usePersistentAgentsStore.setState({ threadList: [] });
@@ -60,7 +57,9 @@ describe('AgentCard', () => {
     const cases: Array<[string, Parameters<typeof makeConnection>[0], string]> = [
       ['green', { state: 'verified', lastSeenAt: new Date(now - 60_000).toISOString() }, 'Connected via cyboflow Bridge · last seen 1m ago'],
       ['amber', { state: 'verified', lastSeenAt: new Date(now - 2 * 3_600_000).toISOString() }, 'Connected via cyboflow Bridge · last seen 2h ago'],
-      ['neutral', { state: 'stale', lastSeenAt: null }, 'Quiet · messages wait on the bridge'],
+      ['neutral', { state: 'stale', lastSeenAt: null, verifiedAt: new Date(now - 3 * 86_400_000).toISOString() }, 'Quiet · messages wait on the bridge'],
+      // Reported stale, then called again within the day: shown verified.
+      ['green', { state: 'stale', lastSeenAt: new Date(now - 60_000).toISOString() }, 'Connected via cyboflow Bridge · last seen 1m ago'],
       ['hollow', { state: 'pending' }, 'Not yet verified · waiting for its first reply'],
       ['red', { state: 'revoked' }, 'Token revoked'],
     ];
@@ -138,20 +137,9 @@ describe('AgentCard', () => {
     }
     rerender(<AgentCard agent={makeAgent({ connection: makeConnection({ state: 'revoked' }) })} {...h} />);
     expect(screen.queryByRole('button', { name: 'Pairing details' })).toBeNull();
-    rerender(
-      <AgentCard
-        agent={makeAgent({
-          connection: makeConnection({ state: 'revoked' }),
-          pendingSwitch: { connectionId: 'c2', swapState: 'awaiting_verify', startedAt: '2026-10-07T10:00:00.000Z', waiting: null, connection: makeConnection({ id: 'c2', state: 'pending' }) },
-        })}
-        {...h}
-      />,
-    );
-    expect(screen.getByRole('button', { name: 'Pairing details' })).toBeInTheDocument();
   });
 
-  it('Disconnect… asks first, then disconnects; a pending remote revoke is explained', async () => {
-    disconnectMutate.mockResolvedValue({ ok: true, connectionId: 'conn-1', remoteRevoke: 'pending', offerForgetCredentialId: null });
+  it('Disconnect… asks first, then disconnects', async () => {
     render(<AgentCard agent={makeAgent()} {...handlers()} />);
     fireEvent.click(screen.getByRole('button', { name: 'Disconnect…' }));
     expect(disconnectMutate).not.toHaveBeenCalled();
@@ -161,7 +149,7 @@ describe('AgentCard', () => {
     ).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Disconnect' }));
     await waitFor(() => expect(disconnectMutate).toHaveBeenCalledWith({ agentId: 'a1' }));
-    expect(await screen.findByText('Revoking on the Bridge — cyboflow keeps retrying.')).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).toBeNull();
   });
 
   it('a failed disconnect shows an alert', async () => {
@@ -242,34 +230,6 @@ describe('AgentCard', () => {
     await waitFor(() => expect(useNavigationStore.getState().agentsEnvThreadId).toBeNull());
   });
 
-  it('a retired connection with failed revokes shows the warning; gave_up points to the Devices page', () => {
-    const { rerender } = render(
-      <AgentCard
-        agent={makeAgent({
-          retiredConnections: [{ connectionId: 'r1', connectorDisplayName: 'cyboflow Bridge', remoteRevoke: { state: 'pending', attempts: 3, lastError: null } }],
-        })}
-        {...handlers()}
-      />,
-    );
-    expect(screen.getByTestId('agent-retired-revoke-warning')).toHaveTextContent(
-      "cyboflow couldn't revoke this agent's old Bridge access (3 tries) · retrying",
-    );
-    expect(screen.queryByRole('button', { name: 'Manage devices…' })).toBeNull();
-    rerender(
-      <AgentCard
-        agent={makeAgent({
-          retiredConnections: [{ connectionId: 'r1', connectorDisplayName: 'cyboflow Bridge', remoteRevoke: { state: 'gave_up', attempts: 9, lastError: null } }],
-        })}
-        {...handlers()}
-      />,
-    );
-    expect(screen.getByTestId('agent-retired-revoke-warning')).toHaveTextContent(
-      "cyboflow couldn't revoke this agent's old Bridge access and stopped retrying. Revoke it from the Devices page.",
-    );
-    fireEvent.click(screen.getByRole('button', { name: 'Manage devices…' }));
-    expect(openDevicesMutate).toHaveBeenCalledTimes(1);
-  });
-
   describe('a handle conflict and an adopted agent', () => {
     const conflicted = () => makeAgent({ handle: 'my-dot-1a2b', registration: 'handle_conflict' });
 
@@ -339,9 +299,9 @@ describe('AgentCard', () => {
       await waitFor(() => expect(screen.queryByTestId('rename-agent-dialog')).toBeNull());
     });
 
-    it('an adopted agent that is connected: its card shows the mirrored connection, Pairing details (for a new code) and no Reconnect', () => {
+    it('an adopted agent that is connected: its card shows the connection, Pairing details (for a new code) and no Reconnect', () => {
       const lastSeenAt = new Date(Date.now() - 60_000).toISOString();
-      render(<AgentCard agent={makeAgent({ adopted: true, connection: makeConnection({ lastSeenAt, mirrored: true }) })} {...handlers()} />);
+      render(<AgentCard agent={makeAgent({ adopted: true, connection: makeConnection({ lastSeenAt }) })} {...handlers()} />);
       expect(screen.getByText('Connected via cyboflow Bridge · last seen 1m ago')).toBeInTheDocument();
       expect(screen.getByTestId('agent-pairing-details')).toBeInTheDocument();
       expect(screen.queryByTestId('agent-reconnect')).toBeNull();
@@ -350,7 +310,7 @@ describe('AgentCard', () => {
 
     it('an adopted agent disconnected elsewhere: Reconnect is offered here (and Disconnect is not)', () => {
       const h = handlers();
-      render(<AgentCard agent={makeAgent({ adopted: true, connection: makeConnection({ state: 'revoked', mirrored: true }) })} {...h} />);
+      render(<AgentCard agent={makeAgent({ adopted: true, connection: makeConnection({ state: 'revoked' }) })} {...h} />);
       expect(screen.queryByTestId('agent-disconnect')).toBeNull();
       expect(screen.queryByTestId('agent-pairing-details')).toBeNull();
       fireEvent.click(screen.getByTestId('agent-reconnect'));
@@ -359,7 +319,7 @@ describe('AgentCard', () => {
 
     it('an adopted agent waiting to pair: Pairing details is offered here', () => {
       const h = handlers();
-      render(<AgentCard agent={makeAgent({ adopted: true, connection: makeConnection({ state: 'pending', mirrored: true }) })} {...h} />);
+      render(<AgentCard agent={makeAgent({ adopted: true, connection: makeConnection({ state: 'pending' }) })} {...h} />);
       expect(screen.queryByTestId('agent-reconnect')).toBeNull();
       fireEvent.click(screen.getByTestId('agent-pairing-details'));
       expect(h.onOpenPairing).toHaveBeenCalledWith('a1');
@@ -369,7 +329,7 @@ describe('AgentCard', () => {
       const lastSeenAt = new Date(Date.now() - 3 * 24 * 3_600_000).toISOString();
       render(
         <AgentCard
-          agent={makeAgent({ adopted: true, connection: makeConnection({ lastSeenAt, verifiedAt: lastSeenAt, mirrored: true }) })}
+          agent={makeAgent({ adopted: true, connection: makeConnection({ lastSeenAt, verifiedAt: lastSeenAt }) })}
           {...handlers()}
         />,
       );

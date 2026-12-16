@@ -391,7 +391,7 @@ export function deleteClearedInTxn(
  * import linked to a record. Every one of them predates any record of the thread, so every bound covers them.
  * `onlyStamped` keeps the rows not stamped with that account (unassigned rows); null deletes them all
  * (this machine's own Clear of a thread it shows). A row a protocol-1 mailbox still holds comes back through the
- * read-only pull or the bind's import.
+ * bind's import.
  */
 export function deleteUnlinkedLegacyInTxn(core: StoreCore, threadId: string, onlyStamped: ThreadsIdentity | null): string[] {
   const where = `thread_id = ? AND band = ${THREAD_BAND_LEGACY} AND record_id IS NULL`
@@ -481,18 +481,16 @@ export function applyReadMarkerInTxn(
  * stalls the rest of a snapshot or feed page): an agent this machine does not have is adopted (adoptAgentInTxn);
  * one it has is stamped with the account when unstamped, takes the directory's generation, handle and
  * registration, follows what other computers changed (applyDirectoryChangesInTxn), and mirrors the summary of
- * its connection (state, verification, pairing facts, bind state). An agent stamped for another account is left
- * alone, and so is a report whose generation is below the one held (isStaleDirectoryReport). A connection that became verified by this report is added to `verified` (the swap and verification cue).
- * Returns whether anything was applied.
+ * its connection as reported (state, verification, pairing facts, bind state). An agent stamped for another account
+ * is left alone, and so is a report whose generation is below the one held (isStaleDirectoryReport). Returns whether
+ * anything was applied.
  */
 export function applyDirectoryAgentInTxn(
-  core: StoreCore, identity: ThreadsIdentity, agent: DirectoryAgentView, now: string, verified?: string[],
+  core: StoreCore, identity: ThreadsIdentity, agent: DirectoryAgentView, now: string,
 ): boolean {
   if (!isAgentId(agent.agentId)) return false;
-  const found: string[] = [];
-  let applied: boolean;
   try {
-    applied = core.nested(() => {
+    return core.nested(() => {
       const row = core.stmt('SELECT * FROM persistent_agents WHERE id = ?').get(agent.agentId) as AgentRow | undefined;
       if (!row) return adoptAgentInTxn(core, identity, agent, now);
       // Older than what is held (written before an operation this machine already applied completed): its handle,
@@ -502,8 +500,7 @@ export function applyDirectoryAgentInTxn(
       core.stmt('UPDATE persistent_agents SET updated_at = ? WHERE id = ?').run(now, agent.agentId);
       applyDirectoryChangesInTxn(core, row, agent, now, identity);
       if (agent.connection && typeof agent.connection === 'object') {
-        const became = mirrorConnectionSummaryInTxn(core, agent.agentId, agent.connection, now);
-        if (became !== null) found.push(became);
+        mirrorConnectionSummaryInTxn(core, agent.agentId, agent.connection, now);
       }
       return true;
     });
@@ -513,8 +510,6 @@ export function applyDirectoryAgentInTxn(
     });
     return false;
   }
-  if (applied) verified?.push(...found);
-  return applied;
 }
 
 // ---------------------------------------------------------------------------

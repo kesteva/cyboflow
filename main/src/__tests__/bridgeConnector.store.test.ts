@@ -2,7 +2,8 @@
  * The Bridge connector against the REAL persistent-agents core: a temp-file database built by the full
  * migration chain (DatabaseService.initialize(), the agent-thread cut-over included), the real
  * PersistentAgentStore and connection service composed by composePersistentAgents, and wireBridgeConnector. The
- * relay is the in-process FakeRelay (a behavioural model of the public desktop API) and the cloud account is a
+ * relay is the in-process FakeRelay (a behavioural model of the public desktop API), the account directory the
+ * in-memory thread store double (it learns every connection FakeRelay creates), and the cloud account is a
  * scriptable handle.
  *
  * Lives beside agentsWiring.test.ts (not under the Bridge __tests__ directory) so the Bridge directory
@@ -27,6 +28,7 @@ import type { ConnectorWiringContext } from '../services/persistentAgents/connec
 import { wireBridgeConnector } from '../services/persistentAgents/connectors/bridge';
 import { FakeCloud } from '../services/persistentAgents/connectors/bridge/__tests__/fakeCloud';
 import { FakeRelay } from '../services/persistentAgents/connectors/bridge/__tests__/fakeRelay';
+import { FakeThreadsRelay } from '../services/persistentAgents/connectors/bridge/__tests__/fakeThreadsRelay';
 import type { FetchLike } from '../services/cloud/fetchLike';
 import type { LoggerLike } from '../orchestrator/types';
 
@@ -63,11 +65,8 @@ interface Booted {
 let dir: string;
 let dbService: DatabaseService | null;
 let relay: FakeRelay;
+let directory: FakeThreadsRelay;
 let comps: PersistentAgentsComposition[];
-/** Pull page sizes (items per non-empty /inbound response), in order. */
-let pages: number[];
-/** For every ack request: its body and how many inbound rows of that connection were committed at that moment. */
-let acks: Array<{ epoch: number; upTo: number; committedIn: number }>;
 
 function raw(): Database.Database {
   if (!dbService) throw new Error('database not open');
@@ -85,37 +84,26 @@ function closeDb(): void {
   dbService = null;
 }
 
-interface ConnRowView { remote_id: string; inbound_cursor: string | null; relay_epoch: number | null; remote_json: string | null; state: string; bind_state: string | null }
+interface ConnRowView { remote_id: string; remote_json: string | null; state: string; bind_state: string | null }
 function connRow(connectionId: string): ConnRowView {
-  return raw().prepare('SELECT remote_id, inbound_cursor, relay_epoch, remote_json, state, bind_state FROM persistent_agent_connections WHERE id = ?')
+  return raw().prepare('SELECT remote_id, remote_json, state, bind_state FROM persistent_agent_connections WHERE id = ?')
     .get(connectionId) as ConnRowView;
-}
-
-function inboundCount(connectionId: string): number {
-  return (raw().prepare(`SELECT COUNT(*) AS n FROM persistent_agent_thread_messages WHERE legacy_connection_id = ? AND legacy_direction = 'in'`)
-    .get(connectionId) as { n: number }).n;
 }
 
 function dumpTables(): string {
   return PA_TABLES.map((t) => JSON.stringify(raw().prepare(`SELECT * FROM ${t}`).all())).join('\n');
 }
 
-/** Wraps the relay's fetch: records page sizes and, at every ack, how much was already committed. */
+/** Wraps the relay's fetch: the account directory learns every connection the relay creates. */
 function instrumentedFetch(): FetchLike {
   return (async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
     const path = new URL(url).pathname;
-    if (path.endsWith('/ack') && typeof init?.body === 'string') {
-      const body = JSON.parse(init.body) as { epoch: number; upTo: number };
-      const relayId = path.split('/').at(-2) ?? '';
-      const local = raw().prepare('SELECT id FROM persistent_agent_connections WHERE remote_id = ?').get(relayId) as { id: string } | undefined;
-      acks.push({ epoch: body.epoch, upTo: body.upTo, committedIn: local ? inboundCount(local.id) : -1 });
-    }
     const res = await relay.fetch(input, init);
-    if (path.endsWith('/inbound') && res.ok) {
-      const json = await res.clone().json() as { items?: unknown[] };
-      const n = Array.isArray(json.items) ? json.items.length : 0;
-      if (n > 0) pages.push(n);
+    if (path.endsWith('/connections') && init?.method === 'POST' && res.ok) {
+      const created = await res.clone().json() as { connectionId?: string };
+      const body = typeof init.body === 'string' ? JSON.parse(init.body) as { transport?: 'relay-mcp' | 'relay-http' } : {};
+      if (typeof created.connectionId === 'string') directory.knowConnection(created.connectionId, body.transport ?? 'relay-mcp');
     }
     return res;
   }) as FetchLike;
@@ -136,7 +124,8 @@ function boot(): Booted {
     decrypt: (cipher) => cipher.toString().split('').reverse().join(''),
     wireConnectors: (c) => {
       ctx = c;
-      return wireBridgeConnector(c, { createWebSocket: null, env: {}, random: () => 1 });
+      const wiring = wireBridgeConnector(c, { createWebSocket: null, env: {}, random: () => 1 });
+      return { ...wiring, start: () => wiring.start(), stop: () => wiring.stop(), threads: directory.device({ deviceId: 'dev_store' }) };
     },
   };
   const comp = composePersistentAgents(deps);
@@ -144,15 +133,6 @@ function boot(): Booted {
   comp.start();
   if (ctx === null) throw new Error('wiring context not captured');
   return { comp, ctx, cloud, capture };
-}
-
-/** Advances fake time in small steps until `cond` holds. */
-async function until(cond: () => boolean, maxMs = 60_000): Promise<void> {
-  for (let t = 0; t <= maxMs; t += 250) {
-    if (cond()) return;
-    await vi.advanceTimersByTimeAsync(250);
-  }
-  if (!cond()) throw new Error('condition not reached in fake time');
 }
 
 async function connect(b: Booted, transport: 'relay-mcp' | 'relay-http' = 'relay-mcp') {
@@ -168,9 +148,8 @@ beforeEach(async () => {
   dir = mkdtempSync(join(tmpdir(), 'cyboflow-bridge-store-'));
   openDb();
   relay = new FakeRelay();
+  directory = new FakeThreadsRelay({ origin: 'https://cloud.test', accountId: 'acct_1' });
   comps = [];
-  pages = [];
-  acks = [];
   vi.useFakeTimers({ now: new Date('2026-10-07T12:00:00.000Z') });
 });
 
@@ -219,33 +198,10 @@ describe('Bridge connector on the real persistent-agent store', () => {
     expect(b.comp.service.getPairing({ connectionId: res.connectionId })?.instructionBrief ?? null).toBeNull();
   });
 
-  it('before the bind the mailbox is read read-only: 250 replies mirrored into the home thread in pages, nothing acknowledged', async () => {
+  it('the only protocol-1 call is the create: nothing reads, lists or posts on the connection afterwards', async () => {
     const b = boot();
-    const res = await connect(b);
-    for (let i = 1; i <= 250; i++) relay.vendorSend(res.relayId, { body: `reply ${i}` });
-    b.ctx.kick(res.connectionId);
-    await until(() => inboundCount(res.connectionId) === 250);
-    expect(pages).toEqual([100, 100, 50]);
-    expect(acks).toEqual([]);
-    expect(relay.inboundRows(res.relayId)).toHaveLength(250);
-    const page = b.comp.service.getThread({ agentId: res.agentId, limit: 200 });
-    expect(page.messages.at(-1)).toMatchObject({ band: 0, direction: 'in', body: 'reply 250' });
-    // A re-read stores nothing twice.
-    b.ctx.kick(res.connectionId);
-    await vi.advanceTimersByTimeAsync(10_000);
-    expect(inboundCount(res.connectionId)).toBe(250);
-  });
-
-  it('426 connection_bound on a protocol-1 call: the connection is recorded bound elsewhere, never "update required"', async () => {
-    const b = boot();
-    const res = await connect(b);
-    relay.bound.add(res.relayId);
-    b.ctx.kick(res.connectionId);
-    await until(() => connRow(res.connectionId).bind_state === 'importing');
-    expect(b.comp.service.listConnectors()[0].availability.state).not.toBe('needs_update');
-    const before = relay.count(/\/inbound(\?|$)/);
-    b.ctx.kick(res.connectionId);
-    await vi.advanceTimersByTimeAsync(10_000);
-    expect(relay.count(/\/inbound(\?|$)/)).toBe(before);
+    await connect(b);
+    await vi.advanceTimersByTimeAsync(20 * 60_000);
+    expect(relay.requests.map((r) => `${r.method} ${r.path}`)).toEqual(['POST /connections']);
   });
 });

@@ -2,11 +2,10 @@ import { useState } from 'react';
 import { Button } from '../ui/Button';
 import { ConfirmDialog } from '../ConfirmDialog';
 import { Chip } from '../landing/QueuePrimitives';
-import { deriveHealth } from '../../../../shared/types/persistentAgents';
+import { deriveHealth, type HealthView } from '../../../../shared/types/persistentAgents';
 import { useNow } from '../../hooks/useNow';
 import { useNavigationStore } from '../../stores/navigationStore';
 import { usePersistentAgentsStore } from '../../stores/persistentAgentsStore';
-import { useCloudAccountStore } from '../../stores/cloudAccountStore';
 import { CapabilityChips } from './CapabilityChips';
 import { RenameAgentDialog } from './RenameAgentDialog';
 import { RenameToUseForm } from './RenameToUseForm';
@@ -15,7 +14,7 @@ import { HealthDot } from './HealthDot';
 import { VendorAvatar } from './VendorAvatar';
 import { failureCopyAndUnlock, kindChipLabel } from './agentsVocabulary';
 import { unreadBadgeText } from './threadDerive';
-import type { AgentViewT, ConnectionViewT, RetiredConnectionViewT } from './types';
+import type { AgentViewT, ConnectionViewT } from './types';
 
 /** Health for a connection row (card, rail, thread header). */
 export function healthFor(
@@ -39,56 +38,20 @@ export function healthFor(
   );
 }
 
-/** One warning per retired connection whose remote revoke keeps failing. */
-export function RetiredRevokeWarnings({
-  retired,
-}: {
-  retired: readonly RetiredConnectionViewT[];
-}): React.JSX.Element | null {
-  const openDevicesPage = useCloudAccountStore((s) => s.openDevicesPage);
-  if (retired.length === 0) return null;
-  return (
-    <>
-      {retired.map((r) => (
-        <div
-          key={r.connectionId}
-          role="status"
-          data-testid="agent-retired-revoke-warning"
-          className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-status-warning"
-        >
-          {r.remoteRevoke.state === 'pending' ? (
-            <span>
-              {`cyboflow couldn't revoke this agent's old Bridge access (${r.remoteRevoke.attempts} tries) · retrying`}
-            </span>
-          ) : (
-            <>
-              <span>
-                cyboflow couldn&apos;t revoke this agent&apos;s old Bridge access and stopped retrying. Revoke it
-                from the Devices page.
-              </span>
-              <Button variant="ghost" size="sm" onClick={() => void openDevicesPage()}>
-                Manage devices…
-              </Button>
-            </>
-          )}
-        </div>
-      ))}
-    </>
-  );
+/** The agent's health (card, rail, thread header, member controls): its current connection's; null with none. */
+export function agentHealthFor(agent: AgentViewT, now: number): HealthView | null {
+  return agent.connection !== null ? healthFor(agent, agent.connection, now) : null;
 }
 
-/** Whether Reconnect… applies: a revoked Bridge connection with no swap in flight. */
+/** Whether Reconnect… applies: a revoked Bridge connection (a live one gets a new pairing code instead). */
 export function canReconnect(agent: AgentViewT): boolean {
   const c = agent.connection;
-  return c !== null && c.kind === 'bridge' && c.state === 'revoked' && agent.pendingSwitch === null;
+  return c !== null && c.kind === 'bridge' && c.state === 'revoked';
 }
 
 export function hasPairingDetails(agent: AgentViewT): boolean {
   const c = agent.connection;
-  return (
-    (c !== null && c.kind === 'bridge' && c.state !== 'revoked' && agent.pendingSwitch === null) ||
-    agent.pendingSwitch?.connection.kind === 'bridge'
-  );
+  return c !== null && c.kind === 'bridge' && c.state !== 'revoked';
 }
 
 export const DISCONNECT_MESSAGE =
@@ -130,21 +93,15 @@ export function AgentCard({
   const [confirm, setConfirm] = useState<'disconnect' | 'archive' | null>(null);
   const [renaming, setRenaming] = useState(false);
   const [renameOpen, setRenameOpen] = useState(false);
-  const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const c = agent.connection;
-  const health = c !== null ? healthFor(agent, c, now) : null;
+  const health = agentHealthFor(agent, now);
 
   const doDisconnect = async (): Promise<void> => {
     setError(null);
-    setNotice(null);
     const res = await disconnect(agent.id);
-    if (!res.ok) {
-      setError(failureCopyAndUnlock(res).copy);
-    } else if (res.remoteRevoke === 'pending') {
-      setNotice('Revoking on the Bridge — cyboflow keeps retrying.');
-    }
+    if (!res.ok) setError(failureCopyAndUnlock(res).copy);
   };
 
   const doArchive = async (): Promise<void> => {
@@ -220,8 +177,6 @@ export function AgentCard({
         </div>
       )}
 
-      <RetiredRevokeWarnings retired={agent.retiredConnections} />
-
       {c !== null && c.availability.state !== 'locked' && (
         <CapabilityChips snapshot={c.capabilities} transport={c.transport} vendor={agent.vendor} />
       )}
@@ -258,11 +213,6 @@ export function AgentCard({
         </Button>
       </div>
 
-      {notice !== null && (
-        <p role="status" className="text-[11px] text-text-secondary">
-          {notice}
-        </p>
-      )}
       {error !== null && (
         <p role="alert" className="text-[11px] text-status-error">
           {error}

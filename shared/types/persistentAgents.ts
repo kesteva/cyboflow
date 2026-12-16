@@ -49,7 +49,7 @@ export interface PersistentAgentsStatus {
   enabled: boolean;
   /** CYBOFLOW_DISABLE_PERSISTENT_AGENTS=1. */
   killed: boolean;
-  /** enabled && !killed: nav item, rail section, pane, credentials list, pump/outbox. */
+  /** enabled && !killed: nav item, rail section, pane, credentials list, the thread workers. */
   running: boolean;
   /** CYBOFLOW_DISABLE_BRIDGE=1. */
   bridgeDisabled: boolean;
@@ -85,7 +85,7 @@ export type SendState = (typeof SEND_STATES)[number];
 export const MESSAGE_KINDS = ['text', 'brief', 'delivery_report', 'system'] as const;
 export type MessageKind = (typeof MESSAGE_KINDS)[number];
 
-/** 'local' = a note cyboflow wrote itself (swap note, gap note); it never went over any wire. */
+/** 'local' = a note cyboflow wrote itself; it never went over any wire. */
 export const MESSAGE_DIRECTIONS = ['in', 'out', 'local'] as const;
 export type MessageDirection = (typeof MESSAGE_DIRECTIONS)[number];
 
@@ -108,24 +108,6 @@ export type VendorCredentialVendor = (typeof VENDOR_CREDENTIAL_VENDORS)[number];
 
 export const VENDOR_CREDENTIAL_STATES = ['ok', 'auth_failed', 'revoked', 'undecryptable'] as const;
 export type VendorCredentialState = (typeof VENDOR_CREDENTIAL_STATES)[number];
-
-/** Persisted on the NEW connection while a swap is in progress; NULL otherwise. */
-export const SWAP_STATES = [
-  'connecting', 'awaiting_verify', 'fencing', 'reconciling', 'revoking_remote', 'activating',
-] as const;
-export type SwapState = (typeof SWAP_STATES)[number];
-
-export const REMOTE_REVOKE_STATES = ['pending', 'done', 'gave_up'] as const;
-export type RemoteRevokeState = (typeof REMOTE_REVOKE_STATES)[number];
-
-export const ACTIVITY_TYPES = [
-  'tool_call', 'tool_result', 'status', 'error', 'model_request', 'unknown',
-  'delivery_hint', 'late_receipt', // core-internal rows
-] as const;
-export type ActivityType = (typeof ACTIVITY_TYPES)[number];
-
-export const USAGE_COVERAGES = ['complete', 'vendor-cumulative', 'partial'] as const;
-export type UsageCoverage = (typeof USAGE_COVERAGES)[number];
 
 /** A connector-level (or, with a handle, connection-level) gate consulted before every connector call. */
 export const CONNECTOR_AVAILABILITY_STATES = [
@@ -154,7 +136,7 @@ export type ConnectorErrorKind = (typeof CONNECTOR_ERROR_KINDS)[number];
 /** Codes a persistentAgents mutation failure carries (see toPersistentAgentsFailure in the router). */
 export const PERSISTENT_AGENTS_ERROR_CODES = [
   'feature_disabled', 'not_found', 'invalid_input', 'too_large', 'handle_taken',
-  'swap_in_progress', 'no_swap_in_progress', 'no_connection', 'connection_revoked', 'agent_archived',
+  'no_connection', 'connection_revoked', 'agent_archived',
   'control_not_supported', 'pairing_not_supported', 'connector_unavailable', 'connector_disabled',
   'not_signed_in', 'cloud_locked', 'device_revoked', 'other_account', 'not_entitled', 'upgrade_required',
   'rate_limited', 'service_unavailable', 'connection_limit', 'connection_gone', 'conflict',
@@ -175,8 +157,6 @@ export const PERSISTENT_AGENTS_ERROR_NAMES = {
   connectorUnavailable: 'ConnectorUnavailableError',
   controlNotSupported: 'ControlNotSupportedError',
   agentNotSendable: 'AgentNotSendableError',
-  swapInProgress: 'SwapInProgressError',
-  noSwapInProgress: 'NoSwapInProgressError',
   invalidInput: 'InvalidAgentInputError',
   handleTaken: 'HandleTakenError',
   pairingNotSupported: 'PairingNotSupportedError',
@@ -265,7 +245,7 @@ export function agentDisplayNameError(name: string): string | null {
 }
 export const HEALTH_GREEN_MAX_AGE_MS = 15 * 60_000;      // < 15 min → green
 export const HEALTH_AMBER_MAX_AGE_MS = 24 * 3_600_000;   // ≤ 24 h → amber
-export const BRIDGE_STALE_AFTER_MS = 24 * 3_600_000;     // > 24 h with no inbound evidence → 'stale'
+export const BRIDGE_STALE_AFTER_MS = 24 * 3_600_000;     // > 24 h since the last vendor call or verification → shown 'stale'
 /** Equal to relayProtocol.ts PAIRING_TTL_MS (asserted by a shared test). */
 export const PERSISTENT_AGENT_PAIRING_TTL_MS = 10 * 60_000;
 /** Shown expiry = issue time + PAIRING_TTL − this, so the UI never shows a code the server already expired. */
@@ -316,7 +296,7 @@ export interface ConnectorAvailability {
   retryAt: string | null;
 }
 
-/** Whether pump/outbox/connect/verify may call the connector now. */
+/** Whether a connect, a revoke or a thread request may call the connector now. */
 export function isConnectorCallable(a: ConnectorAvailability): boolean {
   return a.state === 'ok' || (a.state === 'unavailable' && a.retryAt === null);
 }
@@ -396,8 +376,6 @@ export interface VerifyView {
   connectionId: string;
   state: ConnectionState;
   facts: VerifyFact[];
-  /** A probe message is (now) queued on this connection. */
-  probeQueued: boolean;
 }
 
 // ==== Views (main → renderer) ===============================================================
@@ -417,9 +395,12 @@ export interface ConnectionView {
   /** 'Connector disabled' when not registered. */
   connectorDisplayName: string;
   transport: PersistentAgentTransport | null;
+  /** As shown when the view was built (shownConnectionState); re-derive it as time passes. */
   state: ConnectionState;
   isCurrent: boolean;
+  /** A Bridge connection: the account directory's last vendor call. */
   lastSeenAt: string | null;
+  /** A Bridge connection: the account directory's verification time. */
   verifiedAt: string | null;
   createdAt: string;
   remoteStatus: RemoteStatus | null;
@@ -429,37 +410,11 @@ export interface ConnectionView {
   credential: { id: string; label: string; fingerprint: string; state: VendorCredentialState } | null;
   /** Non-secret Bridge endpoints for display/copy (never the token). */
   endpoints: { mcpUrl: string | null; httpBase: string | null } | null;
-  /**
-   * Another computer of the account made this connection; this one only mirrors what the account reports. Pairing
-   * details, Reconnect, Disconnect and verify still work from here (they are account operations); Stop does not
-   * (no vendor control goes through the account), so it is not offered.
-   */
-  mirrored: boolean;
   pairedClient: PairedClientView | null;
   /** Live: `connector.describeFacts(handle)` when the connector implements it (the Bridge does), else the
    *  facts stored by the last connect/verify (`verify_json`), else []. Ordered; render top to bottom. */
   verifyFacts: VerifyFact[];
-  remoteRevoke: { state: RemoteRevokeState; attempts: number; lastError: string | null; surfaced: boolean } | null;
   lastError: string | null;
-}
-
-/** A non-current connection whose remote revoke is still failing. */
-export interface RetiredConnectionView {
-  connectionId: string;
-  connectorDisplayName: string;
-  /** 'pending' with attempts >= REVOKE_SURFACE_AFTER, or 'gave_up'. */
-  remoteRevoke: { state: Extract<RemoteRevokeState, 'pending' | 'gave_up'>; attempts: number; lastError: string | null };
-}
-/** A failing remote revoke is surfaced to the user after this many attempts. */
-export const REVOKE_SURFACE_AFTER = 3;
-
-export interface PendingSwitchView {
-  connectionId: string;
-  swapState: SwapState;
-  startedAt: string;
-  /** Why the switch waits, in the user's words (null: waiting for the new connection to verify, or nothing). */
-  waiting: string | null;
-  connection: ConnectionView;
 }
 
 export interface AgentView {
@@ -475,11 +430,6 @@ export interface AgentView {
   /** The current connection. After Disconnect it is still present with state 'revoked'; null only in the
    *  defensive abortConnectionCreate branch. */
   connection: ConnectionView | null;
-  pendingSwitch: PendingSwitchView | null;
-  lastSwitchError: string | null;
-  /** Non-current connections with remote_revoke_state 'gave_up', or 'pending' with
-   *  remote_revoke_attempts >= REVOKE_SURFACE_AFTER; oldest first. [] normally. */
-  retiredConnections: RetiredConnectionView[];
   /**
    * Why this agent needs a new handle ("Rename to use"); never renamed automatically.
    * - 'handle_conflict': another agent in the account already holds the handle this agent asked for, so the account
@@ -490,7 +440,10 @@ export interface AgentView {
   registration: 'ok' | 'handle_conflict' | 'local_placeholder';
   /** The agent's handle in the account; null before it is registered. */
   accountHandle: string | null;
-  /** Adopted from another computer of the account: no pairing here, its connection is a read-only mirror. */
+  /**
+   * Created by another computer of the account. Nothing more: every connection action (a new pairing code, the
+   * test message, Disconnect, Reconnect) works from here as for an agent this computer created.
+   */
   adopted: boolean;
 }
 
@@ -728,25 +681,6 @@ export interface AgentThreadsStatusView {
   account: { origin: string; accountId: string } | null;
 }
 
-export interface ActivityView {
-  id: string; connectionId: string; remoteScope: string | null; type: ActivityType;
-  summary: string | null; payloadJson: string | null; occurredAt: string;
-}
-
-export interface UsageRowView {
-  connectionId: string; remoteScope: string;
-  inputTokens: number | null; outputTokens: number | null; cacheReadTokens: number | null;
-  cacheCreationTokens: number | null; costUsd: number | null; activeSeconds: number | null;
-  coverage: UsageCoverage; computedAt: string;
-}
-export interface UsageView {
-  agentId: string;
-  rows: UsageRowView[];
-  totals: { inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheCreationTokens: number; costUsd: number; activeSeconds: number };
-  /** 'none' = no rows; else the weakest coverage among rows (partial < vendor-cumulative < complete). */
-  coverage: UsageCoverage | 'none';
-}
-
 export interface CredentialReference { agentId: string; displayName: string; connectionId: string }
 
 export interface CredentialView {
@@ -885,8 +819,6 @@ export type VerifyResult = PersistentAgentsResult<VerifyView>;
 export type RepairPairingResult = PersistentAgentsResult<{ pairing: PairingPayload }>;
 export type DisconnectResult = PersistentAgentsResult<{
   connectionId: string;
-  /** 'pending' = remote revoke not confirmed yet; the core keeps retrying. */
-  remoteRevoke: 'done' | 'pending';
   /** Set only when this was the credential's last live reference ("Also forget this key"). */
   offerForgetCredentialId: string | null;
 }>;
@@ -913,9 +845,9 @@ export interface PersistentAgentsChangedEvent {
 export interface PersistentAgentThreadEvent {
   /** The agent (for a home thread: the agent whose thread it is). */
   agentId: string;
-  /** The thread; absent on events of the pre-thread message table (there the thread is the agent's). */
-  threadId?: string;
-  kind: 'messages' | 'receipts' | 'read' | 'activity' | 'usage' | 'connection' | 'deliveries' | 'members' | 'thread';
+  /** The thread. */
+  threadId: string;
+  kind: 'messages' | 'read' | 'deliveries' | 'members' | 'thread';
   messageIds: string[];
 }
 
@@ -998,6 +930,26 @@ export function deriveChips(s: ConnectionCapabilitiesSnapshot, ctx: ChipContext 
   return chips;
 }
 
+// ---- Shown state ---------------------------------------------------------------------------
+
+/**
+ * A connection's state as shown now. cyboflow cloud derives "stale" when it is read, and a connection that stays
+ * quiet sends no change, so a Bridge connection reported verified or stale is shown stale once BRIDGE_STALE_AFTER_MS
+ * has passed since the later of its last vendor call (`lastSeenAt`) and its verification, and verified before that.
+ * Any other state, and a connection with neither time, is shown as reported.
+ */
+export function shownConnectionState(
+  c: { kind: ConnectorKind; state: ConnectionState; lastSeenAt: string | null; verifiedAt: string | null },
+  nowMs: number,
+): ConnectionState {
+  if (c.kind !== 'bridge' || (c.state !== 'verified' && c.state !== 'stale')) return c.state;
+  const times = [c.lastSeenAt, c.verifiedAt]
+    .map((t) => (t === null ? Number.NaN : Date.parse(t)))
+    .filter((t) => Number.isFinite(t));
+  if (times.length === 0) return c.state;
+  return nowMs - Math.max(...times) > BRIDGE_STALE_AFTER_MS ? 'stale' : 'verified';
+}
+
 // ---- Health (first match wins) ---------------------------------------------------------------
 
 export type HealthDot = 'green' | 'amber' | 'neutral' | 'hollow' | 'red';
@@ -1039,7 +991,8 @@ const AMBER_AVAILABILITY_COPY: Partial<Record<ConnectorAvailabilityState, string
   unavailable: "Can't reach the service · retrying",
 };
 
-export function deriveHealth(c: HealthInput, now: Date): HealthView {
+export function deriveHealth(input: HealthInput, now: Date): HealthView {
+  const c: HealthInput = { ...input, state: shownConnectionState(input, now.getTime()) };
   const view = (dot: HealthDot, copy: string, banner: HealthView['banner'] = null): HealthView => ({ dot, copy, banner });
   const a = c.availability ?? null;
   // 1–4: red is produced only for revoked / REJECTED credentials. An unreadable stored key

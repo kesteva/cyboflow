@@ -5,7 +5,6 @@
 import { describe, it, expect } from 'vitest';
 import {
   buildDeliveryView,
-  buildThreadMessageView,
   buildThreadMessageViewFromRecord,
   buildThreadSummaryView,
   legacySendFields,
@@ -24,7 +23,6 @@ import {
   toThreadBand,
   type AgentRow,
   type DeliveryRow,
-  type MessageRow,
   type ThreadMemberRow,
   type ThreadMessageRow,
   type ThreadRow,
@@ -95,18 +93,24 @@ function threadRow(over: Partial<ThreadRow> = {}): ThreadRow {
   };
 }
 
-const legacyBase: MessageRow = {
+/** The columns of a pre-thread message that its band-0 copy in the thread table keeps. */
+interface PreThreadMessage {
+  _rowid: number; id: string; agent_id: string; connection_id: string | null; direction: string; author: string;
+  kind: string; body: string; remote_event_id: string | null; remote_created_at: string | null;
+  send_state: string | null; send_attempts: number; next_attempt_at: string | null; last_error: string | null;
+  sent_at: string | null; picked_up_at: string | null; remote_ack: string | null; remote_ack_at: string | null;
+  read_at: string | null;
+}
+
+const legacyBase: PreThreadMessage = {
   _rowid: 3, id: 'm1', agent_id: AGENT, connection_id: 'c1', direction: 'out', author: 'user', kind: 'text',
-  body: 'hi', links_json: null, delivery_json: null, attachments_json: null, brief_entity_type: null,
-  brief_entity_id: null, remote_ref: null, relay_seq: null, relay_epoch: null, remote_out_seq: null,
-  remote_event_id: null, remote_created_at: null, is_probe: 0, send_state: 'queued', send_attempts: 0,
-  reconcile_attempts: 0, next_attempt_at: null, last_error: null, content_hash: null, claim_generation: null,
-  sent_at: null, picked_up_at: null, remote_ack: null, remote_ack_at: null, read_at: null,
-  client_correlation_id: null, intent_id: null, assignment_generation: null, created_at: NOW, updated_at: NOW,
+  body: 'hi', remote_event_id: null, remote_created_at: null, send_state: 'queued', send_attempts: 0,
+  next_attempt_at: null, last_error: null, sent_at: null, picked_up_at: null, remote_ack: null, remote_ack_at: null,
+  read_at: null,
 };
 
-/** The band-0 row a pre-thread message becomes once copied into the thread table (column for column). */
-function band0Copy(m: MessageRow): ThreadMessageRow {
+/** The band-0 row a pre-thread message became once copied into the thread table (column for column). */
+function band0Copy(m: PreThreadMessage): ThreadMessageRow {
   return record({
     id: m.id, thread_id: m.agent_id, band: 0, order_key: m._rowid, record_id: null, client_op_id: null, epoch: null,
     seq: null, record_kind: m.kind === 'text' || m.kind === 'brief' ? 'message' : m.kind,
@@ -162,8 +166,8 @@ describe('legacySendFields: post state × deliveries onto the pre-thread send fi
   });
 });
 
-describe('deriveSendLabel is unchanged for an equivalent pre-thread row', () => {
-  const cases: Array<{ legacy: Partial<MessageRow>; post: ThreadPostState; deliveries: string[] }> = [
+describe('a band-0 row reads like the equivalent record', () => {
+  const cases: Array<{ legacy: Partial<PreThreadMessage>; post: ThreadPostState; deliveries: string[] }> = [
     { legacy: { send_state: 'queued' }, post: 'pending', deliveries: [] },
     { legacy: { send_state: 'ambiguous' }, post: 'outcome_unknown', deliveries: [] },
     { legacy: { send_state: 'failed' }, post: 'failed', deliveries: [] },
@@ -181,21 +185,15 @@ describe('deriveSendLabel is unchanged for an equivalent pre-thread row', () => 
   const states: Array<ConnectionState | null> = ['verified', 'revoked', 'auth_failed', null];
   for (const c of cases) {
     it(`${c.post} [${c.deliveries.join(',')}]`, () => {
-      const legacyView = buildThreadMessageView({ ...legacyBase, ...c.legacy });
+      const old = { ...legacyBase, ...c.legacy };
+      const band0View = buildThreadMessageViewFromRecord(band0Copy(old), { deliveries: [], agents });
       const recordView = buildThreadMessageViewFromRecord(
         record({ post_state: c.post, post_attempts: 0 }),
         { deliveries: c.deliveries.map((s) => delivery(s)), agents },
       );
-      for (const s of states) expect(deriveSendLabel(recordView, s, NOW_DATE)).toEqual(deriveSendLabel(legacyView, s, NOW_DATE));
-    });
-
-    it(`${c.post} [${c.deliveries.join(',')}]: a band-0 copy of the old row reads the same`, () => {
-      const old = { ...legacyBase, ...c.legacy };
-      const legacyView = buildThreadMessageView(old);
-      const band0View = buildThreadMessageViewFromRecord(band0Copy(old), { deliveries: [], agents });
-      for (const s of states) expect(deriveSendLabel(band0View, s, NOW_DATE)).toEqual(deriveSendLabel(legacyView, s, NOW_DATE));
+      for (const s of states) expect(deriveSendLabel(band0View, s, NOW_DATE)).toEqual(deriveSendLabel(recordView, s, NOW_DATE));
       expect({ sendState: band0View.sendState, sentAt: band0View.sentAt, pickedUpAt: band0View.pickedUpAt, remoteAck: band0View.remoteAck })
-        .toEqual({ sendState: legacyView.sendState, sentAt: legacyView.sentAt, pickedUpAt: legacyView.pickedUpAt, remoteAck: legacyView.remoteAck });
+        .toEqual({ sendState: old.send_state, sentAt: old.sent_at, pickedUpAt: old.picked_up_at, remoteAck: old.remote_ack });
     });
   }
 
@@ -210,9 +208,11 @@ describe('deriveSendLabel is unchanged for an equivalent pre-thread row', () => 
     expect(odd.remoteAck).toBeNull();
   });
 
-  it('a pending post being retried reads "Retrying…" like a queued legacy row', () => {
+  it('a pending post being retried reads "Retrying…" like a queued band-0 row', () => {
     const next = '2026-12-02T12:01:00.000Z';
-    const legacyView = buildThreadMessageView({ ...legacyBase, send_attempts: 2, next_attempt_at: next });
+    const legacyView = buildThreadMessageViewFromRecord(
+      band0Copy({ ...legacyBase, send_attempts: 2, next_attempt_at: next }), { deliveries: [], agents },
+    );
     const recordView = buildThreadMessageViewFromRecord(
       record({ band: 2, record_id: null, epoch: null, seq: null, post_state: 'pending', post_attempts: 2, next_attempt_at: next }),
       { deliveries: [], agents },
@@ -337,17 +337,16 @@ describe('buildThreadMessageViewFromRecord', () => {
   });
 });
 
-describe('the pre-thread builder fills the thread fields', () => {
+describe('a band-0 row fills the thread fields', () => {
+  const view = (over: Partial<PreThreadMessage>) =>
+    buildThreadMessageViewFromRecord(band0Copy({ ...legacyBase, ...over }), { deliveries: [], agents });
   it('home thread = agent id, band 0, sender from the author', () => {
-    const user = buildThreadMessageView(legacyBase);
-    expect(user).toMatchObject({
-      threadId: AGENT, band: 0, recordId: null, seq: null, epoch: null, postState: null, deliveries: [], held: false,
-      sender: { kind: 'user', agentId: null }, addressed: { all: true, agentIds: [] }, orderKey: threadOrderKey(0, 3),
+    expect(view({})).toMatchObject({
+      threadId: AGENT, band: 0, seq: null, epoch: null, postState: null, deliveries: [], held: false,
+      sender: { kind: 'user', agentId: null }, orderKey: threadOrderKey(0, 3), connectionId: 'c1',
     });
-    expect(buildThreadMessageView({ ...legacyBase, direction: 'in', author: 'agent' }).sender).toEqual({
-      kind: 'agent', agentId: AGENT, handle: null, displayName: null,
-    });
-    expect(buildThreadMessageView({ ...legacyBase, direction: 'in', author: 'relay' }).sender.kind).toBe('system');
+    expect(view({ direction: 'in', author: 'agent' }).sender.kind).toBe('agent');
+    expect(view({ direction: 'in', author: 'relay' }).sender.kind).toBe('system');
   });
 });
 

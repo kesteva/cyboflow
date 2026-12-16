@@ -103,6 +103,8 @@ const FILES = [
   'main/src/database/__tests__/migration159.test.ts',
   'main/src/database/migrations/160_persistent_agent_directory_name_owed.sql',
   'main/src/database/__tests__/migration160.test.ts',
+  'main/src/database/migrations/161_persistent_agent_feed_resnapshot.sql',
+  'main/src/database/__tests__/migration161.test.ts',
   'main/src/__tests__/agentsWiring.test.ts',
   'main/src/__tests__/bridgeConnector.store.test.ts',
   'main/src/__tests__/cloudAccountComposition.test.ts',

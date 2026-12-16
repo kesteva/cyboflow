@@ -4,7 +4,7 @@
  * terminal dispose() (quit, via the connector's dispose()).
  *
  * Boot rule: nothing here calls getToken() or makes a request during createBridge/start() or for
- * BRIDGE_START_DELAY_MS afterwards; the doorbell and the periodic refresh wait for that delay.
+ * BRIDGE_START_DELAY_MS afterwards; the doorbell and the thread calls wait for that delay.
  */
 import type { CloudAccountHandle } from '../../../cloud/cloudAccountHandle';
 import type { FetchLike } from '../../../cloud/fetchLike';
@@ -12,7 +12,7 @@ import type { ConnectorAvailability } from '../../../../../../shared/types/persi
 import type { ConnectorWiring, ConnectorWiringContext } from '../../connectorContract';
 import { BridgeConnector } from './bridgeConnector';
 import { BridgeRuntime } from './bridgeRuntime';
-import { BRIDGE_START_DELAY_MS, CONNECTIONS_FIRST_REFRESH_MS, CONNECTIONS_REFRESH_MS } from './constants';
+import { BRIDGE_START_DELAY_MS } from './constants';
 import { BRIDGE_CONNECTOR_ID, BRIDGE_DEFINITION } from './descriptor';
 import { Doorbell, probeThreadsSocket } from './doorbell';
 import { createNodeWebSocketFactory, type DoorbellSocketFactory } from './doorbellSocket';
@@ -73,9 +73,6 @@ export function createBridge(deps: CreateBridgeDeps): BridgeInstance {
   let disposed = false;
   let delayElapsed = false;
   let startTimer: Timer | null = null;
-  let firstRefreshTimer: Timer | null = null;
-  let refreshInterval: ReturnType<typeof setInterval> | null = null;
-  let unsubscribeConnections: (() => void) | null = null;
   let lastStatusKey: string | null = null;
 
   // The runtime's callbacks reach `relay`/`doorbell` (declared below) only after construction.
@@ -92,11 +89,7 @@ export function createBridge(deps: CreateBridgeDeps): BridgeInstance {
       doorbell.reconcile();
     },
     onSweepRequested: () => {
-      ctx.kickAll((t) => t.connectorId === BRIDGE_CONNECTOR_ID);
       doorbell.reconcile();
-    },
-    probe: async () => {
-      await relay.listConnections({ probe: true });
     },
   });
 
@@ -120,8 +113,6 @@ export function createBridge(deps: CreateBridgeDeps): BridgeInstance {
     relay,
     runtime,
     cloud,
-    reportRemotePatch: (id, patch) => ctx.reportRemotePatch(id, patch),
-    reportConnectionGone: (id, reason) => ctx.reportConnectionGone(id, reason),
     captureSeamError: (seam, err, tags) => ctx.captureSeamError(seam, err, tags),
     logger,
     now: deps.now,
@@ -132,17 +123,8 @@ export function createBridge(deps: CreateBridgeDeps): BridgeInstance {
     createSocket: deps.createWebSocket,
     cloud,
     runtime,
-    relay,
-    listHandles: () => ctx.listHandles(BRIDGE_CONNECTOR_ID),
-    findLocalId: (relayId) => ctx.findConnectionIdByRemoteId(BRIDGE_CONNECTOR_ID, relayId),
-    kick: (id) => ctx.kick(id),
-    reportConnectionGone: (id, reason) => {
-      ctx.reportConnectionGone(id, reason).catch(() => {
-        logger.warn('[bridge] reportConnectionGone failed', { connectionId: id, reason });
-      });
-    },
     canRun: () => running && delayElapsed,
-    // Read through the context each time: absent (as today) means the connection socket only.
+    // Read through the context each time: absent or not wanted means no socket.
     threads: {
       wanted: () => ctx.threadsDoorbell?.wanted() === true,
       onRing: (frame) => ctx.threadsDoorbell?.onRing(frame),
@@ -155,11 +137,6 @@ export function createBridge(deps: CreateBridgeDeps): BridgeInstance {
     random: deps.random,
   });
 
-  const refreshNow = (): void => {
-    if (!running) return;
-    void connector.refreshConnections(ctx.listHandles(BRIDGE_CONNECTOR_ID), runtime.signal);
-  };
-
   function start(): void {
     if (running || disposed) return;
     running = true;
@@ -167,7 +144,6 @@ export function createBridge(deps: CreateBridgeDeps): BridgeInstance {
     lastStatusKey = null;
     runtime.start();
     doorbell.resume();
-    unsubscribeConnections = ctx.onConnectionsChanged(() => doorbell.reconcile());
     startTimer = unrefTimer(setTimeout(() => {
       startTimer = null;
       delayElapsed = true;
@@ -175,11 +151,6 @@ export function createBridge(deps: CreateBridgeDeps): BridgeInstance {
       // timer while the transport is closed and wait for this).
       ctx.notifyAvailabilityChanged(BRIDGE_CONNECTOR_ID);
       doorbell.reconcile();
-      firstRefreshTimer = unrefTimer(setTimeout(() => {
-        firstRefreshTimer = null;
-        refreshNow();
-      }, CONNECTIONS_FIRST_REFRESH_MS));
-      refreshInterval = unrefTimer(setInterval(refreshNow, CONNECTIONS_REFRESH_MS));
     }, BRIDGE_START_DELAY_MS));
   }
 
@@ -188,13 +159,7 @@ export function createBridge(deps: CreateBridgeDeps): BridgeInstance {
     running = false;
     delayElapsed = false;
     if (startTimer) clearTimeout(startTimer);
-    if (firstRefreshTimer) clearTimeout(firstRefreshTimer);
-    if (refreshInterval) clearInterval(refreshInterval);
     startTimer = null;
-    firstRefreshTimer = null;
-    refreshInterval = null;
-    unsubscribeConnections?.();
-    unsubscribeConnections = null;
     doorbell.pause();
     connector.clearMemory();
     runtime.stop();

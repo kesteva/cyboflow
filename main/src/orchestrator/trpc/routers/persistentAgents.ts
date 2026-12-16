@@ -26,7 +26,6 @@
  *   connect               : mutation     -> ConnectMutationResult    (may carry the one-time pairing secret)
  *   verify                : mutation     -> VerifyResult
  *   switchConnection      : mutation     -> ConnectMutationResult    (may carry the one-time pairing secret)
- *   cancelSwitch          : mutation     -> OkResult
  *   disconnect            : mutation     -> DisconnectResult
  *   archiveAgent          : mutation     -> OkResult
  *   renameAgent           : mutation     -> OkResult                 (name and/or handle; a refusal names its field)
@@ -36,8 +35,6 @@
  *   addCredential         : mutation     -> CredentialMutationResult
  *   rotateCredential      : mutation     -> CredentialMutationResult
  *   forgetCredential      : mutation     -> ForgetCredentialResult   ('in_use' + referencedBy unless detach)
- *   getActivity           : query        -> ActivityView[]
- *   getUsage              : query        -> UsageView
  *   repairPairing         : mutation     -> RepairPairingResult      (may carry the one-time pairing secret)
  *   getPairing            : query        -> PairingPayload | null    (token/brief always null; unset -> null)
  *   onAgentsChanged       : subscription -> PersistentAgentsChangedEvent
@@ -98,7 +95,6 @@ import {
   AGENT_ID_PATTERN,
 } from '../../../../../shared/types/relayProtocol';
 import type {
-  ActivityView,
   AgentThreadSummaryView,
   AgentThreadsStatusView,
   AgentView,
@@ -129,7 +125,6 @@ import type {
   SendResult,
   ThreadLoadOlderResult,
   ThreadPage,
-  UsageView,
   VerifyResult,
 } from '../../../../../shared/types/persistentAgents';
 
@@ -302,10 +297,6 @@ export function toPersistentAgentsFailure(err: unknown): PersistentAgentsFailure
         : 'no_connection';
       return fail(code, errMessage(err, "This agent can't receive messages."));
     }
-    case N.swapInProgress:
-      return fail('swap_in_progress', errMessage(err, 'A reconnect is already in progress.'));
-    case N.noSwapInProgress:
-      return fail('no_swap_in_progress', errMessage(err, 'There is no reconnect to cancel.'));
     case N.invalidInput: {
       const reason = field<unknown>(err, 'reason');
       const f = field<unknown>(err, 'field');
@@ -606,13 +597,6 @@ export const persistentAgentsRouter = router({
     .input(z.object({ agentId: id, connection: connectionInput }).strict())
     .mutation(({ input }): Promise<ConnectMutationResult> => run((f) => f.switchConnection(input))),
 
-  cancelSwitch: protectedProcedure
-    .input(z.object({ agentId: id }).strict())
-    .mutation(({ input }): Promise<OkResult> => run(async (f) => {
-      await f.cancelSwitch(input);
-      return EMPTY;
-    })),
-
   disconnect: protectedProcedure
     .input(z.object({ agentId: id }).strict())
     .mutation(({ input }): Promise<DisconnectResult> => run((f) => f.disconnect(input))),
@@ -696,18 +680,6 @@ export const persistentAgentsRouter = router({
         throw err;
       }
     }),
-
-  getActivity: protectedProcedure
-    .input(z.object({
-      agentId: id,
-      scope: z.string().max(256).optional(),
-      limit: z.number().int().min(1).max(200).default(100),
-    }).strict())
-    .query(({ input }): ActivityView[] => query((f) => f.getActivity(input))),
-
-  getUsage: protectedProcedure
-    .input(z.object({ agentId: id }).strict())
-    .query(({ input }): UsageView => query((f) => f.getUsage(input))),
 
   repairPairing: protectedProcedure
     .input(z.object({ connectionId: id }).strict())

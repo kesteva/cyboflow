@@ -2,7 +2,7 @@ import { useNow } from '../../hooks/useNow';
 import { useNavigationStore } from '../../stores/navigationStore';
 import { usePersistentAgentsStore } from '../../stores/persistentAgentsStore';
 import { Chip } from '../landing/QueuePrimitives';
-import { healthFor } from './AgentCard';
+import { agentHealthFor } from './AgentCard';
 import { AvatarStack } from './AvatarStack';
 import { HealthDot } from './HealthDot';
 import { VendorAvatar } from './VendorAvatar';
@@ -44,7 +44,7 @@ export function PersistentAgentsRailSection(): React.JSX.Element | null {
           const selected = agentsEnvOpen && selectedId === t.id;
           const home = t.homeAgentId !== null && t.members.length === 1;
           const agent = home ? (agents.find((a) => a.id === t.homeAgentId) ?? null) : null;
-          const health = agent?.connection != null ? healthFor(agent, agent.connection, now) : null;
+          const health = agent != null ? agentHealthFor(agent, now) : null;
           const label = railLabel(t, agent);
           const unread = unreadBadgeText(t.unreadCount);
           const member = t.members[0];

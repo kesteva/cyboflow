@@ -10,12 +10,8 @@ import { FakeWebSocket } from './fakeWebSocket';
 
 let wiring: ConnectorWiring | null = null;
 
-function socketFactory(relay: FakeRelay): DoorbellSocketFactory {
-  return (url, headers) => {
-    const s = new FakeWebSocket(url, headers);
-    relay.attachSocket(s);
-    return s;
-  };
+function socketFactory(): DoorbellSocketFactory {
+  return (url, headers) => new FakeWebSocket(url, headers);
 }
 
 function setup(env: NodeJS.ProcessEnv = {}) {
@@ -23,7 +19,7 @@ function setup(env: NodeJS.ProcessEnv = {}) {
   const relay = new FakeRelay();
   const cloud = new FakeCloud({ fetch: relay.fetch });
   const core = new FakeCore(cloud);
-  wiring = wireBridgeConnector(core, { createWebSocket: socketFactory(relay), env, random: () => 1 });
+  wiring = wireBridgeConnector(core, { createWebSocket: socketFactory(), env, random: () => 1 });
   return { relay, cloud, core, wiring };
 }
 
@@ -46,7 +42,6 @@ describe('wireBridgeConnector', () => {
     w.stop();
     w.start();
     expect(core.registrations).toEqual([]);
-    expect(core.listenerCount()).toBe(0);
     expect(vi.getTimerCount()).toBe(0);
   });
 
@@ -83,12 +78,11 @@ describe('wireBridgeConnector', () => {
     const { relay, cloud, core, wiring: w } = setup();
     expect(core.connector().availability().state).toBe('disabled');
     core.addFromOutcome({
-      remoteId: 'c_seed', transport: 'relay-mcp', inboundCursor: null, relayEpoch: null, pairing: null, facts: [],
+      remoteId: 'c_seed', transport: 'relay-mcp', pairing: null, facts: [],
       remote: {
         v: 1, origin: 'https://cloud.test', accountId: 'acct_1', relayConnectionId: 'c_seed', transport: 'relay-mcp',
         label: null, mcpUrl: 'https://bridge.test/mcp/c_seed', httpBase: 'https://bridge.test/c/c_seed',
-        pairingIssuedAt: null, pairedClient: null, pairCalledAt: null, firstInboundAt: null, firstPickupAt: null,
-        relayState: 'active',
+        pairedClient: null, pairCalledAt: null, lastVendorCallAt: null, lastPickupAt: null, relayState: 'active',
       },
     });
     const tokenCalls = cloud.tokenCalls;
@@ -99,11 +93,11 @@ describe('wireBridgeConnector', () => {
     await vi.advanceTimersByTimeAsync(14_999);
     expect(cloud.tokenCalls).toBe(tokenCalls);
     expect(relay.requests.length).toBe(requests);
-    expect(core.kicks).toEqual([]);
-    expect(FakeWebSocket.instances).toHaveLength(0);
     await vi.advanceTimersByTimeAsync(1);
-    expect(core.kickAllCount).toBe(1);
-    expect(FakeWebSocket.instances).toHaveLength(1);
+    // Nothing lists, reads or rings for the connection afterwards either (no thread socket is wanted here).
+    await vi.advanceTimersByTimeAsync(60 * 60_000);
+    expect(relay.requests.length).toBe(requests);
+    expect(FakeWebSocket.instances).toHaveLength(0);
   });
 
   it('notifyAvailabilityChanged once when the start delay ends (thread calls become callable)', async () => {
@@ -135,12 +129,10 @@ describe('wireBridgeConnector', () => {
     const { relay, core, wiring: w } = setup();
     w.start();
     const connector = core.connector();
-    const outcome = await connector.connect(connectRequest('relay-mcp'), opts());
-    const row = core.addFromOutcome(outcome);
     await vi.advanceTimersByTimeAsync(15_000);
     const before = core.availabilityNotices.length;
-    relay.injectOnce({ path: /inbound/ }, { kind: 'http', status: 429, error: 'rate_limited', retryAfterSec: 5 });
-    await expect(connector.pull(core.handle(row.connectionId), null, opts())).rejects.toMatchObject({ kind: 'rate_limited' });
+    relay.injectOnce({ path: /\/connections$/ }, { kind: 'http', status: 429, error: 'rate_limited', retryAfterSec: 5 });
+    await expect(connector.connect(connectRequest('relay-mcp'), opts())).rejects.toMatchObject({ kind: 'rate_limited' });
     expect(connector.availability().state).toBe('unavailable');
     expect(core.availabilityNotices.length).toBe(before + 1);
     await vi.advanceTimersByTimeAsync(5_001);
@@ -151,25 +143,12 @@ describe('wireBridgeConnector', () => {
     expect(core.availabilityNotices.length).toBe(before + 3);
   });
 
-  it('doorbell frame for a known relay id → ctx.kick(localId)', async () => {
+  it('wiring stop() then start() works again (connects reach the relay and the thread socket opens again)', async () => {
     const { relay, core, wiring: w } = setup();
-    w.start();
-    const outcome = await core.connector().connect(connectRequest('relay-mcp'), opts());
-    const row = core.addFromOutcome(outcome);
-    await vi.advanceTimersByTimeAsync(15_000);
-    FakeWebSocket.last().serverOpen();
-    await vi.advanceTimersByTimeAsync(1_000);
-    core.kicks.length = 0;
-    relay.vendorSend(outcome.remoteId, { body: 'ring' });
-    expect(core.kicks).toEqual([row.connectionId]);
-  });
-
-  it('wiring stop() then start() works again (pulls reach the relay and the doorbell is open again)', async () => {
-    const { relay, core, wiring: w } = setup();
+    const ctx: ConnectorWiringContext = core;
+    ctx.threadsDoorbell = { wanted: () => true, onRing: () => undefined };
     w.start();
     const connector = core.connector();
-    const outcome = await connector.connect(connectRequest('relay-mcp'), opts());
-    const row = core.addFromOutcome(outcome);
     await vi.advanceTimersByTimeAsync(15_000);
     const first = FakeWebSocket.last();
     first.serverOpen();
@@ -177,25 +156,17 @@ describe('wireBridgeConnector', () => {
     w.stop();
     expect(first.closedWith?.code).toBe(1000);
     expect(vi.getTimerCount()).toBe(0);
-    await expect(connector.pull(core.handle(row.connectionId), null, opts())).rejects.toMatchObject({ kind: 'paused' });
-    const pullsWhileStopped = relay.count(/inbound/);
-    expect(pullsWhileStopped).toBe(0);
+    await expect(connector.connect(connectRequest('relay-mcp'), opts())).rejects.toMatchObject({ kind: 'paused' });
+    expect(relay.count(/\/connections$/)).toBe(0);
 
     w.start();
-    relay.vendorSend(outcome.remoteId, { body: 'after restart' });
-    await core.drain(connector, row.connectionId);
-    expect(relay.count(/inbound/)).toBe(1);
-    expect(core.messagesFor(row.connectionId).map((m) => m.body)).toEqual(['after restart']);
-
+    await connector.connect(connectRequest('relay-mcp'), opts());
+    expect(relay.count(/\/connections$/)).toBe(1);
     await vi.advanceTimersByTimeAsync(15_000);
     expect(FakeWebSocket.instances).toHaveLength(2);
     const second = FakeWebSocket.last();
     second.serverOpen();
     expect(second.readyState).toBe(1);
-    await vi.advanceTimersByTimeAsync(1_000);
-    core.kicks.length = 0;
-    relay.vendorSend(outcome.remoteId, { body: 'ring again' });
-    expect(core.kicks).toEqual([row.connectionId]);
   });
 
   it('the connector is registered even under the Bridge kill switch, and makes no requests', async () => {
@@ -215,12 +186,13 @@ describe('wireBridgeConnector', () => {
     const connector = core.connector();
     const outcome = await connector.connect(connectRequest('relay-mcp'), opts());
     core.addFromOutcome(outcome);
+    const requests = relay.requests.length;
     connector.dispose?.();
     expect(vi.getTimerCount()).toBe(0);
     w.start();
     await vi.advanceTimersByTimeAsync(60_000);
     expect(FakeWebSocket.instances).toHaveLength(0);
-    expect(relay.count(/inbound/)).toBe(0);
+    expect(relay.requests).toHaveLength(requests);
   });
 });
 
@@ -237,7 +209,7 @@ describe('createNodeWebSocketFactory', () => {
     vi.stubGlobal('WebSocket', Stub);
     const f = createNodeWebSocketFactory();
     expect(f).not.toBeNull();
-    f?.('wss://x.test/bridge/v1/doorbell', { Authorization: 'Bearer t' });
-    expect(seen).toEqual([{ url: 'wss://x.test/bridge/v1/doorbell', init: { headers: { Authorization: 'Bearer t' } } }]);
+    f?.('wss://x.test/bridge/v2/doorbell', { Authorization: 'Bearer t' });
+    expect(seen).toEqual([{ url: 'wss://x.test/bridge/v2/doorbell', init: { headers: { Authorization: 'Bearer t' } } }]);
   });
 });

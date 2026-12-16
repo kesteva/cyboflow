@@ -361,7 +361,7 @@ describe('ThreadsRelayClient gates', () => {
     expect(client.availability().state).toBe('ok');
     await client.getSnapshot();
     expect(v2.requests).toHaveLength(1);
-    const v1 = await h.bridge.relay.listConnections().catch((e: unknown) => e);
+    const v1 = await h.bridge.relay.createConnection({ transport: 'relay-mcp' }).catch((e: unknown) => e);
     expect(v1).toBeInstanceOf(RelayHttpError);
     expect((v1 as RelayHttpError).kind).toBe('paused');
   });
@@ -510,7 +510,7 @@ describe('ThreadsRelayClient error table', () => {
     expect(h.bridge.runtime.budget.blockedUntil()).toBe(0);
     vi.advanceTimersByTime(10 * 60_000);
     expect(h.bridge.runtime.status().state).toBe('ready');
-    await h.bridge.relay.listConnections();
+    await h.bridge.relay.createConnection({ transport: 'relay-mcp' });
     expect(h.relay.requests).toHaveLength(1);
   });
 
@@ -586,9 +586,9 @@ describe('ThreadsRelayClient error table', () => {
   });
 
   it('maps every non-protocol relay error kind', () => {
-    const kinds: RelayErrorKind[] = ['signed_out', 'network', 'server_error', 'not_found', 'too_large', 'stale_epoch'];
+    const kinds: RelayErrorKind[] = ['signed_out', 'network', 'server_error', 'not_found', 'too_large', 'unexpected'];
     expect(kinds.map((kind) => toThreadsTransportError(new RelayHttpError({ status: 0, code: kind, kind })).kind))
-      .toEqual(['paused', 'network', 'server_error', 'not_found', 'invalid', 'stale']);
+      .toEqual(['paused', 'network', 'server_error', 'not_found', 'invalid', 'unexpected']);
     expect(toThreadsTransportError(new Error('boom')).kind).toBe('unexpected');
     expect(toThreadsTransportError(new Error('boom')).message).not.toContain('boom');
   });
@@ -597,11 +597,11 @@ describe('ThreadsRelayClient error table', () => {
 describe('thread relay kinds as connector errors', () => {
   it('maps each new relay kind to a ConnectorError kind', () => {
     const mk = (kind: RelayErrorKind, code: string): RelayHttpError => new RelayHttpError({ status: 409, code, kind });
-    expect(toConnectorError(mk('threads_stale', 'stale_epoch'), 'threads').kind).toBe('conflict');
-    expect(toConnectorError(mk('threads_conflict', 'not_member'), 'threads').code).toBe('not_member');
-    expect(toConnectorError(mk('store_full', 'store_full'), 'threads').kind).toBe('conflict');
-    expect(toConnectorError(mk('threads_gone', 'thread_deleted'), 'threads').kind).toBe('not_found');
-    expect(toConnectorError(mk('threads_disabled', 'threads_disabled'), 'threads').kind).toBe('retryable');
+    expect(toConnectorError(mk('threads_stale', 'stale_epoch'), 'connect').kind).toBe('conflict');
+    expect(toConnectorError(mk('threads_conflict', 'not_member'), 'connect').code).toBe('not_member');
+    expect(toConnectorError(mk('store_full', 'store_full'), 'connect').kind).toBe('conflict');
+    expect(toConnectorError(mk('threads_gone', 'thread_deleted'), 'connect').kind).toBe('not_found');
+    expect(toConnectorError(mk('threads_disabled', 'threads_disabled'), 'connect').kind).toBe('retryable');
   });
 });
 

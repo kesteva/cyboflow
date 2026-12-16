@@ -115,24 +115,6 @@ export class ThreadNotWritableError extends Error {
   }
 }
 
-export class SwapInProgressError extends Error {
-  readonly agentId: string;
-  constructor(agentId: string) {
-    super('A reconnect is already in progress.');
-    this.name = 'SwapInProgressError';
-    this.agentId = agentId;
-  }
-}
-
-export class NoSwapInProgressError extends Error {
-  readonly agentId: string;
-  constructor(agentId: string, message = 'There is no reconnect to cancel.') {
-    super(message);
-    this.name = 'NoSwapInProgressError';
-    this.agentId = agentId;
-  }
-}
-
 export interface InvalidAgentInputOptions {
   reason?: 'too_large' | 'invalid';
   field?: PersistentAgentsFailure['field'];

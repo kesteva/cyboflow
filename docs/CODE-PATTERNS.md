@@ -570,7 +570,7 @@ its own post-commit block.
 ### `persistent_agent*` + `vendor_credentials` write chokepoint (`PersistentAgentStore`)
 
 Every write to the persistent-agents tables (migration 151 — `vendor_credentials`, `persistent_agents`,
-`persistent_agent_connections`, `persistent_agent_events`, `persistent_agent_usage` — and the agent-thread
+`persistent_agent_connections`, `persistent_agent_events`, `persistent_agent_usage` (these two have no writer now) — and the agent-thread
 tables of migrations 154–158 — `persistent_agent_threads`, `persistent_agent_thread_members`,
 `persistent_agent_thread_messages`, `persistent_agent_deliveries`, `persistent_agent_feed_state`,
 `persistent_agent_thread_ranges`, `persistent_agent_delete_ledger`) goes through `PersistentAgentStore`
@@ -578,19 +578,19 @@ tables of migrations 154–158 — `persistent_agent_threads`, `persistent_agent
 table is gone: migration 157 copied it into home threads and dropped it in the same file.
 The class is a facade with no SQL: it delegates to the store's module directory,
 `orchestrator/persistentAgents/store/` (`storeCore.ts` holds the write discipline; `agentWrites`,
-`connectionWrites`, `swapWrites`, `credentialWrites`, `eventWrites`, `reads` and the thread modules —
+`connectionWrites`, `credentialWrites`, `reads` and the thread modules —
 `feedWrites`, `threadApply`, `threadSyncWrites`, `threadWrites`, `postWrites`, `deleteLedgerWrites`,
 `directoryWrites`, `lifecycleWrites`, `cutoverWrites`, `threadReads` — hold the SQL), and that directory is
 the only production code allowed to write the tables. The discipline: a per-agent `PQueue({concurrency: 1})`
-(credential writes on `'__credentials__'`, boot/retention sweeps on `'__global__'`, every agent-thread write on
+(credential writes on `'__credentials__'`, anything without an agent on `'__global__'`, every agent-thread write on
 `'__threads__'`), ONE synchronous transaction per operation, and events on `persistentAgentEvents`
 (`orchestrator/persistentAgentsBridge.ts`) only after the transaction returned — they are notifications, the
 renderer re-queries. Connectors and thread workers never write rows: they hand results to the store. Every
 thread write is a compare-and-set on what its request was made from (the feed cursor for a snapshot or feed
 page, the account epoch and resume positions for a sync or history page, the claim's attempt for a post): on
-a mismatch it writes nothing and returns that it did not apply. Swap steps are compare-and-sets too
-(`markSwapState`, `fenceSwap`, `activateSwap`, `failSwap` return `false` with no write when the swap moved on
-underneath them). All timestamps are ISO via `Date#toISOString()`, never `datetime('now')` (claims compare
+a mismatch it writes nothing and returns that it did not apply. Connection rows are a cache of the account
+directory: `lifecycleWrites` records a directory answer only after it arrived, and `directoryWrites` applies the
+feed's connection summary as reported. All timestamps are ISO via `Date#toISOString()`, never `datetime('now')` (claims compare
 `next_attempt_at` / `rate_limited_until` as text). Ciphertext enters only via `insertCredential` /
 `rotateCredential` and leaves only via `getCredentialCiphertext` (read solely by `CredentialService.secret`);
 plaintext never reaches the store. The store's error classes live beside it in

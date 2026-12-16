@@ -1,19 +1,14 @@
 /**
- * The cyboflow Bridge connector: an AgentConnector over the relay's desktop API.
+ * The cyboflow Bridge connector: an AgentConnector over the relay's desktop API. Since the account directory became
+ * the authority on a connection, the connector only creates a connection (POST /bridge/v1/connections), revokes one
+ * the directory never took (the v1 revoke), describes the verify checklist from the directory's facts, and builds the
+ * pairing payload of a re-pairing the directory performed.
  *
  * - Every public method checks availability first and refuses WITHOUT network when the Bridge is not
  *   callable (kill switch, signed out, locked, revoked, relay gate, other account, unreadable record).
- * - pull() returns one page and never acknowledges it: since the cut-over to agent threads it serves only the
- *   read-only pull of a connection not bound yet (the bind's import removes protocol-1 inbound).
- * - reconcile() re-posts a pre-thread send under its own id as the envelope id, so every retry is idempotent.
  * - Every call honours `o.signal`: budget wait, fetch, lock wait and revoke retry sleep.
  */
-import {
-  MAX_INBOUND_PAGE,
-  MAX_MESSAGE_BYTES,
-  PAIRING_TTL_MS,
-  type PairedClient,
-} from '../../../../../../shared/types/relayProtocol';
+import { PAIRING_TTL_MS } from '../../../../../../shared/types/relayProtocol';
 import {
   isConnectorCallable,
   PAIRING_DISPLAY_SAFETY_MS,
@@ -30,35 +25,19 @@ import type {
   ConnectorCallOptions,
   ConnectOutcome,
   ConnectRequest,
-  InboundBatch,
-  OutboundMessage,
-  ReconcileItem,
-  ReconcileResult,
-  RepairOutcome,
-  SendReceipt,
-  VerifyOutcome,
 } from '../../connectorContract';
 import { ConnectorError } from '../../connectorErrors';
 import {
   bridgeRemoteMatchesAccount,
-  encodeBridgeCursor,
-  parseBridgeCursor,
   parseBridgeRemote,
-  samePairedClient,
   sanitizeClientName,
   sanitizeLabel,
-  sanitizePairedClient,
   type BridgeRemoteV1,
 } from './bridgeRemote';
 import type { BridgeAvailabilityDetail, BridgeRuntime } from './bridgeRuntime';
 import { BRIDGE_COPY } from './copy';
 import {
   BRIDGE_BUDGET_KEY,
-  BRIDGE_ENVELOPE_ID_RE,
-  BRIDGE_LINK_RE,
-  BRIDGE_MAX_LINK_CHARS,
-  BRIDGE_MAX_LINKS,
-  BRIDGE_PROBE_TEXT,
   CONNECT_INIT_FAILED_RETRIES,
   RELAY_BUDGET_CAPACITY,
   RELAY_BUDGET_REFILL_PER_MIN,
@@ -66,18 +45,15 @@ import {
   REVOKE_INLINE_ATTEMPTS,
 } from './constants';
 import { BRIDGE_DEFINITION } from './descriptor';
-import { mapInboundPage } from './inboundMapper';
 import { buildHttpInstructionBrief } from './instructionBrief';
-import { isRelayHttpError, RelayHttpError, toConnectorError } from './relayErrors';
+import { isRelayHttpError, toConnectorError } from './relayErrors';
 import type { RelayClient } from './relayClient';
-import type { BridgeGoneReason, CaptureSeamErrorFn } from './types';
+import type { CaptureSeamErrorFn } from './types';
 
 export interface BridgeConnectorDeps {
   relay: RelayClient;
-  runtime: Pick<BridgeRuntime, 'availabilityDetail' | 'status' | 'signal'>;
+  runtime: Pick<BridgeRuntime, 'availabilityDetail' | 'signal'>;
   cloud: Pick<CloudAccountHandle, 'getDevice'>;
-  reportRemotePatch(connectionId: string, patch: Record<string, unknown>): Promise<void>;
-  reportConnectionGone(connectionId: string, reason: BridgeGoneReason): Promise<void>;
   captureSeamError: CaptureSeamErrorFn;
   logger: LoggerLike;
   now?: () => number;
@@ -112,10 +88,6 @@ function timeoutError(): ConnectorError {
   return new ConnectorError('retryable', 'Bridge call timed out', { code: 'timeout', maybeDelivered: false });
 }
 
-function utf8Bytes(s: string): number {
-  return Buffer.byteLength(s, 'utf8');
-}
-
 function isoOrNull(ms: number): string | null {
   return Number.isFinite(ms) && ms > 0 ? new Date(ms).toISOString() : null;
 }
@@ -124,7 +96,6 @@ export class BridgeConnector implements AgentConnector {
   readonly definition = BRIDGE_DEFINITION;
   private readonly now: () => number;
   private readonly locks = new Map<string, Promise<void>>();
-  private readonly malformedCursorWarned = new Set<string>();
   private readonly invalidRemoteCaptured = new Set<string>();
 
   constructor(private readonly deps: BridgeConnectorDeps) {
@@ -228,6 +199,11 @@ export class BridgeConnector implements AgentConnector {
 
   // ---- facts ------------------------------------------------------------------------------------
 
+  /**
+   * The verify checklist from the account directory's facts only (as the feed mirrors them into remote_json): the
+   * paired client and the connector's confirmation (relay-mcp), the last vendor call (relay-http's first call),
+   * the last pickup, and the connection's state.
+   */
   describeFacts(h: ConnectionHandle): VerifyFact[] {
     const remote = parseBridgeRemote(h.remote);
     if (remote === null) return [];
@@ -236,7 +212,7 @@ export class BridgeConnector implements AgentConnector {
     const waiting = (key: string, label: string): VerifyFact => ({ key, label, at: null, status: 'waiting' });
     const facts: VerifyFact[] = [];
     if (remote.transport === 'relay-mcp') {
-      facts.push(done('pairing-issued', 'Pairing code issued', remote.pairingIssuedAt));
+      facts.push(done('pairing-issued', 'Pairing code issued', null));
       const pc = remote.pairedClient;
       facts.push(pc
         ? done('paired', 'Paired with', isoOrNull(pc.pairedAt), { name: sanitizeClientName(pc.name), host: pc.redirectHost })
@@ -245,15 +221,15 @@ export class BridgeConnector implements AgentConnector {
         ? done('pair-called', 'Connector confirmed the pairing', remote.pairCalledAt)
         : waiting('pair-called', 'Waiting for the connector to confirm the pairing…'));
     } else {
-      facts.push(done('token-issued', 'Token issued', remote.pairingIssuedAt ?? null));
-      facts.push(remote.firstInboundAt !== null
-        ? done('first-call', 'First call received', remote.firstInboundAt)
+      facts.push(done('token-issued', 'Token issued', null));
+      facts.push(remote.lastVendorCallAt !== null
+        ? done('first-call', 'First call received', remote.lastVendorCallAt)
         : waiting('first-call', 'Waiting for its first call to the mailbox…'));
     }
-    facts.push(remote.firstPickupAt !== null
-      ? done('picked-up', 'Picked up a message', remote.firstPickupAt)
+    facts.push(remote.lastPickupAt !== null
+      ? done('picked-up', 'Picked up a message', remote.lastPickupAt)
       : waiting('picked-up', 'Waiting for it to pick up a message…'));
-    facts.push(h.state === 'verified'
+    facts.push(h.state === 'verified' || h.state === 'stale'
       ? done('round-trip', 'Round trip verified', null)
       : waiting('round-trip', 'Waiting for its first reply…'));
     return facts;
@@ -309,11 +285,10 @@ export class BridgeConnector implements AgentConnector {
       label,
       mcpUrl: res.mcpUrl,
       httpBase: res.httpBase,
-      pairingIssuedAt: issuedIso,
       pairedClient: null,
       pairCalledAt: null,
-      firstInboundAt: null,
-      firstPickupAt: null,
+      lastVendorCallAt: null,
+      lastPickupAt: null,
       relayState: 'active',
     };
     const pairing = this.pairingPayload(req.connectionId, remote, issuedAt, res.pairingCode, res.token ?? null, req.agent.handle);
@@ -322,8 +297,6 @@ export class BridgeConnector implements AgentConnector {
       remoteId: res.connectionId,
       remote: { ...remote },
       transport,
-      inboundCursor: null,
-      relayEpoch: null,
       pairing,
       facts: [{
         key: mcp ? 'pairing-issued' : 'token-issued',
@@ -384,183 +357,12 @@ export class BridgeConnector implements AgentConnector {
       const relayId = remote?.relayConnectionId ?? outcome.remoteId;
       if (typeof relayId !== 'string' || relayId === '') return;
       await this.bestEffortRevoke(relayId, o.signal);
-      this.forget(relayId);
     } catch {
       // never throws
     }
   }
 
-  // ---- verify ----------------------------------------------------------------------------------
-
-  async verify(h: ConnectionHandle, o: ConnectorCallOptions): Promise<VerifyOutcome> {
-    const remote = this.ensureCallable(h);
-    let list: Awaited<ReturnType<RelayClient['listConnections']>>;
-    try {
-      list = await this.deps.relay.listConnections({ signal: o.signal });
-    } catch (e) {
-      throw toConnectorError(e, 'verify');
-    }
-    const summary = list.connections.find((c) => c.id === remote.relayConnectionId);
-    if (!summary) {
-      await this.reportGone(h.connectionId, 'relay_not_found');
-      throw new ConnectorError('not_found', 'Bridge connection not found on the relay', { code: 'relay_not_found' });
-    }
-    if (summary.state === 'revoked') {
-      await this.reportGone(h.connectionId, 'relay_revoked');
-      throw new ConnectorError('revoked', 'Bridge connection revoked on the relay', { code: 'relay_revoked' });
-    }
-    let pairedClient: PairedClient | null = remote.pairedClient;
-    let remotePatch: Record<string, unknown> | undefined;
-    const pc = sanitizePairedClient(summary.pairedClient);
-    if (pc.ok) {
-      if (!samePairedClient(pc.value, remote.pairedClient)) {
-        pairedClient = pc.value;
-        remotePatch = { pairedClient: pc.value };
-      }
-    } else {
-      this.deps.logger.debug('[bridge] pairedClient dropped (invalid redirect host)', { relay: remote.relayConnectionId.slice(0, 10) });
-    }
-    const merged: ConnectionHandle = { ...h, remote: { ...h.remote, pairedClient } };
-    const facts = this.describeFacts(merged);
-    const needsProbe = h.state !== 'verified'
-      && (remote.transport === 'relay-http' || pairedClient !== null);
-    return {
-      facts,
-      ...(remotePatch ? { remotePatch } : {}),
-      ...(needsProbe ? { probe: { body: BRIDGE_PROBE_TEXT } } : {}),
-    };
-  }
-
-  private async reportGone(connectionId: string, reason: BridgeGoneReason): Promise<void> {
-    try {
-      await this.deps.reportConnectionGone(connectionId, reason);
-    } catch (e) {
-      this.deps.logger.warn('[bridge] reportConnectionGone failed', { connectionId, reason, error: errName(e) });
-    }
-  }
-
-  // ---- pull (read-only) -----------------------------------------------------------------------------
-
-  async pull(h: ConnectionHandle, cursor: string | null, o: ConnectorCallOptions): Promise<InboundBatch> {
-    const remote = this.ensureCallable(h);
-    const relayId = remote.relayConnectionId;
-    return this.withLock(relayId, o.signal, async () => {
-      const parsed = parseBridgeCursor(cursor);
-      if (parsed.malformed && !this.malformedCursorWarned.has(h.connectionId)) {
-        this.malformedCursorWarned.add(h.connectionId);
-        this.deps.logger.warn('[bridge] malformed cursor; re-draining from the start', { connectionId: h.connectionId });
-      }
-      const stored = parsed.cursor;
-      const after = stored.seq;
-      let page;
-      try {
-        page = await this.deps.relay.pullInbound(
-          relayId,
-          { epoch: stored.epoch, after, limit: MAX_INBOUND_PAGE },
-          { signal: o.signal },
-        );
-      } catch (e) {
-        throw toConnectorError(e, 'pull');
-      }
-      const out = mapInboundPage({ page, requested: { epoch: stored.epoch, seq: after }, remote, nowMs: this.now() });
-      if (out.skipped > 0) this.deps.logger.debug('[bridge] skipped inbound items', { connectionId: h.connectionId, count: out.skipped });
-      if (page.epoch !== stored.epoch && stored.epoch !== 0) {
-        this.deps.logger.info('[bridge] epoch changed', { connectionId: h.connectionId });
-      }
-      if (out.refreshPairedClient) {
-        try {
-          const list = await this.deps.relay.listConnections({ signal: o.signal });
-          const summary = list.connections.find((c) => c.id === relayId);
-          const pc = sanitizePairedClient(summary?.pairedClient);
-          if (summary && pc.ok && !samePairedClient(pc.value, remote.pairedClient)) {
-            out.batch.remotePatch = { ...(out.batch.remotePatch ?? {}), pairedClient: pc.value };
-          } else if (summary && !pc.ok) {
-            this.deps.logger.debug('[bridge] pairedClient dropped (invalid redirect host)', { connectionId: h.connectionId });
-          }
-        } catch (e) {
-          this.deps.logger.debug('[bridge] pairedClient refresh failed', {
-            connectionId: h.connectionId, kind: isRelayHttpError(e) ? e.kind : 'unknown',
-          });
-        }
-      }
-      return out.batch;
-    });
-  }
-
-  // ---- reconcile ---------------------------------------------------------------------------------
-
-  private validateOutbound(msg: Pick<OutboundMessage, 'id' | 'kind' | 'body' | 'links'>): void {
-    if (typeof msg.id !== 'string' || !BRIDGE_ENVELOPE_ID_RE.test(msg.id) || msg.id.startsWith('rcpt:') || msg.id.startsWith('sys:')) {
-      throw new ConnectorError('invalid', 'Bridge message id is not allowed', { code: 'invalid_message_id' });
-    }
-    if (msg.kind !== 'text' && msg.kind !== 'brief') {
-      throw new ConnectorError('invalid', 'Bridge message kind is not supported', { code: 'unsupported_kind' });
-    }
-    const links = Array.isArray(msg.links) ? msg.links : [];
-    if (links.length > BRIDGE_MAX_LINKS
-      || !links.every((l) => typeof l === 'string' && l.length <= BRIDGE_MAX_LINK_CHARS && BRIDGE_LINK_RE.test(l))) {
-      throw new ConnectorError('invalid', 'Bridge message links are not allowed', { code: 'invalid_links' });
-    }
-    const bytes = utf8Bytes(typeof msg.body === 'string' ? msg.body : '') + links.reduce((n, l) => n + utf8Bytes(l), 0);
-    if (bytes > MAX_MESSAGE_BYTES) {
-      throw new ConnectorError('invalid', 'Bridge message is too large', { code: 'message_too_large' });
-    }
-  }
-
-  private async post(
-    remote: BridgeRemoteV1,
-    msg: Pick<OutboundMessage, 'id' | 'kind' | 'body' | 'links'>,
-    op: 'reconcile',
-    signal: AbortSignal,
-  ): Promise<SendReceipt> {
-    this.validateOutbound(msg);
-    try {
-      const res = await this.deps.relay.postOutbound(
-        remote.relayConnectionId,
-        { envelope: { id: msg.id, kind: msg.kind, body: msg.body, links: msg.links } },
-        { signal },
-      );
-      return {
-        state: 'on_bridge',
-        acceptedAt: new Date(this.now()).toISOString(),
-        remoteEventId: msg.id,
-        remoteOutSeq: res.relaySeq,
-        duplicate: res.duplicate,
-      };
-    } catch (e) {
-      throw toConnectorError(e, op);
-    }
-  }
-
-  async reconcile(
-    h: ConnectionHandle,
-    items: ReconcileItem[],
-    _sinceIso: string,
-    o: ConnectorCallOptions,
-  ): Promise<ReconcileResult[]> {
-    const remote = this.ensureCallable(h);
-    const results: ReconcileResult[] = [];
-    for (const item of items) {
-      try {
-        const receipt = await this.post(
-          remote,
-          { id: item.messageId, kind: item.kind, body: item.body, links: item.links },
-          'reconcile',
-          o.signal,
-        );
-        results.push({ messageId: item.messageId, outcome: 'found', receipt });
-      } catch (e) {
-        if (e instanceof ConnectorError && e.kind === 'invalid') {
-          results.push({ messageId: item.messageId, outcome: 'not_found' });
-          continue;
-        }
-        throw e;
-      }
-    }
-    return results;
-  }
-
-  // ---- disconnect / repair ----------------------------------------------------------------------
+  // ---- disconnect / pairing ----------------------------------------------------------------------
 
   async disconnect(h: ConnectionHandle, o: ConnectorCallOptions): Promise<void> {
     const remote = this.ensureCallable(h);
@@ -573,12 +375,10 @@ export class BridgeConnector implements AgentConnector {
         if (o.signal.aborted) throw lastPendingMs !== null ? revokePending(lastPendingMs) : timeoutError();
         try {
           await this.deps.relay.revoke(relayId, { signal: o.signal });
-          this.forget(relayId);
           return;
         } catch (e) {
           if (isRelayHttpError(e) && e.kind === 'not_found') {
             this.deps.logger.info('[bridge] revoke: connection already gone', { connectionId: h.connectionId });
-            this.forget(relayId);
             return;
           }
           if (isRelayHttpError(e) && e.kind === 'revoke_pending') {
@@ -600,38 +400,6 @@ export class BridgeConnector implements AgentConnector {
     });
   }
 
-  async repairPairing(h: ConnectionHandle, o: ConnectorCallOptions): Promise<RepairOutcome> {
-    const remote = this.ensureCallable(h);
-    const relayId = remote.relayConnectionId;
-    return this.withLock(relayId, o.signal, async () => {
-      let res;
-      try {
-        res = await this.deps.relay.repair(relayId, { signal: o.signal });
-      } catch (e) {
-        throw toConnectorError(e, 'repair');
-      }
-      if (remote.transport === 'relay-http' && (typeof res.token !== 'string' || res.token === '')) {
-        this.deps.captureSeamError('connector-verify', new Error('Bridge relay-http repair returned no token'), {
-          connectorId: 'bridge', relayCode: 'missing_token',
-        });
-        throw new ConnectorError('permanent', 'Bridge repair failed (missing_token)', { code: 'missing_token' });
-      }
-      const issuedAt = this.now();
-      const pairing = this.pairingPayload(h.connectionId, remote, issuedAt, res.pairingCode, res.token ?? null, h.agentHandle);
-      return {
-        pairing,
-        remotePatch: {
-          pairedClient: null,
-          pairCalledAt: null,
-          firstPickupAt: null,
-          pairingIssuedAt: new Date(issuedAt).toISOString(),
-        },
-        relayEpoch: res.epoch,
-        inboundCursor: encodeBridgeCursor({ epoch: res.epoch, seq: 0 }),
-      };
-    });
-  }
-
   /**
    * The pairing payload of a re-pairing the account directory performed (POST /agents/:id/repair answered with
    * a new code, and a new token for relay-http). Null when the row is not a Bridge connection.
@@ -642,63 +410,14 @@ export class BridgeConnector implements AgentConnector {
     return this.pairingPayload(h.connectionId, remote, p.issuedAtMs, p.pairingCode, p.token, h.agentHandle);
   }
 
-  // ---- periodic refresh --------------------------------------------------------------------------
-
-  /** Relay-side revokes and pairedClient changes for this account's connections. Never throws. */
-  async refreshConnections(handles: ConnectionHandle[], signal?: AbortSignal): Promise<void> {
-    try {
-      const state = this.deps.runtime.status().state;
-      if (state !== 'ready') return;
-      const dev = this.deps.cloud.getDevice();
-      const mine = handles
-        .map((h) => ({ h, remote: parseBridgeRemote(h.remote) }))
-        .filter((x): x is { h: ConnectionHandle; remote: BridgeRemoteV1 } =>
-          x.remote !== null && bridgeRemoteMatchesAccount(x.remote, dev));
-      if (mine.length === 0) return;
-      const list = await this.deps.relay.listConnections(signal ? { signal } : undefined);
-      for (const { h, remote } of mine) {
-        const summary = list.connections.find((c) => c.id === remote.relayConnectionId);
-        if (!summary) {
-          await this.reportGone(h.connectionId, 'relay_not_found');
-          continue;
-        }
-        if (summary.state === 'revoked') {
-          await this.reportGone(h.connectionId, 'relay_revoked');
-          continue;
-        }
-        const pc = sanitizePairedClient(summary.pairedClient);
-        if (pc.ok && !samePairedClient(pc.value, remote.pairedClient)) {
-          try {
-            await this.deps.reportRemotePatch(h.connectionId, { pairedClient: pc.value });
-          } catch (e) {
-            this.deps.logger.warn('[bridge] reportRemotePatch failed', { connectionId: h.connectionId, error: errName(e) });
-          }
-        }
-      }
-    } catch (e) {
-      this.deps.logger.debug('[bridge] connections refresh failed', {
-        kind: e instanceof RelayHttpError ? e.kind : 'unknown',
-      });
-    }
-  }
-
   // ---- lifecycle ----------------------------------------------------------------------------------
-
-  private forget(_relayId: string): void {
-    // Nothing is kept per connection since pulls stopped acknowledging.
-  }
 
   /** In-memory per-connection state (none of it is needed for correctness after a restart). */
   clearMemory(): void {
-    this.malformedCursorWarned.clear();
     this.invalidRemoteCaptured.clear();
   }
 
   dispose(): void {
     this.deps.onDispose?.();
   }
-}
-
-function errName(e: unknown): string {
-  return e instanceof Error ? e.name : 'unknown';
 }

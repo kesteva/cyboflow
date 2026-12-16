@@ -1,7 +1,7 @@
 /**
  * PersistentAgentStore — the facade of the persistent-agents store: the SOLE writer of the persistent-agents
  * tables (migration 151: vendor_credentials, persistent_agents, persistent_agent_connections,
- * persistent_agent_events, persistent_agent_usage; migrations 154-157: the agent-thread tables, into which 157
+ * persistent_agent_events, persistent_agent_usage (neither has a writer now); migrations 154-157: the agent-thread tables, into which 157
  * copied the pre-thread message table before dropping it). It holds no SQL: every method
  * delegates to a domain module in ./store/, and only that directory may write those tables (enforced by
  * persistentAgentsSoleWriter.test.ts).
@@ -9,7 +9,7 @@
  * Write discipline (store/storeCore.ts; template: IdeaComponentRouter): a per-agent PQueue({concurrency: 1})
  * orders writes; each write is ONE synchronous better-sqlite3 transaction; events go out on
  * persistentAgentEvents only AFTER the transaction returned (a throwing transaction emits nothing). Credential
- * writes use the '__credentials__' queue, boot/retention sweeps '__global__'. Reads are synchronous and
+ * writes use the '__credentials__' queue, anything without an agent '__global__'. Reads are synchronous and
  * unqueued.
  *
  * Timestamps: every column is written as Date#toISOString() — never datetime('now') — because the outbox
@@ -28,7 +28,6 @@ import type {
   ConnectorCapabilities,
   CredentialReference,
   NewAgentInput,
-  SwapState,
   VendorCredentialState,
   VendorCredentialVendor,
 } from '../../../../shared/types/persistentAgents';
@@ -46,21 +45,13 @@ import type {
   ThreadSummaryView,
   ThreadSyncPage,
 } from '../../../../shared/types/relayProtocol';
-import type {
-  ConnectOutcome,
-  InboundBatch,
-  RepairOutcome,
-  VerifyOutcome,
-} from '../../services/persistentAgents/connectorContract';
+import type { ConnectOutcome } from '../../services/persistentAgents/connectorContract';
 import type {
   AgentRow,
-  ApplyInboundResult,
   ConnectionPatch,
   ConnectionRow,
   CredentialRow,
-  EventRow,
   NewConnectionRow,
-  PumpTargetRow,
   DeleteLedgerRow,
   DeliveryRow,
   FeedStateRow,
@@ -69,15 +60,12 @@ import type {
   ThreadMessageRow,
   ThreadRow,
   ThreadsIdentity,
-  UsageRow,
 } from './rows';
 import { StoreCore, type StoreCoreOptions } from './store/storeCore';
 import * as agentWrites from './store/agentWrites';
 import * as connectionWrites from './store/connectionWrites';
 import * as credentialWrites from './store/credentialWrites';
-import * as eventWrites from './store/eventWrites';
 import * as reads from './store/reads';
-import * as swapWrites from './store/swapWrites';
 import * as feedWrites from './store/feedWrites';
 import * as threadReads from './store/threadReads';
 import * as threadSyncWrites from './store/threadSyncWrites';
@@ -88,20 +76,16 @@ import * as directoryWrites from './store/directoryWrites';
 import * as lifecycleWrites from './store/lifecycleWrites';
 import * as cutoverWrites from './store/cutoverWrites';
 import type { AgentListData, CredentialReferenceRow } from './store/reads';
-import type { DisconnectAgentResult, ProtocolOneProbe, RemoteRevokeRecord } from './store/connectionWrites';
+import type { DisconnectAgentResult } from './store/lifecycleWrites';
 
 export {
-  contentHashOf,
   isValidLink,
-  normalizeIso,
   sanitizeInboundBody,
   sanitizeLinks,
   slugifyHandle,
 } from './store/sanitize';
-export { UNDELIVERABLE_COPY } from './store/storeCore';
 export type { AgentConnectionsData, AgentListData, CredentialReferenceRow } from './store/reads';
-export type { DisconnectAgentResult, ProtocolOneProbe, RemoteRevokeRecord } from './store/connectionWrites';
-export { PROBE_WINDOW_MS } from './store/connectionWrites';
+export type { DisconnectAgentResult } from './store/lifecycleWrites';
 export type { FeedPageApplyResult, SnapshotApplyResult } from './store/feedWrites';
 export type { DeleteAcceptResult, DeleteReplayEntry, DeleteReplayRequest } from './store/deleteLedgerWrites';
 export { DELETE_LEDGER_REPLAY_WINDOW_MS, deleteReplayRequest, ledgerBound } from './store/deleteLedgerWrites';
@@ -110,9 +94,7 @@ export type { OrderedThreadMessage, ThreadHistoryState, ThreadMessagePage } from
 export type { ClaimedPost, NewPostInput, SettlePostOutcome, SettlePostResult } from './store/postWrites';
 export type { AgentToRegister } from './store/directoryWrites';
 export { HANDLE_CONFLICT_COPY, checkAgentRename } from './store/directoryWrites';
-export { REPLACE_LOST_COPY, THREADS_REPLACE_FROM } from './store/lifecycleWrites';
-export type { BindCandidate, LegacyAmbiguousOutcome, LegacyAmbiguousSettle, LegacyProbeSent } from './store/cutoverWrites';
-export { CUTOVER_UNCONFIRMED_COPY } from './store/cutoverWrites';
+export type { BindCandidate } from './store/cutoverWrites';
 
 export type PersistentAgentStoreOptions = StoreCoreOptions;
 
@@ -135,9 +117,9 @@ export class PersistentAgentStore {
     return agentWrites.createAgent(this.core, input);
   }
 
-  /** A swap target: inserted non-current with swap_state 'connecting'. */
-  createPendingConnection(agentId: string, conn: NewConnectionRow): Promise<{ connectionId: string }> {
-    return connectionWrites.createPendingConnection(this.core, agentId, conn);
+  /** A fresh id for a row this store will insert later (a reconnect's connection before the directory took it). */
+  newId(): string {
+    return this.core.newId();
   }
 
   completeConnectionCreate(connectionId: string, o: ConnectOutcome): Promise<void> {
@@ -148,35 +130,9 @@ export class PersistentAgentStore {
     return connectionWrites.abortConnectionCreate(this.core, connectionId, reason);
   }
 
-  /**
-   * Dynamic SET from the present patch keys only (fixed column whitelist; values bound). A swap target
-   * that turns revoked/auth_failed before it verified fails its swap in the same transaction.
-   */
+  /** Dynamic SET from the present patch keys only (fixed column whitelist; values bound). */
   setConnectionState(connectionId: string, patch: ConnectionPatch): Promise<void> {
     return connectionWrites.setConnectionState(this.core, connectionId, patch);
-  }
-
-  /** Bridge connections verified with no inbound evidence for > 24 h become 'stale' (persisted). */
-  markStale(nowDate: Date): Promise<string[]> {
-    return connectionWrites.markStale(this.core, nowDate);
-  }
-
-  /**
-   * Store a verify outcome; returns the protocol-1 verification probe to send when the connection is this
-   * machine's own Bridge connection, not bound to agent threads yet, and was not probed in the last 10 minutes.
-   */
-  applyVerifyOutcome(connectionId: string, v: VerifyOutcome): Promise<{ probe: ProtocolOneProbe | null }> {
-    return connectionWrites.applyVerifyOutcome(this.core, connectionId, v);
-  }
-
-  /** The protocol-1 probe could not be sent: the next verify may send one at once. */
-  clearProbeWindow(connectionId: string): Promise<void> {
-    return connectionWrites.clearProbeWindow(this.core, connectionId);
-  }
-
-  /** New pairing: back to 'pending'; verified_at and observed flags are kept. */
-  applyRepair(connectionId: string, r: RepairOutcome): Promise<void> {
-    return connectionWrites.applyRepair(this.core, connectionId, r);
   }
 
   /** A registered connector advanced its version: new descriptor; confirmations of undeclared rows dropped. */
@@ -184,53 +140,7 @@ export class PersistentAgentStore {
     return connectionWrites.refreshDescriptor(this.core, connectionId, descriptor, version);
   }
 
-  /** Out-of-band non-secret remote_json merge (a null value stores null). */
-  patchRemote(connectionId: string, patch: Record<string, unknown>): Promise<void> {
-    return connectionWrites.patchRemote(this.core, connectionId, patch);
-  }
-
-  markSwapState(n: string, from: SwapState, to: SwapState): Promise<boolean> {
-    return swapWrites.markSwapState(this.core, n, from, to);
-  }
-
-  beginRemoteRevoke(connectionId: string, nextAt: string): Promise<void> {
-    return connectionWrites.beginRemoteRevoke(this.core, connectionId, nextAt);
-  }
-
-  /** ok → done. Failure: attempts+1 (unless countAttempt === false); nextAt null → gave_up. Never regresses 'done'. */
-  recordRemoteRevoke(connectionId: string, r: RemoteRevokeRecord): Promise<void> {
-    return connectionWrites.recordRemoteRevoke(this.core, connectionId, r);
-  }
-
-  /**
-   * activating → done, in ONE transaction (statement order is load-bearing for idx_pac_current: o is
-   * demoted before n is promoted). Afterwards no row on o is 'queued' or 'ambiguous': queued rows move to
-   * n; for a Bridge o, ambiguous rows and on-bridge rows nobody picked up move to n as queued (o's relay
-   * mailbox is being deleted, so re-sending is the only delivery path — a duplicate beats a loss); for a
-   * native o, ambiguous rows are failed.
-   */
-  activateSwap(n: string, names?: { from: string; to: string }): Promise<boolean> {
-    return swapWrites.activateSwap(this.core, n, names);
-  }
-
-  failSwap(
-    n: string,
-    reason: string,
-    opts: { revokeNew: boolean; fromStates: readonly SwapState[] },
-  ): Promise<boolean> {
-    return swapWrites.failSwap(this.core, n, reason, opts);
-  }
-
-  /**
-   * Current connection → revoked (+ remote revoke pending); an in-progress swap fails. Queued outbound stays queued.
-   * A connection whose remote create is still outstanding keeps remote_revoke_state NULL: the remote object
-   * appears a moment later and completeConnectionCreate queues its revoke (otherwise it would be orphaned).
-   */
-  disconnectAgent(agentId: string): Promise<DisconnectAgentResult> {
-    return connectionWrites.disconnectAgent(this.core, agentId);
-  }
-
-  /** Requires the current connection to be revoked (or absent); fails a pending reconnect. */
+  /** Requires the current connection to be revoked (or absent). */
   archiveAgent(agentId: string): Promise<void> {
     return agentWrites.archiveAgent(this.core, agentId);
   }
@@ -260,10 +170,6 @@ export class PersistentAgentStore {
     return credentialWrites.forgetCredential(this.core, id, detach);
   }
 
-  pruneEvents(olderThanIso: string): Promise<number> {
-    return eventWrites.pruneEvents(this.core, olderThanIso);
-  }
-
   getAgentRow(id: string): AgentRow | null {
     return reads.getAgentRow(this.core, id);
   }
@@ -276,10 +182,6 @@ export class PersistentAgentStore {
     return reads.getCurrentConnection(this.core, agentId);
   }
 
-  getSwapTarget(agentId: string): ConnectionRow | null {
-    return reads.getSwapTarget(this.core, agentId);
-  }
-
   listConnectionsForConnector(connectorId: string): ConnectionRow[] {
     return reads.listConnectionsForConnector(this.core, connectorId);
   }
@@ -289,33 +191,8 @@ export class PersistentAgentStore {
     return reads.listAgentsWithConnections(this.core, includeArchived);
   }
 
-  listActivity(agentId: string, scope: string | null, limit: number): EventRow[] {
-    return reads.listActivity(this.core, agentId, scope, limit);
-  }
-
-  listUsage(agentId: string): UsageRow[] {
-    return reads.listUsage(this.core, agentId);
-  }
-
-  listRevokeDue(nowIso: string): ConnectionRow[] {
-    return reads.listRevokeDue(this.core, nowIso);
-  }
-
-  listResumableSwaps(): ConnectionRow[] {
-    return reads.listResumableSwaps(this.core);
-  }
-
   listCreatingRemote(): ConnectionRow[] {
     return reads.listCreatingRemote(this.core);
-  }
-
-  findConnectionIdByRemoteId(connectorId: string, remoteId: string): string | null {
-    return reads.findConnectionIdByRemoteId(this.core, connectorId, remoteId);
-  }
-
-  /** The connector wiring's directory: live, non-revoked current or swap rows of one connector. */
-  listHandleRows(connectorId: string): ConnectionRow[] {
-    return reads.listHandleRows(this.core, connectorId);
   }
 
   /** The ONLY method that returns ciphertext (read solely by CredentialService.secret). */
@@ -331,7 +208,7 @@ export class PersistentAgentStore {
     return reads.listCredentialRows(this.core);
   }
 
-  /** Live references (agent not archived; connection not revoked unless it is a swap target). */
+  /** Live references (agent not archived; connection not revoked). */
   listCredentialReferenceRows(credentialId?: string): CredentialReferenceRow[] {
     return reads.listCredentialReferenceRows(this.core, credentialId);
   }
@@ -514,11 +391,6 @@ export class PersistentAgentStore {
     return directoryWrites.markAgentRegistered(this.core, identity, agentId, view);
   }
 
-  /** The directory refused this agent's registration (kept while it stays unregistered). */
-  recordAgentDirectoryError(agentId: string, message: string): Promise<void> {
-    return directoryWrites.recordAgentDirectoryError(this.core, agentId, message);
-  }
-
   /**
    * Rename on this machine (the handle, the name, or both, in one transaction); with `relay`, the directory entry
    * the rename was accepted with is recorded too.
@@ -542,19 +414,18 @@ export class PersistentAgentStore {
 
   // ---- Connection lifecycle through the directory (store/lifecycleWrites.ts) --------------------------
 
-  /** The swap target moves to 'activating' (a replace through the directory starts or resumes). */
-  beginThreadsReplace(n: string): Promise<boolean> {
-    return lifecycleWrites.beginThreadsReplace(this.core, n);
-  }
-
-  /** Why an activating swap target waits (null clears it): shown on the switch strip until the swap ends. */
-  noteThreadsReplaceWaiting(n: string, note: string | null): Promise<boolean> {
-    return lifecycleWrites.noteThreadsReplaceWaiting(this.core, n, note);
-  }
-
-  /** The directory accepted the replace: n becomes current, the old row is retired, the generation recorded. */
-  activateThreadsReplace(n: string, generation: number): Promise<boolean> {
-    return lifecycleWrites.activateThreadsReplace(this.core, n, generation);
+  /**
+   * The directory took a connection this machine just created as the agent's connection (a replace, or a
+   * registration over a new connection): it becomes current, the old one is retired, the generation recorded.
+   */
+  installConnection(
+    agentId: string,
+    input: {
+      connectionId: string; row: NewConnectionRow; outcome: ConnectOutcome; generation: number | null;
+      bindState: ThreadsBindState | null;
+    },
+  ): Promise<{ connectionId: string }> {
+    return lifecycleWrites.installConnection(this.core, agentId, input);
   }
 
   /** A generation the directory reported for the agent (never lowered). */
@@ -562,51 +433,26 @@ export class PersistentAgentStore {
     return lifecycleWrites.recordAgentGeneration(this.core, agentId, generation);
   }
 
-  /** The directory re-paired the connection: pending again, pairing facts cleared, new generation. */
-  recordThreadsRepair(connectionId: string, generation: number, issuedAt: string, fromGeneration: number | null = null): Promise<void> {
-    return lifecycleWrites.recordThreadsRepair(this.core, connectionId, generation, issuedAt, fromGeneration);
+  /** The directory re-paired the connection: pending again, unverified, pairing facts cleared, new generation. */
+  recordThreadsRepair(connectionId: string, generation: number): Promise<void> {
+    return lifecycleWrites.recordThreadsRepair(this.core, connectionId, generation);
   }
 
-  /** Due disconnects whose revoke goes through the directory. */
-  listRelayRevokesDue(nowIso: string): ConnectionRow[] {
-    return lifecycleWrites.listRelayRevokesDue(this.core, nowIso);
+  /** The agent's current connection was disconnected remotely: revoked here, revoke done, generation recorded. */
+  recordDisconnected(agentId: string, connectionId: string, generation: number | null): Promise<DisconnectAgentResult> {
+    return lifecycleWrites.recordDisconnected(this.core, agentId, connectionId, generation);
   }
 
   // ---- Cut-over of connections to agent threads (store/cutoverWrites.ts) -----------------------------
 
-  /** Connections whose mailbox is read, read-only, until they are bound. */
-  listLegacyPullTargets(): PumpTargetRow[] {
-    return cutoverWrites.listLegacyPullTargets(this.core);
-  }
-
-  /** One read-only pull mirrored into the agent's home thread, with the connection's facts (one transaction). */
-  applyLegacyPull(connectionId: string, batch: InboundBatch, opts: { expectedRelayEpoch?: number | null } = {}): Promise<ApplyInboundResult> {
-    return cutoverWrites.applyLegacyPull(this.core, connectionId, batch, opts);
-  }
-
-  /** A verification probe the relay took, as a pre-cut-over outbound row of the home thread (once per envelope id). */
-  recordLegacyProbe(connectionId: string, probe: cutoverWrites.LegacyProbeSent): Promise<string | null> {
-    return cutoverWrites.recordLegacyProbe(this.core, connectionId, probe);
-  }
-
-  /** A connection's bind state as this machine learned it (never lowered). */
+  /** A connection's bind state as this machine's bind call answered it (never lowered). */
   recordConnectionBindState(connectionId: string, state: ThreadsBindState): Promise<boolean> {
     return cutoverWrites.recordConnectionBindState(this.core, connectionId, state);
   }
 
-  /** Agents of this account whose own current connection is not bound yet. */
+  /** Agents of this account in the directory whose current connection is live and not bound yet. */
   listBindCandidates(identity: ThreadsIdentity): cutoverWrites.BindCandidate[] {
     return cutoverWrites.listBindCandidates(this.core, identity);
-  }
-
-  /** The agent's pre-thread sends whose outcome is unknown. */
-  listLegacyAmbiguous(agentId: string): ThreadMessageRow[] {
-    return cutoverWrites.listLegacyAmbiguous(this.core, agentId);
-  }
-
-  /** Settle an ambiguous pre-thread send before the bind: awaiting import, re-posted, or failed with Resend. */
-  settleLegacyAmbiguous(messageId: string, outcome: cutoverWrites.LegacyAmbiguousOutcome): Promise<cutoverWrites.LegacyAmbiguousSettle> {
-    return cutoverWrites.settleLegacyAmbiguous(this.core, messageId, outcome);
   }
 
   // ---- Delete ledger (store/deleteLedgerWrites.ts) ---------------------------------------------------
@@ -708,7 +554,4 @@ export class PersistentAgentStore {
   listThreadRangeRows(threadId: string, epoch: number): ThreadRangeRow[] {
     return threadReads.listThreadRangeRows(this.core, threadId, epoch);
   }
-
-  /** Swap states every disconnect may cancel. */
-  static readonly ALL_SWAP_STATES = swapWrites.ALL_SWAP_STATES;
 }

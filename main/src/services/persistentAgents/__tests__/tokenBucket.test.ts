@@ -56,7 +56,7 @@ describe('TokenBuckets', () => {
     const handle = {
       connectionId: 'c1', agentId: 'a', agentHandle: 'a', agentDisplayName: 'A', vendor: 'other' as const, connectorId: 'bridge',
       connectorVersion: 1, kind: 'bridge' as const, transport: null, state: 'pending' as const, generation: 1, remoteId: null,
-      remote: {}, credential: null, inboundCursor: null, relayEpoch: null,
+      remote: {}, credential: null,
     };
     expect(budgetKeyFor(h.budget, fake.connector, handle)).toBe('bridge-device');
     let n = 0;

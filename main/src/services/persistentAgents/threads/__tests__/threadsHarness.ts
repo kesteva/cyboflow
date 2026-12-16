@@ -19,6 +19,11 @@ import { ThreadDeletes, type ThreadDeletesDeps } from '../threadDeletes';
 import { ThreadManagement } from '../threadManagement';
 import { HistorySettings } from '../historySettings';
 import { BRIDGE_FIXTURE_DEFINITION } from '../../../../../../shared/types/__tests__/persistentAgentsFixtures';
+import type { ConnectInput, PairingPayload } from '../../../../../../shared/types/persistentAgents';
+import type { ConnectOutcome, ConnectRequest } from '../../connectorContract';
+import type { CreatedAgentConnection, DetachedConnection } from '../../connectionService';
+import { createFakeConnector } from '../../__tests__/fakeConnector';
+import type { AgentLifecycleConnections } from '../agentLifecycle';
 
 export const AGENT_A = '11111111-2222-4333-8444-555555555555';
 export const AGENT_B = '66666666-7777-4888-9999-aaaaaaaaaaaa';
@@ -238,10 +243,10 @@ export async function completeBridgeCreate(
     remoteId: relayConnectionId,
     remote: {
       v: 1, origin: relay.origin, accountId: opts.accountId ?? relay.accountId, relayConnectionId, transport, label: null,
-      mcpUrl: 'https://cloud.test/mcp', httpBase: 'https://cloud.test/h', pairingIssuedAt: null, pairedClient: null,
-      pairCalledAt: null, firstInboundAt: null, firstPickupAt: null, relayState: 'active',
+      mcpUrl: 'https://cloud.test/mcp', httpBase: 'https://cloud.test/h', pairedClient: null,
+      pairCalledAt: null, lastVendorCallAt: null, lastPickupAt: null, relayState: 'active',
     },
-    transport, inboundCursor: null, relayEpoch: null, pairing: null, facts: [],
+    transport, pairing: null, facts: [],
   });
   return relayConnectionId;
 }
@@ -316,4 +321,90 @@ export function afterAnswer(m: Machine, route: ThreadsHttpRouteName, hook: () =>
     },
   }));
   return () => m.switcher.use(inner);
+}
+
+const stubConnector = createFakeConnector().connector;
+/** The pairing code lifecycleConnections hands out. */
+export const LIFECYCLE_PAIRING_CODE = 'AMBER-OTTER-1234';
+const CODE = LIFECYCLE_PAIRING_CODE;
+
+function pairingFor(connectionId: string, relayConnectionId: string): PairingPayload {
+  return {
+    kind: 'bridge', connectionId, transport: 'relay-mcp', mcpUrl: `https://cloud.test/mcp/${relayConnectionId}`,
+    httpBase: 'https://cloud.test/h', pairingCode: CODE, pairingExpiresAt: '2099-01-01T00:00:00.000Z',
+    oneTimeToken: null, instructionBrief: null,
+  };
+}
+
+/**
+ * The connector side of AgentLifecycle (AgentLifecycleConnections) over a machine's store and the relay double's v1
+ * create and revoke; `revoked` lists the relay connections it revoked, `remembered` the pairing payloads.
+ */
+export function lifecycleConnections(m: Machine, relay: FakeThreadsRelay) {
+  const remembered = new Map<string, PairingPayload | null>();
+  const revoked: string[] = [];
+  const outcomeFor = (relayConnectionId: string, connectionId: string): ConnectOutcome => ({
+    remoteId: relayConnectionId,
+    remote: {
+      v: 1, origin: relay.origin, accountId: relay.accountId, relayConnectionId, transport: 'relay-mcp', label: null,
+      mcpUrl: `https://cloud.test/mcp/${relayConnectionId}`, httpBase: 'https://cloud.test/h',
+      pairedClient: null, pairCalledAt: null, lastVendorCallAt: null, lastPickupAt: null, relayState: 'active',
+    },
+    transport: 'relay-mcp', pairing: pairingFor(connectionId, relayConnectionId), facts: [],
+  });
+  const row = {
+    kind: 'bridge' as const, connectorId: 'bridge', connectorVersion: 1, transport: 'relay-mcp' as const, credentialId: null,
+    descriptor: BRIDGE_FIXTURE_DEFINITION.capabilities,
+  };
+  const connections: AgentLifecycleConnections = {
+    async createAgentConnection(input: ConnectInput, identity) {
+      const created = await m.store.createAgent({ agent: input.agent, connection: row, identity });
+      const relayConnectionId = await completeBridgeCreate(m, relay, created.connectionId);
+      const outcome = outcomeFor(relayConnectionId, created.connectionId);
+      const req: ConnectRequest = {
+        connectionId: created.connectionId,
+        agent: { id: created.agentId, handle: created.handle, displayName: input.agent.displayName, vendor: input.agent.vendor },
+        input: { kind: 'bridge', connectorId: 'bridge', transport: 'relay-mcp' }, credential: null,
+      };
+      const out: CreatedAgentConnection = {
+        agentId: created.agentId, connectionId: created.connectionId, handle: created.handle,
+        displayName: input.agent.displayName, vendor: input.agent.vendor, relayConnectionId, pairing: outcome.pairing,
+        undo: { connector: stubConnector, req, outcome },
+      };
+      return out;
+    },
+    async discardCreatedAgent(created, opts) {
+      if (opts.revoke) {
+        relay.v1Revoke(created.relayConnectionId);
+        revoked.push(created.relayConnectionId);
+      }
+      await m.store.abortConnectionCreate(created.connectionId, 'Not added to the account');
+    },
+    async createDetachedConnection(agent) {
+      const relayConnectionId = relay.createConnection();
+      const connectionId = m.store.newId();
+      const outcome = outcomeFor(relayConnectionId, connectionId);
+      const req: ConnectRequest = {
+        connectionId, agent: { id: agent.id, handle: agent.handle, displayName: agent.display_name, vendor: 'other' },
+        input: { kind: 'bridge', connectorId: 'bridge', transport: 'relay-mcp' }, credential: null,
+      };
+      const d: DetachedConnection = { connectionId, row, outcome, relayConnectionId, undo: { connector: stubConnector, req, outcome } };
+      return d;
+    },
+    async discardDetached(d) {
+      relay.v1Revoke(d.relayConnectionId);
+      revoked.push(d.relayConnectionId);
+    },
+    async revokeUnclaimed(connectionId) {
+      const remoteId = m.store.getConnectionRow(connectionId)?.remote_id;
+      if (remoteId) {
+        relay.v1Revoke(remoteId);
+        revoked.push(remoteId);
+      }
+    },
+    rememberPairing(relayConnectionId, _generation, payload) {
+      remembered.set(relayConnectionId, payload);
+    },
+  };
+  return { connections, remembered, revoked };
 }

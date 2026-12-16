@@ -25,7 +25,6 @@ import {
   HISTORY_DISCLOSURE_VERSION,
   PERSISTENT_AGENT_MAX_THREAD_MESSAGE_BYTES,
   GROUP_THREAD_DISCLOSURE_VERSION,
-  type ActivityView,
   type AgentThreadAddMemberInput,
   type AgentThreadContinueOutcome,
   type AgentThreadCreateInput,
@@ -54,7 +53,6 @@ import {
   type SendInput,
   type ThreadLoadOlderResult,
   type ThreadPage,
-  type UsageView,
   type VerifyView,
 } from '../../../../../../shared/types/persistentAgents';
 
@@ -92,7 +90,6 @@ class FakeFacade implements PersistentAgentsFacade {
   async connect(): Promise<ConnectResultData> { return unexpected(); }
   async verify(_input: { connectionId: string }): Promise<VerifyView> { return unexpected(); }
   async switchConnection(): Promise<ConnectResultData> { return unexpected(); }
-  async cancelSwitch(_input: { agentId: string }): Promise<void> { return unexpected(); }
   async disconnect(_input: { agentId: string }): Promise<DisconnectOutcome> { return unexpected(); }
   async archiveAgent(_input: { agentId: string }): Promise<void> { return unexpected(); }
   async renameAgent(_input: RenameAgentInput): Promise<RenameAgentOutcome> { return unexpected(); }
@@ -102,8 +99,6 @@ class FakeFacade implements PersistentAgentsFacade {
   async addCredential(): Promise<CredentialView> { return unexpected(); }
   async rotateCredential(): Promise<CredentialView> { return unexpected(); }
   async forgetCredential(_input: { id: string; detach: boolean }): Promise<ForgetCredentialOutcome> { return unexpected(); }
-  getActivity(): ActivityView[] { return unexpected(); }
-  getUsage(): UsageView { return unexpected(); }
   async repairPairing(_input: { connectionId: string }): Promise<PairingPayload> { return unexpected(); }
   getPairing(_input: { connectionId: string }): PairingPayload | null { return unexpected(); }
 }
@@ -177,7 +172,6 @@ describe('unset facade', () => {
       pa.connect(BRIDGE_CONNECT),
       pa.verify({ connectionId: 'c1' }),
       pa.switchConnection({ agentId: 'a1', connection: BRIDGE_CONNECT.connection }),
-      pa.cancelSwitch({ agentId: 'a1' }),
       pa.disconnect({ agentId: 'a1' }),
       pa.archiveAgent({ agentId: 'a1' }),
       pa.control({ agentId: 'a1', verb: 'interrupt' }),
@@ -204,7 +198,6 @@ describe('unset facade', () => {
     const pa = caller();
     expect(await codeOf(pa.markRead({ agentId: 'a1' }))).toBe('PRECONDITION_FAILED');
     expect(await codeOf(pa.getThread({ agentId: 'a1' }))).toBe('PRECONDITION_FAILED');
-    expect(await codeOf(pa.getUsage({ agentId: 'a1' }))).toBe('PRECONDITION_FAILED');
   });
 });
 
@@ -262,8 +255,6 @@ describe('toPersistentAgentsFailure (one case per mapping row)', () => {
     ['not sendable: archived', named('AgentNotSendableError', 'archived', { reason: 'archived' }), { error: 'agent_archived' }],
     ['not sendable: no connection', named('AgentNotSendableError', 'none', { reason: 'no_connection' }), { error: 'no_connection' }],
     ['not sendable: revoked', named('AgentNotSendableError', 'revoked', { reason: 'revoked' }), { error: 'connection_revoked' }],
-    ['swap in progress', named('SwapInProgressError', 's'), { error: 'swap_in_progress', message: 's' }],
-    ['no swap in progress', named('NoSwapInProgressError', 'n'), { error: 'no_swap_in_progress', message: 'n' }],
     ['invalid input: too large', named('InvalidAgentInputError', 'big', { reason: 'too_large', field: 'text' }),
       { error: 'too_large', message: 'big', field: 'text' }],
     ['invalid input: invalid', named('InvalidAgentInputError', 'bad', { reason: 'invalid', field: 'handle' }),
@@ -547,7 +538,7 @@ describe('mutations through the router', () => {
     facade.send = async (input) => { seen.push(input); return { messageId: 'm1' }; };
     facade.connect = async () => ({ agentId: 'a1', connectionId: 'c1', pairing: PAIRING });
     facade.repairPairing = async () => PAIRING;
-    facade.disconnect = async () => ({ connectionId: 'c1', remoteRevoke: 'pending', offerForgetCredentialId: null });
+    facade.disconnect = async () => ({ connectionId: 'c1', offerForgetCredentialId: null });
     setPersistentAgentsFacade(facade);
     const pa = caller();
     expect(await pa.send({ agentId: 'a1', text: 'hi', links: ['https://example.com'] }))
@@ -556,17 +547,15 @@ describe('mutations through the router', () => {
     expect(await pa.connect(BRIDGE_CONNECT)).toEqual({ ok: true, agentId: 'a1', connectionId: 'c1', pairing: PAIRING });
     expect(await pa.repairPairing({ connectionId: 'c1' })).toEqual({ ok: true, pairing: PAIRING });
     expect(await pa.disconnect({ agentId: 'a1' }))
-      .toEqual({ ok: true, connectionId: 'c1', remoteRevoke: 'pending', offerForgetCredentialId: null });
+      .toEqual({ ok: true, connectionId: 'c1', offerForgetCredentialId: null });
   });
 
   it('void facade methods return {ok:true}', async () => {
     const facade = new FakeFacade();
-    facade.cancelSwitch = async () => undefined;
     facade.archiveAgent = async () => undefined;
     facade.control = async () => undefined;
     setPersistentAgentsFacade(facade);
     const pa = caller();
-    expect(await pa.cancelSwitch({ agentId: 'a1' })).toEqual({ ok: true });
     expect(await pa.archiveAgent({ agentId: 'a1' })).toEqual({ ok: true });
     expect(await pa.control({ agentId: 'a1', verb: 'end' })).toEqual({ ok: true });
   });
@@ -674,15 +663,15 @@ describe('queries through the router', () => {
   it('rethrowAsTRPCError: not-found → NOT_FOUND, disabled → PRECONDITION_FAILED, else rethrown', async () => {
     const facade = new FakeFacade();
     facade.getThread = () => { throw named('AgentNotFoundError', 'Agent a1 not found'); };
-    facade.getUsage = () => { throw named('PersistentAgentsDisabledError', 'off'); };
     facade.markRead = async () => { throw named('AgentNotFoundError', 'Agent a1 not found'); };
-    facade.getActivity = () => { throw new Error('boom'); };
     setPersistentAgentsFacade(facade);
     const pa = caller();
     expect(await codeOf(pa.getThread({ agentId: 'a1' }))).toBe('NOT_FOUND');
-    expect(await codeOf(pa.getUsage({ agentId: 'a1' }))).toBe('PRECONDITION_FAILED');
     expect(await codeOf(pa.markRead({ agentId: 'a1' }))).toBe('NOT_FOUND');
-    expect(await codeOf(pa.getActivity({ agentId: 'a1' }))).toBe('INTERNAL_SERVER_ERROR');
+    facade.getThread = () => { throw named('PersistentAgentsDisabledError', 'off'); };
+    expect(await codeOf(pa.getThread({ agentId: 'a1' }))).toBe('PRECONDITION_FAILED');
+    facade.getThread = () => { throw new Error('boom'); };
+    expect(await codeOf(pa.getThread({ agentId: 'a1' }))).toBe('INTERNAL_SERVER_ERROR');
   });
 
   it('status never throws', async () => {
@@ -745,11 +734,11 @@ describe('subscriptions', () => {
       }
     })();
     setImmediate(() => {
-      emitPersistentAgentThreadEvent({ agentId: 'a2', kind: 'messages', messageIds: ['x'] });
-      emitPersistentAgentThreadEvent({ agentId: 'a1', kind: 'receipts', messageIds: ['m1'] });
+      emitPersistentAgentThreadEvent({ agentId: 'a2', threadId: 'a2', kind: 'messages', messageIds: ['x'] });
+      emitPersistentAgentThreadEvent({ agentId: 'a1', threadId: 'a1', kind: 'deliveries', messageIds: ['m1'] });
     });
     await done;
-    expect(received).toEqual([{ agentId: 'a1', kind: 'receipts', messageIds: ['m1'] }]);
+    expect(received).toEqual([{ agentId: 'a1', threadId: 'a1', kind: 'deliveries', messageIds: ['m1'] }]);
     expect(persistentAgentEvents.listenerCount(persistentAgentThreadChannel('a1'))).toBe(0);
   });
 });

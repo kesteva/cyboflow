@@ -27,6 +27,7 @@ import { makeThreadsTestDb } from '../services/persistentAgents/__tests__/thread
 import { FakeThreadsRelay, type FakeThreadsDevice } from '../services/persistentAgents/connectors/bridge/__tests__/fakeThreadsRelay';
 import { AGENT_A, registerAgents } from '../services/persistentAgents/threads/__tests__/threadsHarness';
 import { THREADS_ERROR_CODES } from '../services/persistentAgents/threadsContract';
+import { LIFECYCLE_STEP_RETRIES } from '../services/persistentAgents/threads/agentLifecycle';
 import { PersistentAgentStore } from '../orchestrator/persistentAgents/persistentAgentStore';
 
 const NOW = '2026-10-07T12:00:00.000Z';
@@ -231,27 +232,76 @@ describe('composePersistentAgents', () => {
     expect(fake.calls.filter((x) => x.method === 'send')).toHaveLength(0);
   });
 
-  it('a new local agent is registered and its connection bound; its post waits for the bind, then goes', async () => {
+  it('a new agent is registered inline; a bind that did not finish there is finished later; its post waits for the bind, then goes', async () => {
     const relayConnectionId = relay.createConnection();
     fake.script.pushConnect({
       remoteId: relayConnectionId,
       remote: { v: 1, origin: relay.origin, accountId: relay.accountId, relayConnectionId, transport: 'relay-mcp' },
-      transport: 'relay-mcp', inboundCursor: null, relayEpoch: 1, pairing: null, facts: [],
+      transport: 'relay-mcp', pairing: null, facts: [],
     });
-    relay.inject({ route: 'bindAgent', times: 1 }, { kind: 'error', code: THREADS_ERROR_CODES.unavailable });
+    // The connect's own bind (its first attempt and its repeats) and the binder's runs meanwhile fail.
+    relay.inject({ route: 'bindAgent', times: 50 }, { kind: 'error', code: THREADS_ERROR_CODES.unavailable });
     const c = compose();
     c.start();
-    const { agentId, connectionId } = await c.service.connect({ agent: { displayName: 'Dot', vendor: 'openai-dots' }, connection: { kind: 'bridge', connectorId: 'bridge', transport: 'relay-mcp' } });
-    await vi.waitFor(() => expect(raw.prepare('SELECT directory_state FROM persistent_agents WHERE id = ?').get(agentId)).toEqual({ directory_state: 'registered' }));
+    const { agentId, connectionId, pairing } = await c.service.connect({ agent: { displayName: 'Dot', vendor: 'openai-dots' }, connection: { kind: 'bridge', connectorId: 'bridge', transport: 'relay-mcp' } });
+    expect(pairing).toBeNull();
+    expect(raw.prepare('SELECT directory_state FROM persistent_agents WHERE id = ?').get(agentId)).toEqual({ directory_state: 'registered' });
     await c.service.send({ agentId, text: 'after the bind' });
     // The first bind failed: the post is held while the connection is not bound.
     await vi.waitFor(() => expect(relay.requests.some((r) => r.route === 'bindAgent')).toBe(true));
     expect(relay.records(agentId).map((r) => r.body)).not.toContain('after the bind');
+    expect(relay.requests.filter((r) => r.route === 'bindAgent').length).toBeGreaterThan(LIFECYCLE_STEP_RETRIES);
     // A sign-in change (the Bridge's availability) runs the bind again once its backoff has passed.
-    vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 6_000 });
+    relay.clearFaults();
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 301_000 });
     ctxSeen?.notifyAvailabilityChanged('bridge');
     await vi.waitFor(() => expect(raw.prepare('SELECT bind_state FROM persistent_agent_connections WHERE id = ?').get(connectionId)).toEqual({ bind_state: 'bound' }), { timeout: 5_000 });
     await vi.waitFor(() => expect(relay.records(agentId).map((r) => r.body)).toContain('after the bind'), { timeout: 10_000 });
+  });
+
+  it('Reconnect of an agent whose connection was revoked: replaced at once; no automatic test message, the manual one verifies it', async () => {
+    const pushRelayConnect = (): string => {
+      const relayConnectionId = relay.createConnection();
+      fake.script.pushConnect({
+        remoteId: relayConnectionId,
+        remote: { v: 1, origin: relay.origin, accountId: relay.accountId, relayConnectionId, transport: 'relay-mcp' },
+        transport: 'relay-mcp', pairing: null, facts: [],
+      });
+      return relayConnectionId;
+    };
+    pushRelayConnect();
+    const c = compose();
+    c.start();
+    const { agentId, connectionId: old } = await c.service.connect({ agent: { displayName: 'Muse', vendor: 'meta-muse' }, connection: { kind: 'bridge', connectorId: 'bridge', transport: 'relay-mcp' } });
+    const bindOf = (id: string): unknown => (raw.prepare('SELECT bind_state FROM persistent_agent_connections WHERE id = ?').get(id) as { bind_state: unknown }).bind_state;
+    // Bound before connect answered.
+    expect(bindOf(old)).toBe('bound');
+    // A live connection is never replaced: Reconnect is refused.
+    await expect(c.service.switchConnection({ agentId, connection: { kind: 'bridge', connectorId: 'bridge', transport: 'relay-mcp' } }))
+      .rejects.toMatchObject({ name: 'ConnectorError', kind: 'conflict' });
+    // The token is revoked (here and in the directory): the agent has no live connection.
+    raw.prepare(`UPDATE persistent_agent_connections SET state = 'revoked' WHERE id = ?`).run(old);
+    relay.patchConnection(agentId, { state: 'revoked' });
+
+    const next = pushRelayConnect();
+    const { connectionId: n } = await c.service.switchConnection({ agentId, connection: { kind: 'bridge', connectorId: 'bridge', transport: 'relay-mcp' } });
+    // Done when the call answers: the new connection is the agent's, here and in the directory.
+    expect(c.service.listAgents({ includeArchived: false }).find((a) => a.id === agentId)?.connection?.id).toBe(n);
+    expect(raw.prepare('SELECT COUNT(*) AS n FROM persistent_agent_connections WHERE agent_id = ? AND is_current = 1').get(agentId)).toEqual({ n: 1 });
+    const device2 = relay.device({ deviceId: 'dev_check' });
+    expect((await device2.getSnapshot()).agents.find((x) => x.agentId === agentId)?.connection?.connectionId).toBe(next);
+
+    // The vendor pairs with it: the feed brings the pairing, and this computer sends no test message on its own.
+    relay.patchConnection(agentId, { pairedClient: { name: 'Muse', redirectHost: 'muse.example', pairedAt: relay.nowMs } });
+    await c.threads?.feed.runNow();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(relay.requests.filter((r) => r.route === 'probeAgent')).toHaveLength(0);
+    // "Send a test message": one directory probe; the vendor's next read picks it up and the connection is verified.
+    expect((await c.service.verify({ connectionId: n })).connectionId).toBe(n);
+    expect(relay.requests.filter((r) => r.route === 'probeAgent')).toHaveLength(1);
+    relay.vendorRead(agentId);
+    await c.threads?.feed.runNow();
+    expect(c.service.listAgents({ includeArchived: false }).find((a) => a.id === agentId)?.connection?.state).toBe('verified');
   });
 
   it('signed out: no thread timer, socket or request; signing in starts the feed and the outbox', async () => {
@@ -328,6 +378,12 @@ describe('composePersistentAgents', () => {
   });
 
   it('boot recovery never aborts a connect this process started after boot', async () => {
+    const relayConnectionId = relay.createConnection();
+    fake.script.pushConnect({
+      remoteId: relayConnectionId,
+      remote: { v: 1, origin: relay.origin, accountId: relay.accountId, relayConnectionId, transport: 'relay-mcp' },
+      transport: 'relay-mcp', pairing: null, facts: [],
+    });
     const c = compose();
     c.start();
     const r = await c.service.connect({ agent: { displayName: 'Fresh', vendor: 'openai-dots' }, connection: { kind: 'bridge', connectorId: 'bridge', transport: 'relay-mcp' } });
@@ -344,28 +400,6 @@ describe('composePersistentAgents', () => {
     expect(b.registry.list().map((d) => d.id)).toEqual(['claude-managed-agents']);
   });
 
-  it('ctx.listHandles returns live current/swap rows of one connector only', () => {
-    compose();
-    const ins = (sql: string, ...p: unknown[]): void => { raw.prepare(sql).run(...p); };
-    const caps = JSON.stringify({ descriptor: BRIDGE_DESCRIPTOR, descriptorVersion: 1, observed: {} });
-    ins(`INSERT INTO persistent_agents (id, handle, display_name, vendor, created_at, updated_at) VALUES ('a1', 'a1', 'A', 'other', ?, ?)`, NOW, NOW);
-    ins(`INSERT INTO persistent_agents (id, handle, display_name, vendor, archived_at, created_at, updated_at) VALUES ('a2', 'a2', 'B', 'other', ?, ?, ?)`, NOW, NOW, NOW);
-    ins(`INSERT INTO persistent_agents (id, handle, display_name, vendor, created_at, updated_at) VALUES ('a3', 'a3', 'C', 'other', ?, ?)`, NOW, NOW);
-    const conn = (id: string, agent: string, extra: { state?: string; current?: number; swap?: string | null; connect?: string | null; connector?: string }): void => {
-      ins(`INSERT INTO persistent_agent_connections (id, agent_id, kind, connector_id, connector_version, state, capabilities_json, is_current, swap_state, connect_state, created_at, updated_at)
-           VALUES (?, ?, 'bridge', ?, 1, ?, ?, ?, ?, ?, ?, ?)`,
-      id, agent, extra.connector ?? 'bridge', extra.state ?? 'verified', caps, extra.current ?? 0, extra.swap ?? null, extra.connect ?? null, NOW, NOW);
-    };
-    conn('live', 'a1', { current: 1 });
-    conn('swap', 'a1', { swap: 'awaiting_verify' });
-    conn('revoked', 'a1', {});
-    conn('archived', 'a2', { current: 1 });
-    conn('creating', 'a3', { current: 1, connect: 'creating_remote' });
-    conn('otherConnector', 'a3', { swap: 'awaiting_verify', connector: 'other-one' });
-    raw.prepare(`UPDATE persistent_agent_connections SET state = 'revoked' WHERE id = 'revoked'`).run();
-    expect(ctxSeen?.listHandles('bridge').map((h) => h.connectionId).sort()).toEqual(['live', 'swap']);
-  });
-
   it('ctx.notifyAvailabilityChanged emits a connection change for every agent', () => {
     compose();
     const events: PersistentAgentsChangedEvent[] = [];
@@ -376,15 +410,4 @@ describe('composePersistentAgents', () => {
     expect(events).toEqual([{ kind: 'connection', agentId: null }]);
   });
 
-  it('ctx.onConnectionsChanged fires for agents/connection changes only and unsubscribes', () => {
-    compose();
-    const listener = vi.fn();
-    const off = ctxSeen?.onConnectionsChanged(listener);
-    persistentAgentEvents.emit(PERSISTENT_AGENTS_CHANNEL, { kind: 'connection', agentId: 'x' });
-    persistentAgentEvents.emit(PERSISTENT_AGENTS_CHANNEL, { kind: 'unread', agentId: 'x' });
-    persistentAgentEvents.emit(PERSISTENT_AGENTS_CHANNEL, { kind: 'agents', agentId: null });
-    off?.();
-    persistentAgentEvents.emit(PERSISTENT_AGENTS_CHANNEL, { kind: 'agents', agentId: null });
-    expect(listener).toHaveBeenCalledTimes(2);
-  });
 });

@@ -10,7 +10,6 @@
  * by tsc, so orchestrator/** keeps its no-runtime-services rule).
  */
 import {
-  ACTIVITY_TYPES,
   CONNECTION_STATES,
   CONNECTOR_KINDS,
   MESSAGE_AUTHORS,
@@ -18,31 +17,23 @@ import {
   MESSAGE_KINDS,
   PERSISTENT_AGENT_TRANSPORTS,
   PERSISTENT_AGENT_VENDORS,
-  REMOTE_REVOKE_STATES,
   REMOTE_STATUSES,
   SEND_STATES,
-  SWAP_STATES,
-  USAGE_COVERAGES,
   VENDOR_CREDENTIAL_STATES,
   VENDOR_CREDENTIAL_VENDORS,
   VERIFIED_FLAGS,
   isOneOf,
-  type ActivityType,
   type ConnectionCapabilitiesSnapshot,
   type ConnectionState,
   type ConnectorCapabilities,
-  type ConnectorErrorKind,
   type ConnectorKind,
   type MessageAuthor,
   type MessageDirection,
   type MessageKind,
   type PersistentAgentTransport,
   type PersistentAgentVendor,
-  type RemoteRevokeState,
   type RemoteStatus,
   type SendState,
-  type SwapState,
-  type UsageCoverage,
   type VendorCredentialState,
   type VendorCredentialVendor,
   type VerifiedFlag,
@@ -78,7 +69,7 @@ import {
   type ThreadSkipReason,
   type ThreadSystemView,
 } from '../../../../shared/types/relayProtocol';
-import type { ConnectionHandle, SendReceipt } from '../../services/persistentAgents/connectorContract';
+import type { ConnectionHandle } from '../../services/persistentAgents/connectorContract';
 import type { LoggerLike } from '../types';
 
 // ---------------------------------------------------------------------------
@@ -122,13 +113,17 @@ export interface ConnectionRow {
   credential_id: string | null;
   remote_id: string | null;
   remote_json: string | null;
+  /** Unused since the protocol-1 pull was removed (kept in the schema, never written). */
   inbound_cursor: string | null;
+  /** Unused since the protocol-1 pull was removed (kept in the schema, never written). */
   relay_epoch: number | null;
   capabilities_json: string;
   verify_json: string | null;
   is_current: number;
   generation: number;
   connect_state: string | null;
+  /** swap_* and remote_revoke_*: unused since a reconnect is one directory replace and a disconnect the directory's
+   *  (kept in the schema, never written). */
   swap_state: string | null;
   swap_from_connection_id: string | null;
   swap_started_at: string | null;
@@ -151,46 +146,6 @@ export interface ConnectionRow {
   bind_state?: string | null;
 }
 
-export interface MessageRow {
-  _rowid: number;
-  id: string;
-  agent_id: string;
-  connection_id: string | null;
-  direction: string;
-  author: string;
-  kind: string;
-  body: string;
-  links_json: string | null;
-  delivery_json: string | null;
-  attachments_json: string | null;
-  brief_entity_type: string | null;
-  brief_entity_id: string | null;
-  remote_ref: string | null;
-  relay_seq: number | null;
-  relay_epoch: number | null;
-  remote_out_seq: number | null;
-  remote_event_id: string | null;
-  remote_created_at: string | null;
-  is_probe: number;
-  send_state: string | null;
-  send_attempts: number;
-  reconcile_attempts: number;
-  next_attempt_at: string | null;
-  last_error: string | null;
-  content_hash: string | null;
-  claim_generation: number | null;
-  sent_at: string | null;
-  picked_up_at: string | null;
-  remote_ack: string | null;
-  remote_ack_at: string | null;
-  read_at: string | null;
-  client_correlation_id: string | null;
-  intent_id: string | null;
-  assignment_generation: number | null;
-  created_at: string;
-  updated_at: string;
-}
-
 /** A vendor_credentials row WITHOUT its ciphertext (only getCredentialCiphertext returns that). */
 export interface CredentialRow {
   id: string;
@@ -203,33 +158,6 @@ export interface CredentialRow {
   last_verified_at: string | null;
   created_at: string;
   updated_at: string;
-}
-
-export interface EventRow {
-  id: string;
-  agent_id: string;
-  connection_id: string;
-  remote_event_id: string;
-  remote_scope: string | null;
-  type: string;
-  summary: string | null;
-  payload_json: string | null;
-  occurred_at: string;
-  created_at: string;
-}
-
-export interface UsageRow {
-  connection_id: string;
-  remote_scope: string;
-  agent_id: string;
-  input_tokens: number | null;
-  output_tokens: number | null;
-  cache_read_tokens: number | null;
-  cache_creation_tokens: number | null;
-  cost_usd: number | null;
-  active_seconds: number | null;
-  coverage: string;
-  computed_at: string;
 }
 
 // ---- Agent threads (migration 154) -------------------------------------------------------------
@@ -409,14 +337,6 @@ export interface NewConnectionRow {
   descriptor: ConnectorCapabilities;
 }
 
-/** A claimed outbound row: claim_generation is always set by the claim. */
-export type ClaimedMessage = MessageRow & { claim_generation: number };
-
-export type SettleOutcome =
-  | { ok: true; receipt: SendReceipt }
-  | { ok: false; kind: ConnectorErrorKind; maybeDelivered: boolean; error: string; nextAttemptAt: string | null };
-export type SettleResult = 'applied' | 'applied_fenced' | 'late_receipt' | 'ignored';
-
 export interface ConnectionPatch {
   state?: ConnectionState;
   errorKind?: string | null;
@@ -426,37 +346,6 @@ export interface ConnectionPatch {
   remoteStatus?: RemoteStatus | null;
   /** With state 'auth_failed': also marks the connection's credential row. */
   credentialStateIfAuth?: 'auth_failed' | 'undecryptable';
-}
-
-export interface ApplyInboundResult {
-  insertedMessageIds: string[];
-  receiptsApplied: number;
-  activityInserted: number;
-  usageReplaced: number;
-  /** Anything agent-originated arrived (agent/relay messages, receipts, activity). */
-  evidence: boolean;
-  /** pending → verified in this transaction. */
-  becameVerified: boolean;
-  observedAdded: VerifiedFlag[];
-  /** A repair committed while this pull was in flight: content stored, connection row untouched. */
-  fenced: boolean;
-}
-
-/** One pump target (listPumpTargets). */
-export interface PumpTargetRow {
-  id: string;
-  agent_id: string;
-  connector_id: string;
-  kind: string;
-  state: string;
-  is_current: number;
-  swap_state: string | null;
-  remote_revoke_state: string | null;
-  created_at: string;
-  last_seen_at: string | null;
-  remote_status_json: string | null;
-  rate_limited_until: string | null;
-  auth_retry_at: string | null;
 }
 
 // ---------------------------------------------------------------------------
@@ -493,8 +382,6 @@ export const toCredentialVendor = (v: unknown, logger?: LoggerLike): VendorCrede
   narrow(VENDOR_CREDENTIAL_VENDORS, v, 'anthropic', 'credential.vendor', logger);
 export const toCredentialState = (v: unknown, logger?: LoggerLike): VendorCredentialState =>
   narrow(VENDOR_CREDENTIAL_STATES, v, 'undecryptable', 'credential.state', logger);
-export const toActivityType = (v: unknown): ActivityType => (isOneOf(ACTIVITY_TYPES, v) ? v : 'unknown');
-export const toUsageCoverage = (v: unknown): UsageCoverage => (isOneOf(USAGE_COVERAGES, v) ? v : 'partial');
 
 // Agent threads. Safe defaults never claim more than is known: an unknown delivery state reads as 'queued'
 // (nothing happened yet), an unknown own-post state as 'outcome_unknown' (never re-sent on its own, the user
@@ -564,12 +451,6 @@ export function toThreadBand(v: unknown): ThreadBand {
 export function toTransport(v: unknown): PersistentAgentTransport | null {
   return isOneOf(PERSISTENT_AGENT_TRANSPORTS, v) ? v : null;
 }
-export function toSwapState(v: unknown): SwapState | null {
-  return isOneOf(SWAP_STATES, v) ? v : null;
-}
-export function toRemoteRevokeState(v: unknown): RemoteRevokeState | null {
-  return isOneOf(REMOTE_REVOKE_STATES, v) ? v : null;
-}
 
 // ---------------------------------------------------------------------------
 // JSON column helpers
@@ -588,25 +469,6 @@ export function parseRemote(json: string | null): Record<string, unknown> {
   } catch {
     return {};
   }
-}
-
-/**
- * The remote_json key of a swap target that holds the agent's directory generation when the swap began: a
- * replace through the directory is a compare-and-set on it, so a change another computer made while the new
- * connection was pairing makes the replace lose instead of overwriting that change.
- */
-export const SWAP_BASE_GENERATION_KEY = 'swapBaseGeneration';
-
-/**
- * The remote_json key holding when this machine last sent a connection-verification probe over protocol 1 to a
- * connection not bound to agent threads yet (applyVerifyOutcome): at most one probe per connection per window.
- */
-export const PROBE_SENT_AT_KEY = 'probeSentAt';
-
-/** The directory generation a swap target was started under (null when none was recorded). */
-export function swapBaseGenerationOf(row: Pick<ConnectionRow, 'remote_json'>): number | null {
-  const v = parseRemote(row.remote_json)[SWAP_BASE_GENERATION_KEY];
-  return typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 ? v : null;
 }
 
 /** remote_status_json {status, at} → RemoteStatus | null. */
@@ -815,7 +677,5 @@ export function toConnectionHandle(
     credential: conn.credential_id !== null && credentialVersion !== null
       ? { id: conn.credential_id, version: credentialVersion }
       : null,
-    inboundCursor: conn.inbound_cursor,
-    relayEpoch: conn.relay_epoch,
   };
 }

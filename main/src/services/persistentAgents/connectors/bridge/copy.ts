@@ -21,21 +21,3 @@ export type BridgeCopyKey = keyof typeof BRIDGE_COPY;
 export function isBridgeCopyKey(key: string): key is BridgeCopyKey {
   return Object.prototype.hasOwnProperty.call(BRIDGE_COPY, key);
 }
-
-/**
- * Shown in place of the relay's own text for its "the agent confirmed the pairing" note. That note appears for a
- * connection not bound to agent threads yet: a first connection, a re-paired one, or the new connection of a
- * Reconnect. An ordinary message in the thread does not verify such a connection (it waits for the bind, or goes to
- * the agent's current connection); the verification probe does, and cyboflow sends it once the vendor has paired.
- */
-export const PAIR_CONFIRMED_NOTE =
-  'The agent confirmed the pairing. cyboflow sends it a test message, and the connection is ready once the agent replies. '
-  + 'If no reply comes, open Pairing details and choose "Send a test message".';
-
-/** Gap note text (n = upper bound of expired messages). */
-export function gapNoteText(n: number): string {
-  if (n === 1) {
-    return 'A message from this agent expired on the cyboflow Bridge before this computer collected it.';
-  }
-  return `Up to ${n} messages from this agent expired on the cyboflow Bridge before this computer collected them.`;
-}

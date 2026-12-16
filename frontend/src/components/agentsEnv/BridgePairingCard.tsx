@@ -2,7 +2,12 @@ import { useState } from 'react';
 import { Check, Loader2, X } from 'lucide-react';
 import { Button } from '../ui/Button';
 import { ConfirmDialog } from '../ConfirmDialog';
-import type { BridgeTransport, PersistentAgentVendor, VerifyFact } from '../../../../shared/types/persistentAgents';
+import {
+  shownConnectionState,
+  type BridgeTransport,
+  type PersistentAgentVendor,
+  type VerifyFact,
+} from '../../../../shared/types/persistentAgents';
 import { useNow } from '../../hooks/useNow';
 import { CopyButton } from './CopyButton';
 import { formatClock, formatCountdown, pairingRemainingMs } from './agentsEnvFormat';
@@ -12,26 +17,14 @@ import type { AgentViewT, ConnectionViewT, PairingPayloadT } from './types';
 export interface BridgePairingCardProps {
   /** Live from the store (pairedClient, verify facts, state). */
   agent: AgentViewT | null;
-  connectionId: string;
   vendor: PersistentAgentVendor;
   transport: BridgeTransport;
-  mode: 'connect' | 'reconnect';
   /** null in resume mode until "Get a pairing code". */
   pairing: PairingPayloadT | null;
-  busy: 'repair' | 'verify' | 'cancel' | null;
+  busy: 'repair' | 'verify' | null;
   error: { code: string; message: string } | null;
   onNewCode: () => void;
   onSendTestMessage: () => void;
-  onCancelReconnect: () => void;
-}
-
-/** The connection this card is about: matched by id, else by mode (pending switch vs current). */
-function pickConnection(agent: AgentViewT | null, connectionId: string, mode: 'connect' | 'reconnect'): ConnectionViewT | null {
-  if (agent === null) return null;
-  const candidates = [agent.pendingSwitch?.connection ?? null, agent.connection];
-  const byId = candidates.find((c) => c !== null && c.id === connectionId);
-  if (byId) return byId;
-  return mode === 'reconnect' ? (agent.pendingSwitch?.connection ?? agent.connection) : agent.connection;
 }
 
 function FactIcon({ status, spin }: { status: VerifyFact['status']; spin: boolean }): React.JSX.Element {
@@ -42,9 +35,14 @@ function FactIcon({ status, spin }: { status: VerifyFact['status']; spin: boolea
 }
 
 export function BridgePairingCard(props: BridgePairingCardProps): React.JSX.Element {
-  const { agent, connectionId, vendor, transport, mode, pairing, busy, error } = props;
-  const connection = pickConnection(agent, connectionId, mode);
-  const verified = connection?.state === 'verified';
+  const { agent, vendor, transport, pairing, busy, error } = props;
+  // The agent's connection, live from the store (its row id can change when the account installs it elsewhere).
+  const connection: ConnectionViewT | null = agent?.connection ?? null;
+  // The state as shown now: a quiet working connection turns stale as time passes, with no change reported.
+  const working = connection !== null && (connection.state === 'verified' || connection.state === 'stale');
+  const tick = useNow(30_000, working);
+  const state = connection === null ? null : shownConnectionState(connection, tick);
+  const verified = state === 'verified';
   const paired = connection?.pairedClient ?? null;
   const facts = connection?.verifyFacts ?? [];
   const mcp = transport === 'relay-mcp';
@@ -58,16 +56,11 @@ export function BridgePairingCard(props: BridgePairingCardProps): React.JSX.Elem
   // The unconfirmed code row is for a connection still being paired (or a code already in hand). A working
   // connection (verified, stale) gets the confirmed path even when its paired client is unknown here: a new code
   // signs the vendor out.
-  const showCodeRow = paired === null && (code !== null || connection?.state === 'pending');
-  const newCodeNeedsConfirm = connection != null && connection.state !== 'pending';
+  const showCodeRow = paired === null && (code !== null || state === 'pending');
+  const newCodeNeedsConfirm = state !== null && state !== 'pending';
   const onNewCodeClick = newCodeNeedsConfirm ? () => setConfirmRepair(true) : props.onNewCode;
   const canRepair =
-    mcp &&
-    connection != null &&
-    !showCodeRow &&
-    connection.state !== 'revoked' &&
-    agent?.pendingSwitch == null &&
-    (paired !== null || connection.state !== 'pending');
+    mcp && state !== null && !showCodeRow && state !== 'revoked' && (paired !== null || state !== 'pending');
   const repairApp = vendor === 'openai-dots' ? 'ChatGPT' : vendor === 'anthropic-duet' ? 'Claude' : null;
   const url = pairing?.mcpUrl ?? connection?.endpoints?.mcpUrl ?? null;
   const brief = pairing?.instructionBrief ?? null;
@@ -243,20 +236,6 @@ export function BridgePairingCard(props: BridgePairingCardProps): React.JSX.Elem
         <p role="alert" className="text-status-error">
           {error.message}
         </p>
-      )}
-
-      {mode === 'reconnect' && agent?.pendingSwitch != null && (
-        <div>
-          <Button
-            variant="ghost"
-            size="sm"
-            data-testid="pairing-cancel-switch"
-            loading={busy === 'cancel'}
-            onClick={props.onCancelReconnect}
-          >
-            Cancel reconnect
-          </Button>
-        </div>
       )}
 
       <ConfirmDialog

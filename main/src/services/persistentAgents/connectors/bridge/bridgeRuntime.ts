@@ -36,8 +36,6 @@ export interface BridgeRuntimeDeps {
   onStatus(status: BridgeStatus): void;
   /** The Bridge became usable (after the start delay, after sign-in, after leaving a relay gate). */
   onSweepRequested(reason: 'became_ready' | 'signed_in'): void;
-  /** A cheap probe used to leave needs_update / not_entitled (list connections with probe: true). */
-  probe(): Promise<void>;
 }
 
 type RelayGate =
@@ -77,12 +75,12 @@ function disposedBudget(): RequestBudget {
 const OPERATIONAL: ReadonlySet<BridgeStatus['state']> = new Set(['ready', 'degraded']);
 
 /**
- * Which requests a closed relay gate lets through. A probe always (it is how a gate is left). The protocol-1
- * update gate does not apply to the thread API, which speaks its own protocol version. Losing the entitlement
- * never blocks reading the thread state, switching the history option off or a delete (lifecycle calls).
+ * Which requests a closed relay gate lets through. The protocol-1 update gate does not apply to the thread API,
+ * which speaks its own protocol version. Losing the entitlement never blocks reading the thread state, switching
+ * the history option off or a delete (lifecycle calls).
  */
 function passesRelayGate(gate: Exclude<RelayGate['kind'], 'open'>, kind: RelayGateKind): boolean {
-  if (kind === 'probe' || kind === 'lifecycle') return true;
+  if (kind === 'lifecycle') return true;
   if (kind === 'threads') return gate === 'needs_update';
   return false;
 }
@@ -107,7 +105,7 @@ export class BridgeRuntime implements RelayClientHooks {
   private reprobeTimer: Timer | null = null;
   private graceTimer: Timer | null = null;
   private blockTimer: Timer | null = null;
-  private immediateProbe: Timer | null = null;
+  private immediateReopen: Timer | null = null;
 
   private readonly onSignedIn = (_ev: CloudSignedInEvent): void => {
     this.relayGate = { kind: 'open' };
@@ -130,11 +128,11 @@ export class BridgeRuntime implements RelayClientHooks {
   };
   private readonly onStateChanged = (state: CloudHandleState): void => {
     const entitled = this.cloud.getEntitlements().includes('bridge');
-    const shouldProbe = this.relayGate.kind === 'not_entitled'
+    const shouldReopen = this.relayGate.kind === 'not_entitled'
       && (state !== this.lastCloudState || (!this.lastBridgeEntitled && entitled));
     this.lastCloudState = state;
     this.lastBridgeEntitled = entitled;
-    if (shouldProbe) this.scheduleImmediateProbe();
+    if (shouldReopen) this.scheduleImmediateReopen();
     this.emit();
   };
 
@@ -186,14 +184,14 @@ export class BridgeRuntime implements RelayClientHooks {
     if (!this.running) return;
     this.running = false;
     this.delayElapsed = false;
-    for (const t of [this.startTimer, this.reprobeTimer, this.graceTimer, this.blockTimer, this.immediateProbe]) {
+    for (const t of [this.startTimer, this.reprobeTimer, this.graceTimer, this.blockTimer, this.immediateReopen]) {
       if (t) clearTimeout(t);
     }
     this.startTimer = null;
     this.reprobeTimer = null;
     this.graceTimer = null;
     this.blockTimer = null;
-    this.immediateProbe = null;
+    this.immediateReopen = null;
     this.cloud.off('signedIn', this.onSignedIn);
     this.cloud.off('signedOut', this.onSignedOut);
     this.cloud.off('revoked', this.onRevoked);
@@ -271,18 +269,6 @@ export class BridgeRuntime implements RelayClientHooks {
 
   isCallable(): boolean {
     return isConnectorCallable(this.availability());
-  }
-
-  /** User-triggered: one probe when a relay gate is closed. */
-  async refresh(): Promise<BridgeStatus> {
-    if (this.running && this.relayGate.kind !== 'open') {
-      try {
-        await this.deps.probe();
-      } catch {
-        // outcome already applied through the hooks
-      }
-    }
-    return this.status();
   }
 
   // ---- RelayClientHooks ------------------------------------------------------------------------
@@ -409,30 +395,34 @@ export class BridgeRuntime implements RelayClientHooks {
     this.reprobeTimer = null;
   }
 
+  /** After `ms` the closed relay gate opens again (reopenGate). */
   private armReprobe(ms: number): void {
     if (!this.running) return;
     this.clearReprobe();
     this.reprobeTimer = unrefTimer(setTimeout(() => {
       this.reprobeTimer = null;
-      this.runProbe();
+      this.reopenGate();
     }, ms));
   }
 
-  private scheduleImmediateProbe(): void {
-    if (!this.running || this.immediateProbe) return;
-    this.immediateProbe = unrefTimer(setTimeout(() => {
-      this.immediateProbe = null;
-      this.runProbe();
+  private scheduleImmediateReopen(): void {
+    if (!this.running || this.immediateReopen) return;
+    this.immediateReopen = unrefTimer(setTimeout(() => {
+      this.immediateReopen = null;
+      this.reopenGate();
     }, 0));
   }
 
-  private runProbe(): void {
-    if (!this.running) return;
-    this.deps.probe().catch((err: unknown) => {
-      this.deps.logger.debug('[bridge] probe failed', {
-        kind: err instanceof RelayHttpError ? err.kind : 'unknown',
-      });
-    });
+  /**
+   * A closed relay gate remembers a refusal (update required, not entitled). After its wait, or once the account's
+   * entitlements change, it opens again: the next request learns whether the refusal still applies, and closes it
+   * again if so.
+   */
+  private reopenGate(): void {
+    if (!this.running || this.relayGate.kind === 'open') return;
+    this.relayGate = { kind: 'open' };
+    this.clearReprobe();
+    this.emit();
   }
 
   private emit(reason?: 'signed_in'): void {

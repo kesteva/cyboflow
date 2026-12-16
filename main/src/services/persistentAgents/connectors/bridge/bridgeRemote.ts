@@ -1,6 +1,6 @@
 /**
- * The non-secret per-connection record the Bridge keeps in remote_json, its cursor format, and the
- * sanitisers applied to relay-reported (vendor-declared) pairing facts before they are stored.
+ * The non-secret per-connection record the Bridge keeps in remote_json, and the sanitisers applied to vendor-declared
+ * text before it is shown or sent.
  * Never stored here: pairing codes, relay-http tokens, instruction briefs, the device token.
  */
 import type { PairedClient, RelayTransport } from '../../../../../../shared/types/relayProtocol';
@@ -20,16 +20,14 @@ export interface BridgeRemoteV1 {
   /** From the relay response, never built client-side. */
   mcpUrl: string;
   httpBase: string;
-  /** ISO, local clock: when the current pairing code / token was issued. */
-  pairingIssuedAt: string | null;
-  /** From GET /connections; name already sanitised. */
+  /** The account directory's paired client (name already sanitised). */
   pairedClient: PairedClient | null;
-  /** First relay pair note (createdAt). */
+  /** ISO: when the connector confirmed the pairing, as the account directory reports it. */
   pairCalledAt: string | null;
-  /** First agent-authored inbound (createdAt). */
-  firstInboundAt: string | null;
-  /** First picked_up receipt (`at`). */
-  firstPickupAt: string | null;
+  /** ISO: the vendor's last call, as the account directory reports it. */
+  lastVendorCallAt: string | null;
+  /** ISO: the vendor's last pickup, as the account directory reports it. */
+  lastPickupAt: string | null;
   relayState: 'active' | 'revoked';
 }
 
@@ -69,11 +67,10 @@ export function parseBridgeRemote(raw: unknown): BridgeRemoteV1 | null {
     label: strOrNull(o.label),
     mcpUrl: o.mcpUrl,
     httpBase: o.httpBase,
-    pairingIssuedAt: strOrNull(o.pairingIssuedAt),
     pairedClient: readPairedClient(o.pairedClient),
     pairCalledAt: strOrNull(o.pairCalledAt),
-    firstInboundAt: strOrNull(o.firstInboundAt),
-    firstPickupAt: strOrNull(o.firstPickupAt),
+    lastVendorCallAt: strOrNull(o.lastVendorCallAt),
+    lastPickupAt: strOrNull(o.lastPickupAt),
     relayState: o.relayState === 'revoked' ? 'revoked' : 'active',
   };
 }
@@ -81,26 +78,6 @@ export function parseBridgeRemote(raw: unknown): BridgeRemoteV1 | null {
 /** The connection belongs to the currently signed-in account on the same origin. */
 export function bridgeRemoteMatchesAccount(r: BridgeRemoteV1, dev: CloudDevice | null): boolean {
   return dev !== null && r.origin === dev.origin && r.accountId === dev.accountId;
-}
-
-// ---- Cursor ------------------------------------------------------------------------------------------
-
-export const BRIDGE_CURSOR_PREFIX = 'bridge:v1:';
-export interface BridgeCursor { epoch: number; seq: number }
-
-export function encodeBridgeCursor(c: BridgeCursor): string {
-  return `${BRIDGE_CURSOR_PREFIX}${c.epoch}:${c.seq}`;
-}
-
-/** null → 0:0; malformed → 0:0 + malformed:true. */
-export function parseBridgeCursor(raw: string | null): { cursor: BridgeCursor; malformed: boolean } {
-  if (raw === null) return { cursor: { epoch: 0, seq: 0 }, malformed: false };
-  const m = /^bridge:v1:(\d{1,15}):(\d{1,15})$/.exec(raw);
-  if (!m) return { cursor: { epoch: 0, seq: 0 }, malformed: true };
-  const epoch = Number(m[1]);
-  const seq = Number(m[2]);
-  if (!Number.isSafeInteger(epoch) || !Number.isSafeInteger(seq)) return { cursor: { epoch: 0, seq: 0 }, malformed: true };
-  return { cursor: { epoch, seq }, malformed: false };
 }
 
 // ---- Sanitisers --------------------------------------------------------------------------------------
@@ -114,32 +91,6 @@ export function sanitizeClientName(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
   const cleaned = raw.replace(CLIENT_NAME_STRIP_RE, '').trim().slice(0, 100);
   return cleaned === '' ? null : cleaned;
-}
-
-const HOST_RE = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
-
-export function isValidRedirectHost(h: unknown): h is string {
-  if (typeof h !== 'string' || h.length > 253) return false;
-  if (h === 'localhost' || h === '127.0.0.1' || h === '[::1]') return true;
-  return HOST_RE.test(h);
-}
-
-/**
- * Relay-reported pairedClient → a storable value. `{ok:true, value:null}` when absent;
- * `{ok:false}` when the redirect host is invalid (the patch must be dropped).
- */
-export function sanitizePairedClient(raw: unknown): { ok: true; value: PairedClient | null } | { ok: false } {
-  if (raw === undefined || raw === null) return { ok: true, value: null };
-  if (typeof raw !== 'object') return { ok: false };
-  const o = raw as Record<string, unknown>;
-  if (!isValidRedirectHost(o.redirectHost)) return { ok: false };
-  const pairedAt = typeof o.pairedAt === 'number' && Number.isFinite(o.pairedAt) ? o.pairedAt : 0;
-  return { ok: true, value: { name: sanitizeClientName(o.name), redirectHost: o.redirectHost, pairedAt } };
-}
-
-export function samePairedClient(a: PairedClient | null, b: PairedClient | null): boolean {
-  if (a === null || b === null) return a === b;
-  return a.name === b.name && a.redirectHost === b.redirectHost && a.pairedAt === b.pairedAt;
 }
 
 // eslint-disable-next-line no-control-regex

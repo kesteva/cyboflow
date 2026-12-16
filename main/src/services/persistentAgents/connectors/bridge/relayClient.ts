@@ -1,6 +1,7 @@
 /**
- * Typed HTTP client for the relay's desktop API (`<cloud origin>/bridge/v1/*`), plus the shared request
- * pipeline the thread API client (threadsClient.ts, `<cloud origin>/bridge/v2/*`) runs on.
+ * Typed HTTP client for what the desktop still calls on the relay's protocol-1 API (`<cloud origin>/bridge/v1/*`):
+ * creating a connection and revoking one the account directory never took. Also the shared request pipeline the
+ * thread API client (threadsClient.ts, `<cloud origin>/bridge/v2/*`) runs on.
  *
  * Every request: gate (no network when paused) → device + token (never cached here) → safe origin →
  * request budget → fetch with one AbortSignal (caller deadline + per-request timeout + runtime stop) →
@@ -8,7 +9,6 @@
  * `redirect: 'error'` so a redirect cannot carry it elsewhere.
  */
 import {
-  MAX_INBOUND_PAGE,
   RELAY_PROTOCOL_HEADER,
   RELAY_PROTOCOL_VERSION,
   RELAY_THREADS_PROTOCOL_VERSION,
@@ -18,11 +18,6 @@ import {
   type ThreadsRouteName,
   type CreateConnectionRequest,
   type CreateConnectionResponse,
-  type InboundPage,
-  type ListConnectionsResponse,
-  type OutboundRequest,
-  type OutboundResponse,
-  type RepairResponse,
   type RevokeResponse,
 } from '../../../../../../shared/types/relayProtocol';
 import type { LoggerLike } from '../../../../orchestrator/types';
@@ -54,12 +49,11 @@ import { BudgetAbortError, BudgetWaitTimeoutError, type BudgetPriority, type Req
 import type { BridgeSeam, CaptureSeamErrorFn } from './types';
 
 /**
- * What a request is, for the runtime's gate: `normal` protocol-1 calls; `probe` (bypasses a relay-level
- * pause, used to leave it); `threads` (thread API calls: the protocol-1 update gate does not apply to them);
- * `lifecycle` (thread API calls admitted without the entitlement: reading the state, switching the history
- * option off, deletes; they also pass a closed entitlement gate).
+ * What a request is, for the runtime's gate: `normal` protocol-1 calls; `threads` (thread API calls: the
+ * protocol-1 update gate does not apply to them); `lifecycle` (thread API calls admitted without the entitlement:
+ * reading the state, switching the history option off, deletes; they also pass a closed entitlement gate).
  */
-export type RelayGateKind = 'normal' | 'probe' | 'threads' | 'lifecycle';
+export type RelayGateKind = 'normal' | 'threads' | 'lifecycle';
 
 export interface RelayClientHooks {
   /** Before every request: may refuse (paused) without network. */
@@ -90,7 +84,6 @@ export interface RelayClientOptions {
 
 export interface RelayCallOptions {
   signal?: AbortSignal;
-  probe?: boolean;
 }
 
 // ---- Response guards (required fields only; unknown fields ignored) -------------------------------
@@ -98,32 +91,12 @@ export interface RelayCallOptions {
 function isObj(v: unknown): v is Record<string, unknown> {
   return v !== null && typeof v === 'object' && !Array.isArray(v);
 }
-function isNonNegInt(v: unknown): v is number {
-  return typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
-}
-
-export function isInboundPage(v: unknown): v is InboundPage {
-  if (!isObj(v) || !isNonNegInt(v.epoch) || !isNonNegInt(v.head) || !Array.isArray(v.items)) return false;
-  if (v.gap !== undefined && v.gap !== null && !isObj(v.gap)) return false;
-  return true;
-}
-export function isOutboundResponse(v: unknown): v is OutboundResponse {
-  return isObj(v) && isNonNegInt(v.relaySeq) && typeof v.duplicate === 'boolean';
-}
 export function isCreateConnectionResponse(v: unknown): v is CreateConnectionResponse {
   return isObj(v)
     && typeof v.connectionId === 'string' && RELAY_CONNECTION_ID_RE.test(v.connectionId)
     && typeof v.pairingCode === 'string'
     && typeof v.mcpUrl === 'string' && typeof v.httpBase === 'string'
     && (v.token === undefined || typeof v.token === 'string');
-}
-export function isListConnectionsResponse(v: unknown): v is ListConnectionsResponse {
-  if (!isObj(v) || !Array.isArray(v.connections)) return false;
-  return v.connections.every((c) => isObj(c) && typeof c.id === 'string' && (c.state === 'active' || c.state === 'revoked'));
-}
-export function isRepairResponse(v: unknown): v is RepairResponse {
-  return isObj(v) && typeof v.connectionId === 'string' && typeof v.pairingCode === 'string'
-    && isNonNegInt(v.epoch) && (v.token === undefined || typeof v.token === 'string');
 }
 export function isRevokeResponse(v: unknown): v is RevokeResponse {
   return isObj(v) && v.revoked === true;
@@ -176,23 +149,20 @@ export function isSafeRelayOrigin(origin: string): boolean {
 }
 
 function seamForRoute(route: string): BridgeSeam {
-  if (route.startsWith(`${THREADS_API_BASE}/`)) return 'bridge-threads';
-  if (route.includes('/inbound') || route.endsWith('/ack')) return 'relay-drain';
-  if (route.includes('/outbound')) return 'connector-send';
-  return 'connector-verify';
+  return route.startsWith(`${THREADS_API_BASE}/`) ? 'bridge-threads' : 'connector-verify';
 }
 
 type RelayApi = 'v1' | 'threads';
 
 interface RequestSpec<T> {
   method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
-  /** Template, e.g. /connections/:id/inbound — the only route form that is ever logged. */
+  /** Template, e.g. /connections/:id/revoke — the only route form that is ever logged. */
   route: string;
   /** v1: relative to /bridge/v1. threads: the full path (threadsPath), query included. */
   path: string;
   /** Default 'v1'. */
   api?: RelayApi;
-  /** Default: 'probe' when opts.probe, else 'normal'. */
+  /** Default 'normal'. */
   gate?: RelayGateKind;
   relayId?: string;
   body?: unknown;
@@ -251,61 +221,11 @@ export class RelayClient {
     return r.data;
   }
 
-  async listConnections(opts?: RelayCallOptions): Promise<ListConnectionsResponse> {
-    const r = await this.request({
-      method: 'GET', route: '/connections', path: '/connections', priority: 'normal',
-      validate: isListConnectionsResponse, opts,
-    });
-    return r.data;
-  }
-
-  async pullInbound(
-    relayId: string,
-    q: { epoch: number; after: number; limit?: number },
-    opts?: RelayCallOptions,
-  ): Promise<InboundPage> {
-    const id = this.idSegment(relayId);
-    const limit = q.limit ?? MAX_INBOUND_PAGE;
-    for (const n of [q.epoch, q.after, limit]) {
-      if (!Number.isSafeInteger(n) || n < 0 || n > QUERY_INT_MAX) {
-        throw new RelayHttpError({ status: 0, code: 'invalid_query', kind: 'invalid_request', sent: false });
-      }
-    }
-    const r = await this.request({
-      method: 'GET', route: '/connections/:id/inbound', relayId,
-      path: `/connections/${id}/inbound?epoch=${q.epoch}&after=${q.after}&limit=${limit}`,
-      priority: 'normal', validate: isInboundPage, opts,
-    });
-    return r.data;
-  }
-
-  async postOutbound(
-    relayId: string,
-    req: OutboundRequest,
-    opts?: RelayCallOptions,
-  ): Promise<OutboundResponse & { status: 200 | 201 }> {
-    const id = this.idSegment(relayId);
-    const r = await this.request({
-      method: 'POST', route: '/connections/:id/outbound', relayId, path: `/connections/${id}/outbound`,
-      body: req, priority: 'high', validate: isOutboundResponse, opts,
-    });
-    return { relaySeq: r.data.relaySeq, duplicate: r.data.duplicate, status: r.status === 201 ? 201 : 200 };
-  }
-
   async revoke(relayId: string, opts?: RelayCallOptions): Promise<RevokeResponse> {
     const id = this.idSegment(relayId);
     const r = await this.request({
       method: 'POST', route: '/connections/:id/revoke', relayId, path: `/connections/${id}/revoke`,
       priority: 'high', validate: isRevokeResponse, opts,
-    });
-    return r.data;
-  }
-
-  async repair(relayId: string, opts?: RelayCallOptions): Promise<RepairResponse> {
-    const id = this.idSegment(relayId);
-    const r = await this.request({
-      method: 'POST', route: '/connections/:id/repair', relayId, path: `/connections/${id}/repair`,
-      priority: 'high', validate: isRepairResponse, opts,
     });
     return r.data;
   }
@@ -405,7 +325,7 @@ export class RelayClient {
     const isV1 = api === 'v1';
 
     // 1. gate (no network)
-    const g = hooks.gate(spec.gate ?? (spec.opts?.probe ? 'probe' : 'normal'));
+    const g = hooks.gate(spec.gate ?? 'normal');
     if (!g.ok) throw g.error;
 
     // 2. device + token (read per request; never cached)
